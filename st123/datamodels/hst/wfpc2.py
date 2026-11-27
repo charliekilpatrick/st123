@@ -68,6 +68,15 @@ class WFPC2DataModel(HSTDataModel):
     VAR_EDGE_PIX: int = 24
     VAR_SIGMA: float = 5.0
     DROP_SINGLE_CTX_EDGE_PIX: int = 16
+    # Selective PC keep/reject for mosaic drizzle (noise-like PC vs useful signal).
+    # Keep when SNR proxy is high, enough bright pixels, or a clean low-neg sparse
+    # PC; reject F658N-like empty/noisy PC that only add stack variance.
+    PC_KEEP_SNR: float = 5.0
+    PC_KEEP_BRIGHT_FRAC: float = 0.015
+    PC_CLEAN_NEG_FRAC: float = 0.25
+    PC_CLEAN_MIN_SNR: float = 3.0
+    PC_REJECT_NEG_FRAC: float = 0.28
+    PC_REJECT_MAX_SNR: float = 4.0
 
     def __init__(
         self,

@@ -20,8 +20,11 @@ from st123.stages.mosaic.hst_drizzle import (
     group_hst_frames,
     mask_wfc3_ir_bad_pixels,
     mask_wfpc2_overscan,
+    maybe_exclude_wfpc2_pc_chip,
     optical_drizzle_bits,
     optical_drizzle_masking_policy,
+    wfpc2_pc_chip_metrics,
+    wfpc2_pc_is_useful,
 )
 from st123.scripts import dolphot as dolphot_script
 from st123.scripts import mosaic as mosaic_script
@@ -177,34 +180,112 @@ def test_dolphot_prep_parser_accepts_hst_instruments():
         assert args.base_dir == '/data/HST/SN'
 
 
-def test_exclude_wfpc2_pc_chip_flags_detector_1(tmp_path: Path):
-    ny = nx = 32
+def _write_wfpc2_mef(path: Path, *, pc: np.ndarray, wf: float = 10.0) -> tuple[Path, Path]:
     primary = fits.PrimaryHDU()
     primary.header['INSTRUME'] = 'WFPC2'
     sci_hdus = [primary]
     dq_hdus = [fits.PrimaryHDU()]
+    ny, nx = pc.shape
     for det in (1, 2, 3, 4):
-        sci = fits.ImageHDU(np.full((ny, nx), float(det), dtype=np.float32), name='SCI')
+        data = pc.astype(np.float32) if det == 1 else np.full((ny, nx), wf, dtype=np.float32)
+        sci = fits.ImageHDU(data, name='SCI')
         sci.header['DETECTOR'] = det
         sci_hdus.append(sci)
         dq_hdus.append(
             fits.ImageHDU(np.zeros((ny, nx), dtype=np.int16), name='SCI')
         )
-    c0m = tmp_path / 'u_pc_c0m.fits'
-    c1m = tmp_path / 'u_pc_c1m.fits'
-    fits.HDUList(sci_hdus).writeto(c0m)
-    fits.HDUList(dq_hdus).writeto(c1m)
+    c0m = path if path.name.endswith('_c0m.fits') else path.with_name(path.name + '_c0m.fits')
+    c1m = c0m.with_name(c0m.name.replace('_c0m.fits', '_c1m.fits'))
+    fits.HDUList(sci_hdus).writeto(c0m, overwrite=True)
+    fits.HDUList(dq_hdus).writeto(c1m, overwrite=True)
+    return c0m, c1m
+
+
+def test_exclude_wfpc2_pc_chip_flags_detector_1(tmp_path: Path):
+    pc = np.full((32, 32), 1.0, dtype=np.float32)
+    c0m, c1m = _write_wfpc2_mef(tmp_path / 'u_pc', pc=pc)
 
     summary = exclude_wfpc2_pc_chip(c0m, c1m)
     assert summary['n_pc'] == 1
     with fits.open(c0m) as hdul:
         assert float(np.nanmax(hdul[1].data)) == 0.0
-        assert float(np.nanmax(hdul[2].data)) == 2.0
+        assert float(np.nanmax(hdul[2].data)) == 10.0
         assert hdul[0].header.get('ST123NPC') is True
     with fits.open(c1m) as hdul:
         assert int(hdul[1].data[0, 0]) & WFPC2DataModel.OVERSCAN_DQ_BIT
         assert int(hdul[2].data[0, 0]) == 0
     assert _default_final_scale('wfpc2') == pytest.approx(0.10)
+
+
+def test_wfpc2_pc_is_useful_keeps_signal_rejects_noise():
+    # High-SNR / bright PC (galaxy-like)
+    keep, reason = wfpc2_pc_is_useful({'snr': 12.0, 'bright': 0.05, 'neg': 0.20})
+    assert keep and 'high_snr' in reason
+
+    # Clean sparse PC
+    keep, reason = wfpc2_pc_is_useful({'snr': 3.5, 'bright': 0.006, 'neg': 0.10})
+    assert keep and 'clean_sparse' in reason
+
+    # Strong galaxy PC even with elevated negatives
+    keep, reason = wfpc2_pc_is_useful({'snr': 16.0, 'bright': 0.10, 'neg': 0.31})
+    assert keep and 'strong_despite_neg' in reason
+
+    # sn2004g F658N-like noise (including marginal snr~5.5 with high neg)
+    keep, reason = wfpc2_pc_is_useful({'snr': 2.2, 'bright': 0.004, 'neg': 0.43})
+    assert not keep and 'noise_like' in reason
+
+    keep, reason = wfpc2_pc_is_useful({'snr': 5.5, 'bright': 0.012, 'neg': 0.35})
+    assert not keep and 'noise_like' in reason
+
+
+def test_maybe_exclude_wfpc2_pc_selective(tmp_path: Path):
+    rng = np.random.default_rng(0)
+    # Noise-like PC: mostly background with many negatives, no bright sources.
+    noise = rng.normal(0.0, 1.0, size=(64, 64)).astype(np.float32)
+    noise[noise > 0] *= 0.3
+    c0m_bad, c1m_bad = _write_wfpc2_mef(tmp_path / 'u_bad', pc=noise)
+    bad = maybe_exclude_wfpc2_pc_chip(c0m_bad, c1m_bad)
+    assert bad['excluded'] is True
+    assert bad['kept'] is False
+    with fits.open(c0m_bad) as hdul:
+        assert hdul[0].header.get('ST123NPC') is True
+        assert float(np.nanmax(hdul[1].data)) == 0.0
+
+    # Useful PC: compact bright source on quiet background.
+    good_pc = rng.normal(1.0, 0.2, size=(64, 64)).astype(np.float32)
+    good_pc[28:36, 28:36] += 50.0
+    c0m_good, c1m_good = _write_wfpc2_mef(tmp_path / 'u_good', pc=good_pc)
+    good = maybe_exclude_wfpc2_pc_chip(c0m_good, c1m_good)
+    assert good['excluded'] is False
+    assert good['kept'] is True
+    with fits.open(c0m_good) as hdul:
+        assert hdul[0].header.get('ST123PCK') is True
+        assert float(np.nanmax(hdul[1].data)) > 40.0
+
+
+@pytest.mark.skipif(
+    not Path('/data/ckilpatrick/sn2004g/reduction/raw/u3iu0702t_c0m.fits').is_file(),
+    reason='sn2004g F658N raw not available',
+)
+def test_sn2004g_f658n_pc_rejected_by_gate():
+    path = Path('/data/ckilpatrick/sn2004g/reduction/raw/u3iu0702t_c0m.fits')
+    metrics = wfpc2_pc_chip_metrics(path)
+    assert metrics is not None
+    keep, reason = wfpc2_pc_is_useful(metrics)
+    assert not keep
+    assert 'noise_like' in reason or 'marginal_reject' in reason
+
+
+@pytest.mark.skipif(
+    not Path('/data/ckilpatrick/sn2004g/reduction/raw/u65w9401r_c0m.fits').is_file(),
+    reason='sn2004g F814W raw not available',
+)
+def test_sn2004g_f814w_pc_kept_by_gate():
+    path = Path('/data/ckilpatrick/sn2004g/reduction/raw/u65w9401r_c0m.fits')
+    metrics = wfpc2_pc_chip_metrics(path)
+    assert metrics is not None
+    keep, reason = wfpc2_pc_is_useful(metrics)
+    assert keep, reason
 
 
 def test_mask_wfpc2_overscan_flags_edges_and_floor(tmp_path: Path):

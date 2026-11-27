@@ -1169,7 +1169,7 @@ def _stage_drizzle_input(
         pass
 
     # WFPC2: mask overscan / bad-edge strips in c1m and blank extreme negatives.
-    # Also drop the PC chip so mosaic coadds use WF2-4 at ~0.1"/pix only.
+    # Drop noise-like PC chips only (keep PC that deepen mosaic S/N).
     if '_c0m.' in dst.name.lower():
         c1m_dst = dst.with_name(
             dst.name.replace('_c0m.', '_c1m.').replace('_C0M.', '_C1M.')
@@ -1182,10 +1182,10 @@ def _stage_drizzle_input(
                     'WFPC2 overscan mask failed for %s: %s', dst.name, exc
                 )
             try:
-                exclude_wfpc2_pc_chip(dst, c1m_dst)
+                maybe_exclude_wfpc2_pc_chip(dst, c1m_dst)
             except Exception as exc:
                 logger.warning(
-                    'WFPC2 PC exclude failed for %s: %s', dst.name, exc
+                    'WFPC2 PC gate failed for %s: %s', dst.name, exc
                 )
 
     with as_datamodel(dst).open(mode='update') as hdul:
@@ -1427,8 +1427,7 @@ def _default_final_scale(instrument: str) -> float | None:
     """Native-ish plate scale (arcsec/pix); ``None`` lets AstroDrizzle decide."""
     inst = instrument.lower()
     if inst == 'wfpc2':
-        # WF chips (~0.1"/pix). PC is excluded from mosaic drizzle inputs, so
-        # do not undersample the stack at the PC plate scale.
+        # WF-dominated default (~0.1"/pix). Shared stamp WCS still overrides.
         return 0.10
     if inst == 'acs':
         return 0.05
@@ -1437,18 +1436,148 @@ def _default_final_scale(instrument: str) -> float | None:
     return None
 
 
+def _wfpc2_chip_signal_stats(data) -> dict[str, float]:
+    """Robust SNR / bright / negative fractions for one WFPC2 SCI array."""
+    import numpy as np
+
+    arr = np.asarray(data, dtype=float)
+    finite = np.isfinite(arr)
+    vals = arr[finite]
+    if vals.size == 0:
+        return {
+            'med': float('nan'),
+            'noise': float('nan'),
+            'snr': 0.0,
+            'bright': 0.0,
+            'neg': 1.0,
+        }
+    med = float(np.nanmedian(vals))
+    mad = float(np.nanmedian(np.abs(vals - med)))
+    noise = max(1.4826 * mad, 1.0e-6)
+    bright = float((vals > (med + 5.0 * noise)).mean())
+    neg = float((vals < 0.0).mean())
+    snr = float((np.nanpercentile(vals, 99.0) - med) / noise)
+    return {
+        'med': med,
+        'noise': float(noise),
+        'snr': snr,
+        'bright': bright,
+        'neg': neg,
+    }
+
+
+def wfpc2_pc_chip_metrics(c0m_path: PathLike) -> dict | None:
+    """
+    Measure PC (DETECTOR=1) signal usefulness for mosaic drizzle.
+
+    Returns ``None`` when no PC SCI is present. Metrics are MAD-based SNR
+    proxy, bright-pixel fraction, and negative-pixel fraction.
+    """
+    path = Path(c0m_path)
+    with as_datamodel(path).open(memmap=True) as hdul:
+        sci_exts = [
+            (i, h)
+            for i, h in enumerate(hdul)
+            if getattr(h, 'name', '') == 'SCI' and h.data is not None
+        ]
+        pc_hdu = None
+        for order, (_i, hdu) in enumerate(sci_exts):
+            det = hdu.header.get('DETECTOR')
+            try:
+                det_i = int(det) if det is not None else None
+            except (TypeError, ValueError):
+                det_i = None
+            if det_i is None:
+                is_pc = order == 0 and len(sci_exts) == 4
+            else:
+                is_pc = det_i == 1
+            if is_pc:
+                pc_hdu = hdu
+                break
+        if pc_hdu is None:
+            return None
+        stats = _wfpc2_chip_signal_stats(pc_hdu.data)
+        prim = hdul[0].header
+        stats['quality'] = str(prim.get('QUALITY') or '').strip().upper()
+        stats['filter'] = str(
+            prim.get('FILTNAM1') or prim.get('FILTER') or ''
+        ).strip()
+        return stats
+
+
+def wfpc2_pc_is_useful(
+    metrics: dict | None,
+    *,
+    keep_snr: float | None = None,
+    keep_bright: float | None = None,
+    clean_neg: float | None = None,
+    clean_min_snr: float | None = None,
+    reject_neg: float | None = None,
+    reject_max_snr: float | None = None,
+) -> tuple[bool, str]:
+    """
+    Decide whether a WFPC2 PC chip should enter the mosaic stack.
+
+    Keep when the PC shows usable signal (high SNR proxy, enough bright
+    pixels, or a clean sparse field). Reject noise-dominated PC (high
+    negative fraction + low SNR), e.g. sn2004g F658N.
+
+    Returns ``(keep, reason)``.
+    """
+    if metrics is None:
+        return False, 'no_pc_chip'
+
+    if keep_snr is None:
+        keep_snr = float(WFPC2DataModel.PC_KEEP_SNR)
+    if keep_bright is None:
+        keep_bright = float(WFPC2DataModel.PC_KEEP_BRIGHT_FRAC)
+    if clean_neg is None:
+        clean_neg = float(WFPC2DataModel.PC_CLEAN_NEG_FRAC)
+    if clean_min_snr is None:
+        clean_min_snr = float(WFPC2DataModel.PC_CLEAN_MIN_SNR)
+    if reject_neg is None:
+        reject_neg = float(WFPC2DataModel.PC_REJECT_NEG_FRAC)
+    if reject_max_snr is None:
+        reject_max_snr = float(WFPC2DataModel.PC_REJECT_MAX_SNR)
+
+    snr = float(metrics.get('snr') or 0.0)
+    bright = float(metrics.get('bright') or 0.0)
+    neg = float(metrics.get('neg') or 0.0)
+
+    # High-negative PC must show strong real signal (galaxy/stars), not just
+    # a slightly elevated p99 from noise tails (sn2004g F658N ~snr 5.5).
+    if neg >= float(reject_neg):
+        strong = bright >= float(keep_bright) or snr >= (1.5 * float(keep_snr))
+        if strong:
+            return True, (
+                f'strong_despite_neg neg={neg:.3f} snr={snr:.2f} '
+                f'bright={bright:.4f}'
+            )
+        return False, f'noise_like neg={neg:.3f} snr={snr:.2f} bright={bright:.4f}'
+
+    if snr >= float(keep_snr):
+        return True, f'high_snr={snr:.2f}'
+    if bright >= float(keep_bright):
+        return True, f'bright_frac={bright:.4f}'
+    if neg < float(clean_neg) and snr >= float(clean_min_snr):
+        return True, f'clean_sparse neg={neg:.3f} snr={snr:.2f}'
+    if snr < float(reject_max_snr) and bright < float(keep_bright):
+        return False, f'weak_signal snr={snr:.2f} bright={bright:.4f}'
+    return True, f'marginal_keep neg={neg:.3f} snr={snr:.2f}'
+
+
 def exclude_wfpc2_pc_chip(
     c0m_path: Path,
     c1m_path: Path | None = None,
     *,
     dq_bit: int | None = None,
+    reason: str = '',
 ) -> dict:
     """
     Flag the WFPC2 PC chip (DETECTOR=1) so AstroDrizzle skips it.
 
-    Mixing PC (~0.046"/pix) with WF2-4 (~0.1"/pix) at a single output scale
-    leaves noisy PC pyramids around galaxy cores (e.g. sn2004g F658N). Mosaic
-    coadds use the three WF chips only; PC remains on disk for chip-level work.
+    Prefer :func:`maybe_exclude_wfpc2_pc_chip`, which only calls this when the
+    PC fails the useful-signal gate.
     """
     import numpy as np
 
@@ -1463,7 +1592,7 @@ def exclude_wfpc2_pc_chip(
         logger.warning(
             'WFPC2 PC exclude: missing DQ %s for %s', dq_path.name, sci_path.name
         )
-        return {'n_pc': 0, 'skipped': True}
+        return {'n_pc': 0, 'skipped': True, 'excluded': False}
 
     n_pc = 0
     sci_model = as_datamodel(sci_path)
@@ -1515,19 +1644,75 @@ def exclude_wfpc2_pc_chip(
             dq_hdu.data = dq.astype(dq_hdu.data.dtype, copy=False)
             n_pc += 1
         if n_pc:
-            sci_hdul[0].header['ST123NPC'] = (
-                True,
-                'WFPC2 PC chip excluded from mosaic drizzle',
-            )
+            note = 'WFPC2 PC excluded from mosaic drizzle'
+            if reason:
+                note = f'{note}: {reason}'[:68]
+            sci_hdul[0].header['ST123NPC'] = (True, note)
         sci_hdul.flush()
         dq_hdul.flush()
     logger.info(
-        'WFPC2 PC exclude %s: flagged %d PC chip(s) (bit=%d)',
+        'WFPC2 PC exclude %s: flagged %d PC chip(s) (bit=%d reason=%s)',
         sci_path.name,
         n_pc,
         int(dq_bit),
+        reason or 'forced',
     )
-    return {'n_pc': n_pc, 'skipped': False}
+    return {'n_pc': n_pc, 'skipped': False, 'excluded': n_pc > 0, 'reason': reason}
+
+
+def maybe_exclude_wfpc2_pc_chip(
+    c0m_path: Path,
+    c1m_path: Path | None = None,
+    *,
+    dq_bit: int | None = None,
+    force: bool = False,
+) -> dict:
+    """
+    Exclude WFPC2 PC from mosaic drizzle only when it fails the useful-signal gate.
+
+    Useful PC (galaxy / stars that deepen S/N) is kept. Noise-like PC
+    (high negative fraction, low SNR proxy -- e.g. sn2004g F658N) is blanked.
+    Pass *force* to always exclude (legacy / tests).
+    """
+    sci_path = Path(c0m_path)
+    metrics = wfpc2_pc_chip_metrics(sci_path)
+    if force:
+        keep, reason = False, 'forced'
+    else:
+        keep, reason = wfpc2_pc_is_useful(metrics)
+
+    if keep:
+        try:
+            with as_datamodel(sci_path).open(mode='update') as hdul:
+                note = f'WFPC2 PC kept for mosaic: {reason}'[:68]
+                hdul[0].header['ST123PCK'] = (True, note)
+                hdul.flush()
+        except Exception as exc:
+            logger.debug('Could not stamp ST123PCK on %s: %s', sci_path.name, exc)
+        logger.info(
+            'WFPC2 PC keep %s (%s; snr=%.2f bright=%.4f neg=%.3f)',
+            sci_path.name,
+            reason,
+            float((metrics or {}).get('snr') or 0.0),
+            float((metrics or {}).get('bright') or 0.0),
+            float((metrics or {}).get('neg') or 0.0),
+        )
+        return {
+            'n_pc': 0,
+            'skipped': False,
+            'excluded': False,
+            'kept': True,
+            'reason': reason,
+            'metrics': metrics,
+        }
+
+    out = exclude_wfpc2_pc_chip(
+        sci_path, c1m_path, dq_bit=dq_bit, reason=reason
+    )
+    out['kept'] = False
+    out['reason'] = reason
+    out['metrics'] = metrics
+    return out
 
 
 def _pixel_scale_arcsec_from_wcs(wcs_like) -> float:
