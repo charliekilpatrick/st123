@@ -1169,6 +1169,7 @@ def _stage_drizzle_input(
         pass
 
     # WFPC2: mask overscan / bad-edge strips in c1m and blank extreme negatives.
+    # Also drop the PC chip so mosaic coadds use WF2-4 at ~0.1"/pix only.
     if '_c0m.' in dst.name.lower():
         c1m_dst = dst.with_name(
             dst.name.replace('_c0m.', '_c1m.').replace('_C0M.', '_C1M.')
@@ -1179,6 +1180,12 @@ def _stage_drizzle_input(
             except Exception as exc:
                 logger.warning(
                     'WFPC2 overscan mask failed for %s: %s', dst.name, exc
+                )
+            try:
+                exclude_wfpc2_pc_chip(dst, c1m_dst)
+            except Exception as exc:
+                logger.warning(
+                    'WFPC2 PC exclude failed for %s: %s', dst.name, exc
                 )
 
     with as_datamodel(dst).open(mode='update') as hdul:
@@ -1420,12 +1427,107 @@ def _default_final_scale(instrument: str) -> float | None:
     """Native-ish plate scale (arcsec/pix); ``None`` lets AstroDrizzle decide."""
     inst = instrument.lower()
     if inst == 'wfpc2':
-        return 0.046
+        # WF chips (~0.1"/pix). PC is excluded from mosaic drizzle inputs, so
+        # do not undersample the stack at the PC plate scale.
+        return 0.10
     if inst == 'acs':
         return 0.05
     if inst == 'wfc3':
         return 0.04
     return None
+
+
+def exclude_wfpc2_pc_chip(
+    c0m_path: Path,
+    c1m_path: Path | None = None,
+    *,
+    dq_bit: int | None = None,
+) -> dict:
+    """
+    Flag the WFPC2 PC chip (DETECTOR=1) so AstroDrizzle skips it.
+
+    Mixing PC (~0.046"/pix) with WF2-4 (~0.1"/pix) at a single output scale
+    leaves noisy PC pyramids around galaxy cores (e.g. sn2004g F658N). Mosaic
+    coadds use the three WF chips only; PC remains on disk for chip-level work.
+    """
+    import numpy as np
+
+    if dq_bit is None:
+        dq_bit = int(WFPC2DataModel.OVERSCAN_DQ_BIT)
+
+    sci_path = Path(c0m_path)
+    dq_path = Path(c1m_path) if c1m_path is not None else None
+    if dq_path is None:
+        dq_path = WFPC2DataModel.c1m_path_for(sci_path)
+    if not dq_path.is_file():
+        logger.warning(
+            'WFPC2 PC exclude: missing DQ %s for %s', dq_path.name, sci_path.name
+        )
+        return {'n_pc': 0, 'skipped': True}
+
+    n_pc = 0
+    sci_model = as_datamodel(sci_path)
+    with sci_model.open(mode='update') as sci_hdul, sci_model.open_dq(
+        mode='update'
+    ) as dq_hdul:
+        sci_exts = [
+            (i, h)
+            for i, h in enumerate(sci_hdul)
+            if getattr(h, 'name', '') == 'SCI' and h.data is not None
+        ]
+        for order, (sci_i, sci_hdu) in enumerate(sci_exts):
+            det = sci_hdu.header.get('DETECTOR')
+            try:
+                det_i = int(det) if det is not None else None
+            except (TypeError, ValueError):
+                det_i = None
+            # DETECTOR=1 is PC; also treat the first SCI as PC when unlabeled.
+            if det_i is None:
+                is_pc = order == 0 and len(sci_exts) == 4
+            else:
+                is_pc = det_i == 1
+            if not is_pc:
+                continue
+            if sci_i < len(dq_hdul) and dq_hdul[sci_i].data is not None:
+                dq_hdu = dq_hdul[sci_i]
+            else:
+                dq_scis = [
+                    h
+                    for h in dq_hdul
+                    if getattr(h, 'name', '') == 'SCI' and h.data is not None
+                ]
+                if order >= len(dq_scis):
+                    continue
+                dq_hdu = dq_scis[order]
+            data = np.asarray(sci_hdu.data, dtype=np.float32)
+            dq = np.asarray(dq_hdu.data).copy()
+            if dq.shape != data.shape:
+                logger.warning(
+                    'WFPC2 PC exclude skip %s ext %d: SCI %s vs DQ %s',
+                    sci_path.name,
+                    sci_i,
+                    data.shape,
+                    dq.shape,
+                )
+                continue
+            dq[:] = np.bitwise_or(dq.astype(np.int32), int(dq_bit))
+            sci_hdu.data = np.zeros_like(data)
+            dq_hdu.data = dq.astype(dq_hdu.data.dtype, copy=False)
+            n_pc += 1
+        if n_pc:
+            sci_hdul[0].header['ST123NPC'] = (
+                True,
+                'WFPC2 PC chip excluded from mosaic drizzle',
+            )
+        sci_hdul.flush()
+        dq_hdul.flush()
+    logger.info(
+        'WFPC2 PC exclude %s: flagged %d PC chip(s) (bit=%d)',
+        sci_path.name,
+        n_pc,
+        int(dq_bit),
+    )
+    return {'n_pc': n_pc, 'skipped': False}
 
 
 def _pixel_scale_arcsec_from_wcs(wcs_like) -> float:

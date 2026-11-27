@@ -96,6 +96,8 @@ def collect_footprint_weight_paths(
     *,
     exclude: Iterable[PathLike] | None = None,
     include_miri_raw: bool = True,
+    include_hst: bool = True,
+    include_miri: bool = True,
 ) -> list[Path]:
     """
     Gather MIRI + HST ACS/WFC3 FITS whose footprints should weight JWST N_max.
@@ -103,6 +105,10 @@ def collect_footprint_weight_paths(
     Search order for MIRI: ``jhat_jwst`` / ``jhat`` MIRI JHAT, then
     ``raw/*mir*_cal.fits`` when JHAT is not yet available (NIRCam mosaic before
     MIRI align). HST: ``jhat_hst`` / ``jhat`` ACS and WFC3 only (no WFPC2).
+
+    Pass ``include_hst=False`` when the science set is already HST (do not
+    inflate HST-only box splits with same-mission siblings). Pass
+    ``include_miri=False`` to skip MIRI weight discovery.
     """
     work = Path(reduction_dir).expanduser().resolve()
     exclude_set = {Path(p).resolve() for p in (exclude or [])}
@@ -118,36 +124,38 @@ def collect_footprint_weight_paths(
         seen.add(rp)
         found.append(path)
 
-    # MIRI JHAT (preferred) under JWST jhat tree / legacy jhat
     n_miri_jhat = 0
-    for jhat in _candidate_jhat_dirs(work, telescope='jwst'):
-        for p in sorted(jhat.glob('*_jhat.fits')):
-            if _is_jwst_name(p.name) and _is_miri_name(p.name):
-                before = len(found)
-                _add(p)
-                if len(found) > before:
-                    n_miri_jhat += 1
+    if include_miri:
+        # MIRI JHAT (preferred) under JWST jhat tree / legacy jhat
+        for jhat in _candidate_jhat_dirs(work, telescope='jwst'):
+            for p in sorted(jhat.glob('*_jhat.fits')):
+                if _is_jwst_name(p.name) and _is_miri_name(p.name):
+                    before = len(found)
+                    _add(p)
+                    if len(found) > before:
+                        n_miri_jhat += 1
 
-    # MIRI raw cal only when JHAT is not ready yet (avoid double-counting)
-    if include_miri_raw and n_miri_jhat == 0:
-        raw = work / 'raw'
-        if raw.is_dir():
-            for p in sorted(raw.glob('jw*mir*_cal.fits')):
-                _add(p)
+        # MIRI raw cal only when JHAT is not ready yet (avoid double-counting)
+        if include_miri_raw and n_miri_jhat == 0:
+            raw = work / 'raw'
+            if raw.is_dir():
+                for p in sorted(raw.glob('jw*mir*_cal.fits')):
+                    _add(p)
 
     # HST ACS/WFC3 JHAT (per-MEF; chips expanded later via S_REGION)
-    for jhat in _candidate_jhat_dirs(work, telescope='hst'):
-        for p in sorted(jhat.glob('*_jhat.fits')):
-            if _is_jwst_name(p.name) or p.name.lower().startswith('coadd_'):
-                continue
-            if 'l3_ref' in p.parts:
-                continue
-            try:
-                inst = get_instrument(p).split('_')[0].lower()
-            except Exception:
-                continue
-            if inst in _HST_WEIGHT_INSTS:
-                _add(p)
+    if include_hst:
+        for jhat in _candidate_jhat_dirs(work, telescope='hst'):
+            for p in sorted(jhat.glob('*_jhat.fits')):
+                if _is_jwst_name(p.name) or p.name.lower().startswith('coadd_'):
+                    continue
+                if 'l3_ref' in p.parts:
+                    continue
+                try:
+                    inst = get_instrument(p).split('_')[0].lower()
+                except Exception:
+                    continue
+                if inst in _HST_WEIGHT_INSTS:
+                    _add(p)
 
     logger.info(
         'Footprint weights: %d file(s) (MIRI JHAT/raw + HST ACS/WFC3)',

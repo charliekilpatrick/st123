@@ -246,6 +246,9 @@ def test_collect_footprint_weight_paths_hst_acs_wfc3_skips_wfpc2(tmp_path: Path)
     found = collect_footprint_weight_paths(work)
     assert set(found) == {acs.resolve(), wfc3.resolve()}
 
+    # HST-only mosaics must not weight N_max with same-mission siblings.
+    assert collect_footprint_weight_paths(work, include_hst=False) == []
+
 
 def test_collect_miri_raw_only_when_no_miri_jhat(tmp_path: Path):
     work = tmp_path / 'reduction'

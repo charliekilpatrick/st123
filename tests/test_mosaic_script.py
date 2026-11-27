@@ -461,6 +461,75 @@ def test_plan_mosaic_boxes_smoke_with_synthetic_table(tmp_path: Path):
     )
 
 
+def test_assign_exclusive_box_frames_one_owner(tmp_path: Path, monkeypatch):
+    """N_max ref partitions must not share JHAT frame membership."""
+    from astropy.wcs import WCS
+
+    from st123.stages.mosaic import mosaic as mosaic_mod
+    from st123.stages.mosaic.mosaic import MosaicBox, assign_exclusive_box_frames
+
+    def _wcs() -> WCS:
+        w = WCS(naxis=2)
+        w.wcs.crpix = [5.0, 5.0]
+        w.wcs.cdelt = [-0.01, 0.01]
+        w.wcs.crval = [180.0, 0.0]
+        w.wcs.ctype = ['RA---TAN', 'DEC--TAN']
+        w.pixel_shape = (10, 10)
+        return w
+
+    shared = ['/fake/a_jhat.fits', '/fake/b_jhat.fits', '/fake/c_jhat.fits']
+    boxes = [
+        MosaicBox(
+            group_id=0,
+            box_id=0,
+            outdir=tmp_path / 'ref_0',
+            bbox=None,
+            frames=list(shared),
+            wcs=_wcs(),
+        ),
+        MosaicBox(
+            group_id=0,
+            box_id=1,
+            outdir=tmp_path / 'ref_1',
+            bbox=None,
+            frames=list(shared),
+            wcs=_wcs(),
+        ),
+    ]
+
+    # a prefers box0, b prefers box1, c ties on frac -> lower box_id (0).
+    scores = {
+        '/fake/a_jhat.fits': {0: 0.9, 1: 0.2},
+        '/fake/b_jhat.fits': {0: 0.1, 1: 0.8},
+        '/fake/c_jhat.fits': {0: 0.5, 1: 0.5},
+    }
+
+    def _fake_fracs(paths, bbox, mosaic_wcs=None, min_overlap=0.0):
+        # stamp_sky_polygon is identical for both stub WCSes; disambiguate by
+        # which box is currently being scored via call order.
+        call_i = _fake_fracs.n  # type: ignore[attr-defined]
+        _fake_fracs.n = call_i + 1  # type: ignore[attr-defined]
+        box_idx = call_i % 2
+        out = []
+        for path in paths:
+            frac = scores[str(path)][box_idx]
+            if frac >= float(min_overlap):
+                out.append((str(path), float(frac)))
+        return out
+
+    _fake_fracs.n = 0  # type: ignore[attr-defined]
+    monkeypatch.setattr(mosaic_mod, 'frame_box_overlap_fractions', _fake_fracs)
+    monkeypatch.setattr(
+        mosaic_mod, 'stamp_sky_polygon', lambda _wcs: object()
+    )
+
+    assign_exclusive_box_frames(boxes, min_overlap=0.01)
+    assert boxes[0].frames == ['/fake/a_jhat.fits', '/fake/c_jhat.fits']
+    assert boxes[1].frames == ['/fake/b_jhat.fits']
+    owned = boxes[0].frames + boxes[1].frames
+    assert len(owned) == len(set(owned)) == 3
+
+
 def test_collect_unaligned_hst_raw_frames(tmp_path: Path):
     from st123.stages.mosaic.hst_drizzle import collect_unaligned_hst_raw_frames
 

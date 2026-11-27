@@ -338,6 +338,12 @@ def test_assign_footprint_groups_requires_ten_percent():
     assert helpers.footprint_mutual_overlap_fraction(same, corner) == pytest.approx(0.07)
     assert helpers.assign_footprint_groups([same, corner]) == [0, 1]
 
+    # Nested small pointing inside a large mosaic merges via containment.
+    nested = box(2, 2, 4, 4)
+    assert helpers.footprint_overlap_fraction(same, nested) == pytest.approx(1.0)
+    assert helpers.footprint_mutual_overlap_fraction(same, nested) == pytest.approx(0.04)
+    assert helpers.assign_footprint_groups([same, nested]) == [0, 0]
+
     # Chain: the third frame misses the seed but overlaps the bridge by 30%.
     bridge = box(12, 0, 22, 10)
     assert helpers.footprint_overlap_fraction(same, bridge) == 0.0

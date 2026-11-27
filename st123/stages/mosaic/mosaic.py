@@ -732,24 +732,49 @@ def filter_frames_overlapping_box(
     space (as produced by :class:`split_observations`). Otherwise *bbox*
     must already be a sky-coordinate polygon (RA/Dec degrees).
     """
+    scored = frame_box_overlap_fractions(
+        paths, bbox, mosaic_wcs=mosaic_wcs, min_overlap=min_overlap
+    )
+    return [path for path, _frac in scored]
+
+
+def frame_box_overlap_fractions(
+    paths: Sequence[str | Path],
+    bbox,
+    *,
+    mosaic_wcs: wcs.WCS | None = None,
+    min_overlap: float = 0.0,
+) -> list[tuple[str, float]]:
+    """
+    Return ``(path, overlap_fraction)`` for frames overlapping *bbox*.
+
+    Fraction is intersection area over the frame footprint area. Frames
+    below *min_overlap* are omitted.
+    """
     import shapely
 
     if bbox is None:
-        return [str(p) for p in paths]
+        return [(str(p), 1.0) for p in paths]
 
     if mosaic_wcs is not None:
-        box_poly = shapely.geometry.shape(bbox) if not hasattr(bbox, 'intersection') else bbox
+        box_poly = (
+            shapely.geometry.shape(bbox)
+            if not hasattr(bbox, 'intersection')
+            else bbox
+        )
     else:
         box_poly = bbox
 
-    kept: list[str] = []
+    out: list[tuple[str, float]] = []
     for path in paths:
         try:
             sky = _sky_footprint_coords(path)
             if mosaic_wcs is not None:
                 px, py = mosaic_wcs.world_to_pixel_values(sky[:, 0], sky[:, 1])
                 frame_poly = shapely.Polygon(
-                    np.column_stack([np.asarray(px, dtype=float), np.asarray(py, dtype=float)])
+                    np.column_stack(
+                        [np.asarray(px, dtype=float), np.asarray(py, dtype=float)]
+                    )
                 )
             else:
                 frame_poly = shapely.Polygon(sky)
@@ -757,16 +782,79 @@ def filter_frames_overlapping_box(
                 frame_poly = frame_poly.buffer(0)
             if frame_poly.is_empty or frame_poly.area <= 0:
                 continue
-            frac = box_poly.intersection(frame_poly).area / frame_poly.area
+            frac = float(box_poly.intersection(frame_poly).area / frame_poly.area)
             if frac >= float(min_overlap):
-                kept.append(str(path))
+                out.append((str(path), frac))
         except Exception as exc:
             logger.warning(
                 'Could not test box overlap for %s (%s); dropping',
                 path,
                 exc,
             )
-    return kept
+    return out
+
+
+def assign_exclusive_box_frames(
+    boxes: Sequence[MosaicBox],
+    *,
+    min_overlap: float = 0.01,
+) -> None:
+    """
+    Assign each JHAT frame to exactly one mosaic box (max stamp overlap).
+
+    Mutates ``box.frames`` in place. Frames that miss every stamp below
+    *min_overlap* are dropped. Ties prefer the lower ``box_id``.
+    """
+    box_list = list(boxes)
+    if len(box_list) <= 1:
+        return
+
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for box in box_list:
+        for path in box.frames:
+            key = str(Path(path).resolve()) if Path(path).exists() else str(path)
+            if key in seen:
+                continue
+            seen.add(key)
+            candidates.append(str(path))
+
+    if not candidates:
+        return
+
+    scores: dict[str, list[tuple[float, int, int]]] = {p: [] for p in candidates}
+    for idx, box in enumerate(box_list):
+        sky_poly = stamp_sky_polygon(box.wcs) if box.wcs is not None else None
+        if sky_poly is None:
+            continue
+        for path, frac in frame_box_overlap_fractions(
+            candidates, sky_poly, mosaic_wcs=None, min_overlap=0.0
+        ):
+            if frac < float(min_overlap):
+                continue
+            # Sort key: higher frac wins; then lower box_id; then earlier idx.
+            try:
+                box_id_key = int(box.box_id)  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                box_id_key = idx
+            scores.setdefault(path, []).append((float(frac), -box_id_key, -idx))
+
+    assigned: dict[int, list[str]] = {i: [] for i in range(len(box_list))}
+    for path, hits in scores.items():
+        if not hits:
+            continue
+        hits.sort(reverse=True)
+        _frac, _bid, neg_idx = hits[0]
+        assigned[-neg_idx].append(path)
+
+    for idx, box in enumerate(box_list):
+        box.frames = assigned.get(idx, [])
+        logger.info(
+            'Exclusive box frames: group=%s box=%s -> %d frame(s)',
+            box.group_id,
+            box.box_id,
+            len(box.frames),
+        )
 
 
 def filter_frames_covering_point(
@@ -2058,7 +2146,9 @@ def plan_mosaic_boxes(
     existing on-disk stamps by sky center so replans do not renumber regions.
     When *footprint_weights* is ``auto`` and not *full_group*, overlapping
     footprints from missions **not** already in *inputfiles* still count toward
-    ``N_max`` (legacy JWST-only weighting of MIRI/HST).
+    ``N_max`` (legacy JWST-only weighting of MIRI/HST). HST science sets do
+    not weight themselves. Frame membership per ref is exclusive (max stamp
+    overlap) so N_max partitions do not share JHAT inputs.
     """
     base = Path(base_dir).expanduser().resolve()
     paths = [str(Path(p).expanduser().resolve()) for p in inputfiles]
@@ -2077,6 +2167,17 @@ def plan_mosaic_boxes(
         group_dirs={int(k): v for k, v in group_dirs.items()},
     )
 
+    # Missions already in the science set must not also inflate N_max.
+    science_insts = {
+        str(inst).split('_')[0].lower()
+        for inst in table['instrument']
+        if inst is not None
+    }
+    has_jwst = bool(science_insts & {'nircam', 'miri', 'niriss'})
+    has_hst = bool(science_insts & {'acs', 'wfc3', 'wfpc2'})
+    weight_include_hst = bool(has_jwst and not has_hst)
+    weight_include_miri = bool(has_jwst and 'miri' not in science_insts)
+
     weights_mode = str(footprint_weights or 'none').lower()
     for group_id in ngroups:
         gid = int(group_id)
@@ -2093,6 +2194,8 @@ def plan_mosaic_boxes(
             weight_files = collect_footprint_weight_paths(
                 base,
                 exclude=list(group_table['image']),
+                include_hst=weight_include_hst,
+                include_miri=weight_include_miri,
             )
             if weight_files and split_seed.wcs is not None:
                 weight_pgons = build_weight_pgons(weight_files, split_seed.wcs)
@@ -2152,10 +2255,12 @@ def plan_mosaic_boxes(
                     box_ids,
                 )
 
+        group_boxes: list[MosaicBox] = []
         for i, box_id in enumerate(box_ids):
             box_outdir = Path(outdir) / mosaic_box_dirname(box_id)
             box_outdir.mkdir(parents=True, exist_ok=True)
             # Prefer an on-disk stamp WCS so remosaics keep the same sky grid.
+            # Fresh plans (after wiping reference/) write the new sliced stamp.
             stamp = load_stamp_wcs(box_outdir)
             if stamp is None:
                 stamp = wcs_without_observatory(sliced_wcs[i])
@@ -2172,7 +2277,7 @@ def plan_mosaic_boxes(
             if not frames:
                 # Fall back to the planner's split membership.
                 frames = [str(p) for p in split_obs.subimages[i]]
-            plan.boxes.append(
+            group_boxes.append(
                 MosaicBox(
                     group_id=gid,
                     box_id=box_id,
@@ -2182,6 +2287,9 @@ def plan_mosaic_boxes(
                     wcs=stamp,
                 )
             )
+        if not full_group and len(group_boxes) > 1:
+            assign_exclusive_box_frames(group_boxes, min_overlap=0.01)
+        plan.boxes.extend(group_boxes)
     return plan
 
 

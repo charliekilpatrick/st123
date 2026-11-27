@@ -479,6 +479,9 @@ def get_sky_pgons(table: Table) -> np.ndarray:
 # smaller area alone would join WFPC2 to ACS: the corner is 16% of the
 # WFPC2 frame and only 7% of the ACS frame.
 GROUP_MIN_OVERLAP = 0.10
+# Nested / nearly-nested footprints merge even when mutual overlap is low
+# (small pointing fully inside a large mosaic). Glancing corners stay split.
+GROUP_CONTAINMENT_OVERLAP = 0.50
 
 
 def _footprint_areas(poly_a, poly_b) -> tuple[float, float, float] | None:
@@ -515,16 +518,45 @@ def footprint_mutual_overlap_fraction(poly_a, poly_b) -> float:
     return min(inter / area_a, inter / area_b)
 
 
+def footprints_should_merge(
+    poly_a,
+    poly_b,
+    *,
+    min_overlap: float = GROUP_MIN_OVERLAP,
+    containment: float = GROUP_CONTAINMENT_OVERLAP,
+) -> float:
+    """
+    Score for merging two footprints, or ``-1`` when they should stay split.
+
+    Merge when mutual overlap is at least *min_overlap* (both unions share
+    that fraction), or when the smaller footprint is at least *containment*
+    covered by the larger (nested pointings inside a wide mosaic).
+    """
+    areas = _footprint_areas(poly_a, poly_b)
+    if areas is None:
+        return -1.0
+    area_a, area_b, inter = areas
+    mutual = min(inter / area_a, inter / area_b)
+    if mutual + 1.0e-12 >= float(min_overlap):
+        return float(mutual)
+    contained = inter / min(area_a, area_b)
+    if contained + 1.0e-12 >= float(containment):
+        return float(contained)
+    return -1.0
+
+
 def assign_footprint_groups(
     pgons,
     min_overlap: float = GROUP_MIN_OVERLAP,
+    containment: float = GROUP_CONTAINMENT_OVERLAP,
 ) -> list[int]:
     """
     Connected groups from sky polygons.
 
     Two clusters merge when the shared area is at least *min_overlap* of
-    each footprint union. A frame that misses the seed still joins when
-    an intermediate frame clears the cut with both.
+    each footprint union, or when the smaller union is at least
+    *containment* inside the larger (nested fields). A frame that misses
+    the seed still joins when an intermediate frame clears the cut with both.
     """
     n = len(pgons)
     if n == 0:
@@ -549,10 +581,13 @@ def assign_footprint_groups(
         best_pair: tuple[int, int] | None = None
         for ia, root_a in enumerate(roots):
             for root_b in roots[ia + 1 :]:
-                frac = footprint_mutual_overlap_fraction(
-                    unions[root_a], unions[root_b]
+                frac = footprints_should_merge(
+                    unions[root_a],
+                    unions[root_b],
+                    min_overlap=min_overlap,
+                    containment=containment,
                 )
-                if frac + 1.0e-12 < float(min_overlap):
+                if frac < 0.0:
                     continue
                 if frac > best_frac:
                     best_frac = frac
@@ -575,8 +610,9 @@ def edit_visits_groups(table: Table) -> Table:
     """
     Renumber visits and assign spatial ``group`` IDs from footprint overlap.
 
-    Groups merge only when the shared area is at least
-    :data:`GROUP_MIN_OVERLAP` of each footprint union. Visits whose frames
+    Groups merge when mutual overlap clears :data:`GROUP_MIN_OVERLAP`, or
+    when a smaller footprint is nested
+    (:data:`GROUP_CONTAINMENT_OVERLAP`). Visits whose frames
     land in more than one group are collapsed to the minimum group index.
 
     Parameters

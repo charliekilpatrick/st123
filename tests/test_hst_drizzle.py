@@ -10,10 +10,12 @@ from astropy.io import fits
 
 from st123.stages.mosaic.hst_drizzle import (
     _assert_drizzle_product_nonempty,
+    _default_final_scale,
     _finalize_drizzle_product,
     _header_exptime,
     _repair_zero_exptime,
     astrodrizzle_cr_flags,
+    exclude_wfpc2_pc_chip,
     fill_drizzle_uncovered_with_sky,
     group_hst_frames,
     mask_wfc3_ir_bad_pixels,
@@ -173,6 +175,36 @@ def test_dolphot_prep_parser_accepts_hst_instruments():
         assert args.instruments == [inst]
         assert resolve_photometry_instrument(args.instruments) == inst
         assert args.base_dir == '/data/HST/SN'
+
+
+def test_exclude_wfpc2_pc_chip_flags_detector_1(tmp_path: Path):
+    ny = nx = 32
+    primary = fits.PrimaryHDU()
+    primary.header['INSTRUME'] = 'WFPC2'
+    sci_hdus = [primary]
+    dq_hdus = [fits.PrimaryHDU()]
+    for det in (1, 2, 3, 4):
+        sci = fits.ImageHDU(np.full((ny, nx), float(det), dtype=np.float32), name='SCI')
+        sci.header['DETECTOR'] = det
+        sci_hdus.append(sci)
+        dq_hdus.append(
+            fits.ImageHDU(np.zeros((ny, nx), dtype=np.int16), name='SCI')
+        )
+    c0m = tmp_path / 'u_pc_c0m.fits'
+    c1m = tmp_path / 'u_pc_c1m.fits'
+    fits.HDUList(sci_hdus).writeto(c0m)
+    fits.HDUList(dq_hdus).writeto(c1m)
+
+    summary = exclude_wfpc2_pc_chip(c0m, c1m)
+    assert summary['n_pc'] == 1
+    with fits.open(c0m) as hdul:
+        assert float(np.nanmax(hdul[1].data)) == 0.0
+        assert float(np.nanmax(hdul[2].data)) == 2.0
+        assert hdul[0].header.get('ST123NPC') is True
+    with fits.open(c1m) as hdul:
+        assert int(hdul[1].data[0, 0]) & WFPC2DataModel.OVERSCAN_DQ_BIT
+        assert int(hdul[2].data[0, 0]) == 0
+    assert _default_final_scale('wfpc2') == pytest.approx(0.10)
 
 
 def test_mask_wfpc2_overscan_flags_edges_and_floor(tmp_path: Path):
