@@ -147,7 +147,7 @@ def test_visit_relative_recovery_skips_bad_expflag(tmp_path: Path):
         }
     ]
     recover_failed_hst_visit_relative(results, out, pipeline_fallback=True)
-    assert results[0]['status'] == 'failed'
+    assert results[0]['status'] == 'skipped'
     assert results[0]['align_mode'] == 'REJECTED_EXPFLAG'
     assert results[0]['outpath'] is None
     assert not list(out.glob('*_jhat.fits'))
@@ -191,6 +191,148 @@ def _wfc3_ir_flt(
     return path
 
 
+def test_filter_hst_imaging_for_stage_shared_api(tmp_path: Path):
+    """One ingest API covers EXPFLAG + spectroscopy (+ optional IR floor)."""
+    from st123.datamodels.hst import filter_hst_imaging_for_stage
+
+    imaging = _hst_flc(
+        tmp_path / 'ok_flc.fits',
+        expflag='NORMAL',
+        DETECTOR='UVIS',
+        FILTER='F814W',
+        APERTURE='UVIS-CENTER',
+    )
+    grism = _hst_flc(
+        tmp_path / 'grism_flt.fits',
+        expflag='NORMAL',
+        DETECTOR='IR',
+        FILTER='F160W',
+        APERTURE='GRISM1024',
+        EXPTIME=11.7,
+    )
+    bad_flag = _hst_flc(
+        tmp_path / 'bad_flc.fits',
+        expflag='TDF-DOWN',
+        FILTER='F814W',
+        APERTURE='UVIS',
+    )
+    kept, dropped = filter_hst_imaging_for_stage(
+        [imaging, grism, bad_flag],
+        stage='test-ingest',
+        apply_wfc3_ir=True,
+        log=False,
+    )
+    assert [p.name for p in kept] == ['ok_flc.fits']
+    codes = {d['code'] for d in dropped}
+    assert 'REJECTED_SPECTROSCOPY' in codes
+    assert 'REJECTED_EXPFLAG' in codes
+
+
+def test_filter_paths_for_stage_drops_nircam_grism(tmp_path: Path):
+    """Shared path API uses InstrumentDataModel.is_imaging for JWST grism."""
+    from st123.datamodels.instrument import filter_paths_for_stage
+
+    imaging = tmp_path / 'jw_nrca1_cal.fits'
+    grism = tmp_path / 'jw_nrca1_grism_cal.fits'
+    fits.PrimaryHDU(
+        header=fits.Header(
+            {
+                'TELESCOP': 'JWST',
+                'INSTRUME': 'NIRCAM',
+                'FILTER': 'F150W',
+                'PUPIL': 'CLEAR',
+                'DETECTOR': 'NRCA1',
+            }
+        )
+    ).writeto(imaging)
+    fits.PrimaryHDU(
+        header=fits.Header(
+            {
+                'TELESCOP': 'JWST',
+                'INSTRUME': 'NIRCAM',
+                'FILTER': 'F150W',
+                'PUPIL': 'GRISMR',
+                'DETECTOR': 'NRCA1',
+            }
+        )
+    ).writeto(grism)
+    kept = filter_paths_for_stage(
+        [imaging, grism], stage='test-jwst-ingest'
+    )
+    assert [p.name for p in kept] == ['jw_nrca1_cal.fits']
+
+
+def test_hst_spectroscopy_aperture_and_filter_gate(tmp_path: Path):
+    """Grism/prism apertures and G### filters are skipped for imaging stages."""
+    from st123.datamodels.hst import (
+        filter_non_imaging_hst_frames,
+        hst_non_imaging_reason,
+        is_hst_imaging_frame,
+        is_hst_spectroscopic_aperture,
+        is_hst_spectroscopic_filter,
+    )
+
+    assert is_hst_spectroscopic_aperture('GRISM1024')
+    assert is_hst_spectroscopic_aperture('IR-GRISM512')
+    assert is_hst_spectroscopic_aperture('UVIS-GRISM')
+    assert is_hst_spectroscopic_aperture('PRISM')
+    assert not is_hst_spectroscopic_aperture('IR')
+    assert not is_hst_spectroscopic_aperture('UVIS-CENTER')
+    assert not is_hst_spectroscopic_aperture('WFC')
+
+    assert is_hst_spectroscopic_filter('G102')
+    assert is_hst_spectroscopic_filter('G141')
+    assert is_hst_spectroscopic_filter('G280')
+    assert is_hst_spectroscopic_filter('G800L')
+    assert not is_hst_spectroscopic_filter('F814W')
+    assert not is_hst_spectroscopic_filter('F160W')
+
+    # Short direct through GRISM1024 (ie5401-class) -- imaging filter, skip.
+    grism_direct = _hst_flc(
+        tmp_path / 'ie5401exq_flt.fits',
+        expflag='NORMAL',
+        DETECTOR='IR',
+        FILTER='F160W',
+        APERTURE='GRISM1024',
+        OBSTYPE='IMAGING',
+    )
+    # Pure grism element on an imaging aperture.
+    g280 = _hst_flc(
+        tmp_path / 'g280_flc.fits',
+        expflag='NORMAL',
+        DETECTOR='UVIS',
+        FILTER='G280',
+        APERTURE='UVIS-CENTER',
+    )
+    g800 = _hst_flc(
+        tmp_path / 'g800_flc.fits',
+        expflag='NORMAL',
+        INSTRUME='ACS',
+        FILTER='G800L',
+        APERTURE='WFC',
+    )
+    imaging = _hst_flc(
+        tmp_path / 'deep_flt.fits',
+        expflag='NORMAL',
+        DETECTOR='IR',
+        FILTER='F160W',
+        APERTURE='IR',
+    )
+
+    assert 'APERTURE' in (hst_non_imaging_reason(grism_direct) or '')
+    assert 'G280' in (hst_non_imaging_reason(g280) or '')
+    assert 'G800L' in (hst_non_imaging_reason(g800) or '')
+    assert hst_non_imaging_reason(imaging) is None
+    assert is_hst_imaging_frame(imaging)
+    assert not is_hst_imaging_frame(grism_direct)
+
+    kept, dropped = filter_non_imaging_hst_frames(
+        [grism_direct, g280, g800, imaging]
+    )
+    assert [p.resolve() for p in kept] == [imaging.resolve()]
+    assert len(dropped) == 3
+
+
 def test_wfc3_ir_nextend_and_exptime_gate(tmp_path: Path):
     from st123.datamodels.hst import (
         filter_unusable_wfc3_ir_frames,
@@ -220,3 +362,58 @@ def test_wfc3_ir_nextend_and_exptime_gate(tmp_path: Path):
     assert good.resolve() in [p.resolve() for p in kept]
     assert uvis.resolve() in [p.resolve() for p in kept]
     assert len(dropped) == 2
+
+
+def test_prepare_filter_drizzle_soft_skips_short_ir_only(tmp_path: Path):
+    """Filter groups with only unusable IR snaps soft-skip (not fail)."""
+    from st123.stages.mosaic.hst_drizzle import _prepare_filter_drizzle
+
+    tiny = _wfc3_ir_flt(tmp_path / 'ie5401fbq_flt.fits', nextend=5, exptime=8.8)
+    with fits.open(tiny, mode='update') as hdul:
+        hdul[0].header['FILTER'] = 'F105W'
+        hdul.flush()
+    rec = _prepare_filter_drizzle(
+        'wfc3',
+        'f105w',
+        [tiny],
+        outdir=tmp_path,
+        group_id=0,
+        box_id=0,
+    )
+    assert rec['status'] == 'skipped'
+    assert 'No frames remain' in str(rec.get('error') or '')
+
+
+def test_alignment_summary_counts_quality_skips(tmp_path: Path):
+    from st123.stages.alignment.hst_jhat import write_hst_alignment_summary
+    import json
+
+    results = [
+        {
+            'path': 'a_flt.fits',
+            'status': 'ok',
+            'outpath': 'a_jhat.fits',
+            'error': None,
+        },
+        {
+            'path': 'b_flt.fits',
+            'status': 'skipped',
+            'outpath': None,
+            'error': 'unusable WFC3/IR: EXPTIME=8.8s < 10s',
+            'align_mode': 'REJECTED_WFC3_IR',
+        },
+        {
+            'path': 'c_flt.fits',
+            'status': 'failed',
+            'outpath': None,
+            'error': 'boom',
+        },
+    ]
+    path = write_hst_alignment_summary(
+        results, tmp_path / 'alignment_summary.json'
+    )
+    payload = json.loads(path.read_text())
+    assert payload['n_ok'] == 1
+    assert payload['n_failed'] == 1
+    assert payload['n_skipped'] == 1
+    assert payload['n_total'] == 3

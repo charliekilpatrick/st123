@@ -31,7 +31,7 @@ from st123.utils.logging import shutdown_logging
 logger = logging.getLogger(__name__)
 
 _PHOT_DIR_RE = re.compile(
-    r'^(?:phot|nircam|miri|acs|wfc3|wfpc2|hst|nircam_miri|nircam_hst)_(\d+)_(.+)$',
+    r'^(?:phot|nircam|miri|acs|wfc3|wfpc2|hst|euclid|nircam_miri|nircam_hst)_(\d+)_(.+)$',
     re.IGNORECASE,
 )
 
@@ -107,6 +107,9 @@ def discover_dolphot_runs(
                     candidates.extend(sorted(dolphot_root.glob(f'{prefix}*')))
             else:
                 candidates.extend(sorted(dolphot_root.glob(f'{inst}_*')))
+    elif inst in ('euclid', 'vis', 'nisp'):
+        if dolphot_root.is_dir():
+            candidates.extend(sorted(dolphot_root.glob('euclid_*')))
     else:
         if dolphot_root.is_dir():
             candidates.extend(sorted(dolphot_root.glob(f'{inst}_*')))
@@ -336,9 +339,8 @@ def _assert_run_hst_quality(run: DolphotRun) -> None:
     remosaic / re-prep is the recovery path.
     """
     from st123.datamodels.hst import (
-        filter_good_hst_frames,
+        filter_hst_imaging_for_stage,
         is_hst_science_path,
-        log_rejected_hst_frames,
     )
     from st123.stages.photometry.dolphot import parse_param_image_list
 
@@ -360,11 +362,17 @@ def _assert_run_hst_quality(run: DolphotRun) -> None:
                 break
     if not paths:
         return
-    _kept, rejected = filter_good_hst_frames(paths)
-    if rejected:
-        log_rejected_hst_frames(rejected, stage=f'run-dolphot:{run.label}')
+    _kept, dropped = filter_hst_imaging_for_stage(
+        paths,
+        stage=f'run-dolphot:{run.label}',
+        require_expflag=True,
+        missing_ok=True,
+        apply_wfc3_ir=True,
+    )
+    if dropped:
         raise RuntimeError(
-            f'{run.label}: {len(rejected)} staged HST frame(s) fail EXPFLAG; '
+            f'{run.label}: {len(dropped)} staged HST frame(s) fail imaging '
+            f'ingest ({", ".join(str(r.get("code")) for r in dropped[:3])}); '
             f're-run dolphot-prep after filtering raw/jhat'
         )
 

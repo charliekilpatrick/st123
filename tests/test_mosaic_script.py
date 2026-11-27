@@ -273,6 +273,8 @@ def test_mosaic_main_no_jhat_files(tmp_path: Path):
 
 
 def test_write_dolphot_frame_list(tmp_path: Path):
+    import json
+
     ref = tmp_path / 'coadd_0_0_f150w2_i2d.fits'
     ref.write_text('x')
     frames = [tmp_path / 'a_jhat.fits', tmp_path / 'b_jhat.fits']
@@ -285,13 +287,15 @@ def test_write_dolphot_frame_list(tmp_path: Path):
         group=0,
         box=0,
     )
-    text = Path(out).read_text()
-    assert 'group=0' in text and 'box=0' in text
-    assert str(ref.resolve()) in text
-    assert str(frames[0].resolve()) in text
+    payload = json.loads(Path(out).read_text())
+    assert payload['group'] == 0 and payload['box'] == 0
+    assert payload['dolphot']['ref'] == str(ref.resolve())
+    assert str(frames[0].resolve()) in payload['dolphot']['frames']
 
 
 def test_write_dolphot_frame_list_merges_existing(tmp_path: Path):
+    import json
+
     hst_ref = tmp_path / 'coadd_0_sn_wfc3_f160w_drz.fits'
     hst_frame = tmp_path / 'ib2q01xaq_jhat.fits'
     i2d = tmp_path / 'coadd_0_sn_f200w_i2d.fits'
@@ -308,14 +312,17 @@ def test_write_dolphot_frame_list_merges_existing(tmp_path: Path):
         group=0,
         box='sn',
     )
-    text = Path(out).read_text()
-    assert f'# ref {i2d.resolve()}' in text
-    assert str(hst_frame.resolve()) in text
-    assert str(nircam.resolve()) in text
-    assert 'box=sn' in text
+    payload = json.loads(Path(out).read_text())
+    assert payload['dolphot']['ref'] == str(i2d.resolve())
+    assert str(hst_frame.resolve()) in payload['dolphot']['frames']
+    assert str(nircam.resolve()) in payload['dolphot']['frames']
+    assert payload['box'] == 'sn'
+    assert not (tmp_path / 'dolphot_frames.txt').exists()
 
 
 def test_write_dolphot_frame_list_full_group(tmp_path: Path):
+    import json
+
     ref = tmp_path / 'coadd_0_full_f770w_i2d.fits'
     ref.write_text('x')
     frame = tmp_path / 'a_jhat.fits'
@@ -327,8 +334,8 @@ def test_write_dolphot_frame_list_full_group(tmp_path: Path):
         group=0,
         box=FULL_GROUP_LABEL,
     )
-    text = Path(out).read_text()
-    assert 'box=full' in text
+    payload = json.loads(Path(out).read_text())
+    assert payload['box'] == 'full'
 
 
 def test_apply_gwcs_removed_from_scripts_package():

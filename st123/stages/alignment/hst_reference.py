@@ -271,8 +271,9 @@ def write_detection_refcat(
     if len(sources) > int(max_sources):
         sources = sources[: int(max_sources)]
 
-    x = np.asarray(sources['xcentroid'], dtype=float)
-    y = np.asarray(sources['ycentroid'], dtype=float)
+    from st123.utils.compatibility import dao_xy_arrays
+
+    x, y = dao_xy_arrays(sources)
     ra, dec = w.all_pix2world(x, y, 0)
     flux = np.asarray(sources['flux'], dtype=float)
     flux = np.where(flux > 0, flux, np.nan)

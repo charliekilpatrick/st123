@@ -51,7 +51,7 @@ def create_parser():
     )
     parser.add_argument(
         '--telescope',
-        choices=('JWST', 'HST', 'jwst', 'hst'),
+        choices=('JWST', 'HST', 'EUCLID', 'jwst', 'hst', 'euclid'),
         default=None,
         help=(
             'Telescope tree under <base-dir>/download/ (or legacy '
@@ -62,13 +62,13 @@ def create_parser():
     )
     add_instruments_arg(
         parser,
-        default=['NIRCAM'],
+        default=None,
         help=(
             'Instrument(s) to link under download/<Telescope>/... '
-            '(default: NIRCAM). Mission aliases: hst (= ACS WFC3 WFPC2), '
-            'jwst (= NIRCAM MIRI), all (= full pipeline set), or ALL with '
-            '--telescope to link every folder under that telescope tree. '
-            'Alias: --instrument.'
+            'When omitted with --telescope, links ALL instrument folders '
+            'under that telescope tree. Without --telescope, defaults to '
+            'NIRCAM. Mission aliases: hst / jwst / euclid / all, or ALL '
+            'with --telescope. Alias: --instrument.'
         ),
     )
     parser.add_argument(
@@ -111,8 +111,15 @@ def resolve_cli_instruments(args) -> list[str]:
     ``ALL`` (any case) is preserved as a single token so
     ``--telescope HST --instruments ALL`` still means "every instrument
     folder under the HST download tree", not the full JWST+HST pipeline set.
+
+    When ``--instruments`` is omitted and ``--telescope`` is set, return
+    ``ALL`` so Euclid / HST / JWST trees link completely.
     """
     raw = list(getattr(args, 'instruments', None) or [])
+    if not raw:
+        if getattr(args, 'telescope', None):
+            return ['ALL']
+        return ['NIRCAM']
     if len(raw) == 1 and str(raw[0]).strip().upper() == 'ALL':
         return ['ALL']
     return resolve_instruments(raw) or ['NIRCAM']
@@ -138,20 +145,30 @@ def resolve_link_source_dirs(
     if source_dir is not None:
         return [Path(source_dir).expanduser()]
 
+    from st123.stages.download.mast import normalize_telescope_dirname
+
     base = Path(base_dir).expanduser()
-    tel = telescope.upper() if telescope else None
+    tel = normalize_telescope_dirname(telescope) if telescope else None
     inst = str(instrument).strip().upper()
     if inst == 'ALL':
         if tel is None:
-            raise ValueError('instrument ALL requires telescope HST|JWST')
+            raise ValueError('instrument ALL requires telescope HST|JWST|EUCLID')
         project = resolve_project_root(base)
         preferred = project / DOWNLOAD_DIR_NAME / tel
         legacy = project / tel
+        root = None
         if preferred.is_dir():
             root = preferred
         elif legacy.is_dir():
             root = legacy
         else:
+            dl = project / DOWNLOAD_DIR_NAME
+            if dl.is_dir():
+                for child in dl.iterdir():
+                    if child.is_dir() and child.name.lower() == tel.lower():
+                        root = child
+                        break
+        if root is None:
             raise ValueError(
                 f'telescope tree missing: {preferred} (or legacy {legacy})'
             )
@@ -168,6 +185,7 @@ def link_raw_tree(
     symlink_dir: Optional[PathLike] = None,
     proc_dirs: Optional[Sequence[PathLike]] = None,
     verbose: bool = False,
+    raw_dirname: str | None = None,
 ) -> int:
     """
     Symlink FITS under the telescope/instrument tree into ``reduction/raw``.
@@ -175,10 +193,10 @@ def link_raw_tree(
     Parameters
     ----------
     base_dir : path-like or None
-        Project root (contains ``download/``, ``HST/``, or ``JWST/``).
+        Project root (contains ``download/``, ``HST/``, ``JWST/``, or ``Euclid/``).
     telescope : str or None
-        ``HST`` or ``JWST`` (case-insensitive). Required when *instrument*
-        is ``ALL``.
+        ``HST``, ``JWST``, or ``EUCLID`` (case-insensitive). Required when
+        *instrument* is ``ALL``.
     instrument : str, optional
         Instrument name, or ``ALL`` to link every instrument under *telescope*.
     source_dir : path-like or None, optional
@@ -190,6 +208,9 @@ def link_raw_tree(
         Directories whose existing ``raw/`` products should be skipped.
     verbose : bool, optional
         Log source and reduction paths.
+    raw_dirname : str or None, optional
+        Leaf directory under the reduction tree (default ``raw``; Euclid
+        uses ``raw_euclid``).
 
     Returns
     -------
@@ -209,7 +230,16 @@ def link_raw_tree(
     else:
         reduction = Path('reduction').resolve()
 
-    raw_dir = str(ensure_writable_dir(Path(reduction) / 'raw', label='reduction/raw'))
+    leaf = str(raw_dirname or 'raw').strip() or 'raw'
+    if (
+        raw_dirname is None
+        and telescope is not None
+        and str(telescope).strip().upper() == 'EUCLID'
+    ):
+        leaf = 'raw_euclid'
+    raw_dir = str(
+        ensure_writable_dir(Path(reduction) / leaf, label=f'reduction/{leaf}')
+    )
 
     files: list[str] = []
     for datadir in sources:
@@ -222,34 +252,40 @@ def link_raw_tree(
         for datadir in sources:
             logger.info('Source: %s', datadir)
         logger.info('Reduction: %s', reduction)
-    from st123.datamodels.hst import (
-        is_good_hst_expflag,
-        is_hst_science_path,
-        log_rejected_hst_frames,
-    )
+    from st123.datamodels.instrument import filter_paths_for_stage
 
     logger.info('Creating symlinks for %d files under %s', len(files), raw_dir)
     n_linked = 0
-    rejected: list[str] = []
+    # Shared ingest: EXPFLAG + grism/prism (+ JWST/Euclid/Roman is_imaging).
+    # WFC3/IR EXPTIME / MEF floors stay in align/mosaic/dolphot.
+    kept = filter_paths_for_stage(
+        files,
+        stage='link-raw',
+        require_expflag=True,
+        apply_wfc3_ir=False,
+    )
+    kept_keys = {str(Path(p).resolve()) for p in kept}
+    n_dropped = 0
     for file in files:
-        if is_hst_science_path(file) and not is_good_hst_expflag(file):
-            rejected.append(file)
-            # Drop a stale symlink left from an earlier unfiltered link-raw.
-            stale = Path(raw_dir) / Path(file).name
-            if stale.is_symlink() or stale.is_file():
-                try:
-                    stale.unlink()
-                except OSError:
-                    pass
+        key = str(Path(file).resolve())
+        if key in kept_keys:
             continue
-        link_path = os.path.join(raw_dir, os.path.basename(file))
-        create_symlink(file, link_path)
+        n_dropped += 1
+        stale = Path(raw_dir) / Path(file).name
+        if stale.is_symlink() or stale.is_file():
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+        logger.info('link-raw: skip %s (non-imaging ingest)', Path(file).name)
+    for path in kept:
+        link_path = os.path.join(raw_dir, path.name)
+        create_symlink(str(path), link_path)
         n_linked += 1
-    if rejected:
-        log_rejected_hst_frames(rejected, stage='link-raw')
+    if n_dropped:
         logger.warning(
-            'link-raw: skipped %d bad-EXPFLAG HST file(s); linked %d',
-            len(rejected),
+            'link-raw: skipped %d file(s) at imaging ingest; linked %d',
+            n_dropped,
             n_linked,
         )
     return len(files)

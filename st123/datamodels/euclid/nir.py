@@ -53,6 +53,11 @@ class EuclidNIRDataModel(EuclidDataModel):
         'H': 1.771,
     }
     PIXEL_SCALE_ARCSEC: float = 0.30
+    # dolphotEuclid.pdf Sec. 4.1 (FitSky=2): NISP RAper=2; outer RSky2 matches base.
+    DOLPHOT_IMAGE_PARAMS: dict[str, str] = {
+        'raper': '2',
+        'rsky2': '3 7',
+    }
     DETECTOR_COUNT: int = 16
     DETECTOR_SHAPE: tuple[int, int] = (2048, 2048)
     FIELD_OF_VIEW_DEG2: float = 0.55

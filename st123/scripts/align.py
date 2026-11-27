@@ -117,13 +117,15 @@ def create_parser(default_data_dir: Path | None = None):
     )
     parser.add_argument(
         '--telescope',
-        choices=('jwst', 'hst'),
+        choices=('jwst', 'hst', 'euclid'),
         default=None,
         help=(
             'Mission shorthand, equivalent to the default --instruments set: '
             'hst -> ACS WFC3 WFPC2; jwst -> NIRCAM MIRI. When omitted, visit '
             'mode defaults to a single NIRCam run (or use --instruments / '
-            '--instrument). --mode hst implies --telescope hst.'
+            '--instrument). --mode hst implies --telescope hst. euclid -> thin '
+            'Gaia CRVAL anchor of reduction/raw_euclid into reduction/jhat_euclid '
+            '(needs --ra/--dec; stamp from --stamp-size, default 12 arcmin).'
         ),
     )
     parser.add_argument(
@@ -174,8 +176,9 @@ def create_parser(default_data_dir: Path | None = None):
         type=int,
         default=150,
         help=(
-            'Orchestrator only: --nmax forwarded to the intermediate NIRCam '
-            'mosaic (default: 150).'
+            'Max frames per mosaic stamp / hub Level-3 (default: 150). '
+            'Visit mode caps hub Image3 inputs; orchestrator also forwards '
+            'this to the intermediate NIRCam mosaic before MIRI reference.'
         ),
     )
     add_pair_align_args(parser)
@@ -408,6 +411,26 @@ def _resolve_mode(args: argparse.Namespace) -> str:
     return args.mode
 
 
+def run_euclid_cli(args) -> int:
+    """Dispatch ``--telescope euclid`` to the thin Euclid Gaia alignment."""
+    from st123.scripts.utils.options import euclid_stamp_from_args
+    from st123.stages.alignment.euclid_align import run_euclid_alignment
+
+    try:
+        ra, dec, stamp_arcmin = euclid_stamp_from_args(args)
+    except ValueError as exc:
+        logger.error('%s', exc)
+        return 2
+    return run_euclid_alignment(
+        args.base_dir if args.base_dir is not None else '.',
+        ra=ra,
+        dec=dec,
+        stamp_arcmin=stamp_arcmin,
+        ncores=int(getattr(args, 'ncores', 1) or 1),
+        dry_run=bool(getattr(args, 'dry_run', False)),
+    )
+
+
 def run_hst_visit_alignment(
     *,
     base_dir: str | Path,
@@ -537,13 +560,13 @@ def run_hst_visit_alignment(
                 l3_candidates = [p for p in l3_candidates if _l3_allowed(p)]
             logger.info(
                 '[3/6] scoring %d L3 candidate(s) vs Gaia '
-                '(shared Vizier cache under reduction/gaia/)',
+                '(shared field cache under reduction/catalogs/)',
                 len(l3_candidates),
             )
             if l3_candidates:
                 from st123.stages.alignment.gaia_catalog import ensure_gaia_catalog
 
-                gaia_cache = work_dir / 'gaia'
+                gaia_cache = work_dir / 'catalogs'
                 # Include science frames so the cone covers requested footprints;
                 # min radius floor handles sparse / small-FOV visits.
                 gaia_images = list(l3_candidates)
@@ -732,23 +755,65 @@ def run_hst_visit_alignment(
     )
     n_ok = sum(1 for r in results if r.get('status') == 'ok')
     n_fail = sum(1 for r in results if r.get('status') == 'failed')
+    n_skip = sum(1 for r in results if r.get('status') == 'skipped')
     logger.info(
-        'HST JHAT summary: %d ok, %d failed -> %s',
+        'HST JHAT summary: %d ok, %d failed, %d skipped -> %s',
         n_ok,
         n_fail,
+        n_skip,
         summary_path,
     )
+    # Same lock-tree model as JWST visit / MIRI reference.
+    try:
+        from st123.stages.alignment.graph_sync import sync_hst_alignment_graph
+        from st123.stages.alignment.graph_viz import render_alignment_graph
+
+        ok_jhats = [
+            r.get('outpath')
+            for r in results
+            if r.get('status') == 'ok' and r.get('outpath')
+        ]
+        graph = sync_hst_alignment_graph(
+            work_dir,
+            jhat_paths=ok_jhats,
+            abs_ref=best_l3,
+        )
+        render_alignment_graph(
+            graph, work_dir / 'alignment_graph.html', fmt='html'
+        )
+    except Exception as exc:
+        logger.warning('HST alignment graph sync failed: %s', exc)
     for row in results:
-        if row.get('status') == 'ok':
+        status = str(row.get('status') or '')
+        if status == 'ok':
             logger.info('  OK  %s -> %s', Path(row['path']).name, row.get('outpath'))
-        else:
-            err = str(row.get('error') or '')
-            # Sparse / empty WFPC2 chips fail JHAT with soft_fail=True -- expected.
-            soft = (
-                'initial cut' in err.lower()
-                or err.startswith('KeyError')
-                or 'Only ' in err and 'objects pass' in err
+            continue
+        err = str(row.get('error') or '')
+        quality_skip = (
+            status == 'skipped'
+            or row.get('align_mode')
+            in (
+                'REJECTED_EXPFLAG',
+                'REJECTED_WFC3_IR',
+                'REJECTED_SPECTROSCOPY',
             )
+            or err.startswith('EXPFLAG=')
+            or err.startswith('unusable WFC3/IR')
+            or err.startswith('non-imaging HST:')
+        )
+        # Sparse / empty WFPC2 chips fail JHAT with soft_fail=True -- expected.
+        soft = quality_skip or (
+            'initial cut' in err.lower()
+            or err.startswith('KeyError')
+            or ('Only ' in err and 'objects pass' in err)
+        )
+        if quality_skip:
+            logger.warning(
+                '  SKIP %s: %s',
+                Path(row['path']).name,
+                row.get('error'),
+            )
+        else:
             log_fn = logger.warning if soft else logger.error
             log_fn(
                 '  FAIL %s: %s',
@@ -759,17 +824,24 @@ def run_hst_visit_alignment(
     # without invalidating the visit. Only abort when nothing usable aligned.
     if n_ok == 0:
         # Empty raw (all EXPFLAG rejected at link-raw) or every remaining
-        # frame rejected as bad EXPFLAG: not an align algorithm failure.
+        # frame rejected as bad EXPFLAG / short IR: not an align failure.
         all_quality_skip = bool(results) and all(
-            r.get('align_mode') in ('REJECTED_EXPFLAG', 'REJECTED_WFC3_IR')
+            r.get('status') == 'skipped'
+            or r.get('align_mode')
+            in (
+                'REJECTED_EXPFLAG',
+                'REJECTED_WFC3_IR',
+                'REJECTED_SPECTROSCOPY',
+            )
             or str(r.get('error') or '').startswith('EXPFLAG=')
             or str(r.get('error') or '').startswith('unusable WFC3/IR')
+            or str(r.get('error') or '').startswith('non-imaging HST:')
             for r in results
         )
         if n_fail == 0 or all_quality_skip:
             logger.warning(
                 'HST visit align: no usable science frames '
-                '(empty raw, all EXPFLAG-rejected, or all WFC3/IR unusable); '
+                '(empty raw, all EXPFLAG/spectroscopy/WFC3-IR rejected); '
                 'soft-skip'
             )
             return 0
@@ -780,7 +852,14 @@ def run_hst_visit_alignment(
             'HST visit align continuing with %d/%d failed frame(s); '
             'usable JHAT products: %d',
             n_fail,
-            n_ok + n_fail,
+            n_ok + n_fail + n_skip,
+            n_ok,
+        )
+    elif n_skip:
+        logger.info(
+            'HST visit align soft-skipped %d unusable frame(s); '
+            'usable JHAT products: %d',
+            n_skip,
             n_ok,
         )
     return 0
@@ -941,6 +1020,8 @@ def run_orchestrated_alignment(
                 instrument='NIRCAM',
                 ncores=ncores,
                 verbose=verbose,
+                nmax=int(getattr(args, 'nmax', 150) or 150),
+                existing_box=getattr(args, 'existing_box', None),
             )
         except (ValueError, FileNotFoundError) as exc:
             logger.error('NIRCam visit failed: %s', exc)
@@ -1126,6 +1207,9 @@ def run_visit_alignment(
     instrument: str = 'NIRCAM',
     ncores: int = 1,
     verbose: bool = False,
+    nmax: int = 150,
+    existing_box: str | None = None,
+    max_hub_frames: int | None = None,
 ) -> int:
     """Self-align instrument frames under ``reduction/`` (Gaia / visit mosaics).
 
@@ -1164,18 +1248,38 @@ def run_visit_alignment(
         update_refcat,
         visit_filter_dict,
     )
+    from st123.stages.alignment.alignment_graph import (
+        AlignmentGraph,
+        node_id_for_path,
+    )
+    from st123.stages.alignment.catalogs import ensure_source_catalog
+    from st123.stages.alignment.gaia_catalog import ensure_gaia_catalog
+    from st123.stages.alignment.graph_viz import render_alignment_graph
+    from st123.stages.alignment.visit_plan import (
+        align_scratch_dir,
+        group_reference_catalog_path,
+        resolve_align_box_id,
+    )
 
     from st123.scripts.utils.options import resolve_jhat_dir
 
     work_dir_path = Path(resolve_reduction_dir(base_dir))
     work_dir = str(work_dir_path)
     jhat_dir = str(resolve_jhat_dir(work_dir_path, 'jwst', create=True))
+    alignment_graph = AlignmentGraph.load_or_create(work_dir_path)
+    hub_frame_cap = (
+        int(max_hub_frames)
+        if max_hub_frames is not None
+        else int(nmax) if nmax else None
+    )
     if verbose:
         logger.info('Dataset: %s', dataset_label(base_dir))
         logger.info('Mode: visit')
         logger.info('Instrument: %s', instrument)
         logger.info('Reduction workdir: %s', work_dir)
         logger.info('JHAT outdir: %s', jhat_dir)
+        logger.info('Alignment graph: %s', work_dir_path / 'alignment_graph.json')
+        logger.info('Hub L3 max frames: %s', hub_frame_cap)
 
     create_dirs(work_dir)
     patterns = _visit_patterns(instrument)
@@ -1201,10 +1305,20 @@ def run_visit_alignment(
         len(np.unique(table['visit'])),
     )
 
+    # One Gaia cone search for the whole field; JHAT / query_gaia reuse it.
+    if input_images:
+        try:
+            gaia_path = ensure_gaia_catalog(
+                list(input_images),
+                telescope='jwst',
+                cache_dir=work_dir_path / 'catalogs',
+            )
+            logger.info('Field Gaia cache ready: %s', gaia_path)
+        except Exception as exc:
+            logger.warning('Field Gaia prefetch failed (%s); per-call fallback', exc)
+
     for group_id in ngroups:
-        combined_photfile = os.path.join(
-            work_dir, 'align', f'group_{group_id}', 'reference_catalog.txt'
-        )
+        combined_photfile = str(group_reference_catalog_path(work_dir_path, group_id))
         group_table = table[table['group'] == group_id]
         group_visits = np.unique(group_table['visit'])
         visit_geoms = get_visit_geoms(group_table)
@@ -1212,12 +1326,21 @@ def run_visit_alignment(
         hub_order = rank_visits_as_abs_hubs(group_table, visit_filter, visit_geoms)
         hub_mosaic = None
         hub_locked = False
+        box_id = resolve_align_box_id(
+            work_dir_path,
+            group_id,
+            science_table=group_table,
+            nmax=int(nmax),
+            existing_box=existing_box,
+            default_box_id=0,
+        )
         logger.info(
-            'Group %s: %d image(s), %d visit(s); abs-hub order=%s',
+            'Group %s: %d image(s), %d visit(s); abs-hub order=%s; box=ref_%s',
             group_id,
             len(group_table),
             len(group_visits),
             ', '.join(str(v) for v in hub_order),
+            box_id,
         )
 
         def _process_visit(
@@ -1232,15 +1355,13 @@ def run_visit_alignment(
             filters = np.unique(visit_table['filter']).value
             filter_table = create_filter_table(visit_table, filters)
             align_filter = visit_filter[visit_id]
-            visit_outdir = os.path.join(
-                work_dir, 'align', f'group_{group_id}', f'visit_{visit_id}'
-            )
+            visit_outdir = str(align_scratch_dir(work_dir_path, group_id, box_id))
             ref_label = (
                 'Gaia' if align_to == 'gaia' else 'prior-visit / hub catalog'
             )
             logger.info(
                 'Group %s visit %s: %d frame(s), align_filter=%s -> %s '
-                '(overlap=%.2f%s); building visit mosaic under %s',
+                '(overlap=%.2f%s); JHAT=%s L3=reference/group_%s/ref_%s',
                 group_id,
                 visit_id,
                 len(visit_table),
@@ -1248,7 +1369,9 @@ def run_visit_alignment(
                 ref_label,
                 float(overlap_frac) if overlap_frac is not None else -1.0,
                 '; HUB SEED' if is_hub_seed else '',
-                visit_outdir,
+                jhat_dir,
+                group_id,
+                box_id,
             )
             nbright = 800
             if (
@@ -1264,6 +1387,12 @@ def run_visit_alignment(
                 align_to=align_to,
                 ncores=ncores,
                 Nbright=nbright,
+                reduction_dir=work_dir,
+                group_id=group_id,
+                box_id=box_id,
+                alignment_graph=alignment_graph,
+                jhat_outdir=jhat_dir,
+                max_hub_frames=hub_frame_cap,
             )
             n_failures += int(mosaic_fail)
             logger.info(
@@ -1278,7 +1407,18 @@ def run_visit_alignment(
 
         def _finalize_visit(visit_id, mosaic_name, guess_offset) -> None:
             nonlocal n_failures, align_polygon
-            mosaic_photfile = fix_phot(mosaic_name)
+            try:
+                _tbl, cat_path, _reused = ensure_source_catalog(
+                    mosaic_name, reduction_dir=work_dir
+                )
+                mosaic_photfile = str(cat_path)
+            except Exception as exc:
+                logger.warning(
+                    'Canonical catalog failed for %s (%s); falling back to fix_phot',
+                    mosaic_name,
+                    exc,
+                )
+                mosaic_photfile = fix_phot(mosaic_name)
             _ = update_refcat(
                 mosaic_name,
                 mosaic_photfile,
@@ -1291,6 +1431,7 @@ def run_visit_alignment(
             logger.info('Mosaic photfile: %s', mosaic_photfile)
             # Batch every filter into one align_to_mosaic pool so L2 JHAT
             # workers stay saturated across filters (not filter-serial).
+            # Hub-filter frames locked into the L3 are skipped (rigid inherit).
             all_images: list[str] = []
             for _filt, filt_table in filter_table.items():
                 logger.info(
@@ -1300,10 +1441,11 @@ def run_visit_alignment(
                     visit_id,
                 )
                 all_images.extend(str(row['image']) for row in filt_table)
+            l3_id = node_id_for_path(mosaic_name, kind='l3')
             if all_images:
                 logger.info(
                     'Aligning %d frame(s) across %d filter(s) in visit %s '
-                    'to mosaic catalog (ncores=%d)...',
+                    'to mosaic catalog (ncores=%d; locked hub frames skipped)...',
                     len(all_images),
                     len(filter_table),
                     visit_id,
@@ -1317,6 +1459,9 @@ def run_visit_alignment(
                         guess_offset=guess_offset,
                         verbose=verbose,
                         ncores=ncores,
+                        alignment_graph=alignment_graph,
+                        skip_locked_l3=True,
+                        l3_node_id=l3_id,
                     )
                 )
             if align_polygon is None:
@@ -1559,6 +1704,14 @@ def run_visit_alignment(
                 'Group %s: no hub mosaic available for abs retie', group_id
             )
 
+    graph_path = alignment_graph.save()
+    viz_path = work_dir_path / 'alignment_graph.html'
+    try:
+        render_alignment_graph(alignment_graph, viz_path, fmt='html')
+        logger.info('Alignment graph visualization: %s', viz_path)
+    except Exception as exc:
+        logger.warning('Could not render alignment graph viz: %s', exc)
+    logger.info('Alignment graph: %s', graph_path)
     return 1 if n_failures else 0
 
 
@@ -1709,6 +1862,17 @@ def run_reference_alignment(args: argparse.Namespace) -> int:
     summary_path = write_alignment_summary(summary_rows, summary_path)
     logger.info('Alignment summary: %s', summary_path)
 
+    # Lock-tree parity with visit-mode NIRCam / HST.
+    try:
+        from st123.stages.alignment.graph_sync import sync_reference_alignment_graph
+        from st123.stages.alignment.graph_viz import render_alignment_graph
+
+        red = Path(resolve_reduction_dir(args.base_dir))
+        graph = sync_reference_alignment_graph(red, rows=summary_rows)
+        render_alignment_graph(graph, red / 'alignment_graph.html', fmt='html')
+    except Exception as exc:
+        logger.warning('Reference alignment graph sync failed: %s', exc)
+
     return 1 if failures else 0
 
 
@@ -1734,6 +1898,9 @@ def main(argv=None) -> int:
         except ValueError as exc:
             logger.error('%s', exc)
             return 2
+
+        if str(getattr(args, 'telescope', None) or '').lower() == 'euclid':
+            return run_euclid_cli(args)
 
         # --telescope hst|jwst == default --instruments for that mission.
         # Explicit --instruments wins; omitted telescope keeps legacy
@@ -1792,6 +1959,8 @@ def main(argv=None) -> int:
                     instrument=args.instrument,
                     ncores=args.ncores,
                     verbose=args.verbose,
+                    nmax=int(getattr(args, 'nmax', 150) or 150),
+                    existing_box=getattr(args, 'existing_box', None),
                 )
             except ValueError as exc:
                 logger.error('%s', exc)

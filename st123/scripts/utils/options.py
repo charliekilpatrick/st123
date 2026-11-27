@@ -251,27 +251,32 @@ def resolve_jhat_dir(
     """
     Resolve the JHAT output/input directory for *telescope*.
 
-    Dual-mode (JWST+HST) campaigns prefer separate trees so HST mosaic globs
-    do not pick up ``jw*_jhat.fits`` (and vice versa):
+    Dual-mode (JWST+HST) campaigns keep HST products separate so mosaic globs
+    do not mix missions:
 
-    * HST -> ``reduction/jhat_hst`` (falls back to legacy ``reduction/jhat``)
-    * JWST -> ``reduction/jhat_jwst`` (falls back to legacy ``reduction/jhat``)
+    * HST -> ``reduction/jhat_hst`` (falls back to legacy mixed ``reduction/jhat``)
+    * JWST / other -> ``reduction/jhat`` (falls back to legacy ``jhat_jwst``)
 
-    When *create* is True, ensure the preferred directory exists and, if legacy
-    ``jhat/`` is absent, add a ``jhat`` -> preferred symlink for older tooling.
+    When *create* is True, ensure the preferred directory exists. For HST, if
+    ``jhat/`` is absent, add a ``jhat`` -> ``jhat_hst`` symlink for older
+    tooling. For JWST, ``jhat/`` is the canonical directory (not ``jhat_jwst``).
     """
     work = Path(work_dir).expanduser().resolve()
     tel = str(telescope).strip().lower()
     is_hst = tel in {'hst', 'hubble'}
-    preferred_name = 'jhat_hst' if is_hst else 'jhat_jwst'
+    preferred_name = 'jhat_hst' if is_hst else 'jhat'
     preferred = work / preferred_name
-    legacy = work / 'jhat'
+    legacy_jwst = work / 'jhat_jwst'
+    legacy_mixed = work / 'jhat'
 
     def _has_jhat(d: Path) -> bool:
         return d.is_dir() and any(d.glob('*_jhat.fits'))
 
     def _legacy_matches_telescope(d: Path) -> bool:
-        if not d.is_dir():
+        if not d.is_dir() or d.is_symlink():
+            # Symlinked jhat -> jhat_hst is not a mixed legacy tree.
+            if d.is_symlink():
+                return False
             return False
         names = [p.name.lower() for p in d.glob('*_jhat.fits')]
         if not names:
@@ -281,24 +286,31 @@ def resolve_jhat_dir(
         return any(n.startswith('jw') for n in names)
 
     if create:
-        # Prefer dedicated tree when already populated; otherwise keep writing
-        # into a mid-campaign mixed/legacy jhat/ so we do not orphan products.
         if _has_jhat(preferred):
             return preferred
-        if _legacy_matches_telescope(legacy):
-            return legacy
+        # Mid-campaign: keep writing into populated legacy trees.
+        if is_hst and _legacy_matches_telescope(legacy_mixed):
+            return legacy_mixed
+        if (not is_hst) and _has_jhat(legacy_jwst):
+            return legacy_jwst
+        if (not is_hst) and _legacy_matches_telescope(legacy_mixed):
+            return legacy_mixed
         preferred.mkdir(parents=True, exist_ok=True)
-        if not legacy.exists():
+        if is_hst and not legacy_mixed.exists():
             try:
-                legacy.symlink_to(preferred_name)
+                legacy_mixed.symlink_to(preferred_name)
             except OSError:
                 pass
         return preferred
 
     if _has_jhat(preferred):
         return preferred
-    if legacy.is_dir():
-        return legacy
+    if (not is_hst) and _has_jhat(legacy_jwst):
+        return legacy_jwst
+    if legacy_mixed.is_dir() and (
+        is_hst or _legacy_matches_telescope(legacy_mixed) or not preferred.exists()
+    ):
+        return legacy_mixed
     return preferred
 
 
@@ -370,36 +382,60 @@ def instrument_raw_dir(
     pathlib.Path
         Absolute ``.../<Telescope>/<Instrument>`` directory under the project.
     """
+    from st123.stages.download.mast import normalize_telescope_dirname
+
     root = resolve_project_root(base_dir)
     key = str(instrument).strip().upper()
-    tel = (telescope or '').strip().upper() or None
+    tel_raw = (telescope or '').strip() or None
     if key in ('NIRCAM', 'NRC'):
         name = 'NIRCam'
-        tel = tel or 'JWST'
+        tel_raw = tel_raw or 'JWST'
     elif key == 'MIRI':
         name = 'MIRI'
-        tel = tel or 'JWST'
+        tel_raw = tel_raw or 'JWST'
     elif key == 'NIRISS':
         name = 'NIRISS'
-        tel = tel or 'JWST'
+        tel_raw = tel_raw or 'JWST'
     elif key in ('ACS',):
         name = 'ACS'
-        tel = tel or 'HST'
+        tel_raw = tel_raw or 'HST'
     elif key in ('WFC3',):
         name = 'WFC3'
-        tel = tel or 'HST'
+        tel_raw = tel_raw or 'HST'
     elif key in ('WFPC2',):
         name = 'WFPC2'
-        tel = tel or 'HST'
+        tel_raw = tel_raw or 'HST'
+    elif key in ('VIS',):
+        name = 'VIS'
+        tel_raw = tel_raw or 'Euclid'
+    elif key in ('NISP', 'NIR'):
+        name = 'NISP'
+        tel_raw = tel_raw or 'Euclid'
+    elif key == 'EUCLID':
+        name = 'VIS'
+        tel_raw = tel_raw or 'Euclid'
     else:
         name = instrument
-        tel = tel or 'JWST'
+        tel_raw = tel_raw or 'JWST'
+    # Canonical on-disk names: JWST/HST/Euclid/Roman (not EUCLID).
+    tel = normalize_telescope_dirname(tel_raw)
     preferred = root / DOWNLOAD_DIR_NAME / tel / name
     legacy = root / tel / name
     if preferred.is_dir():
         return preferred
     if legacy.is_dir():
         return legacy
+    # Case-insensitive fallback (Linux download/Euclid vs EUCLID).
+    dl_root = root / DOWNLOAD_DIR_NAME
+    if dl_root.is_dir():
+        for child in dl_root.iterdir():
+            if child.is_dir() and child.name.lower() == tel.lower():
+                cand = child / name
+                if cand.is_dir():
+                    return cand
+                for inst_dir in child.iterdir():
+                    if inst_dir.is_dir() and inst_dir.name.upper() == name.upper():
+                        return inst_dir
     return preferred
 
 
@@ -1007,6 +1043,43 @@ def add_align_clinic_args(parser: argparse.ArgumentParser) -> argparse.ArgumentP
     return parser
 
 
+def add_align_graph_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    """
+    Attach flags honored by the ``align-graph`` stage.
+
+    Dest defaults: ``graph=None``, ``viz_format='html'``, ``output=None``.
+    """
+    group = parser.add_argument_group('align graph')
+    group.add_argument(
+        '--graph',
+        dest='graph',
+        default=None,
+        type=str,
+        help=(
+            'Path to alignment_graph.json (default: '
+            '<base-dir>/reduction/alignment_graph.json).'
+        ),
+    )
+    group.add_argument(
+        '--format',
+        dest='viz_format',
+        choices=('html', 'svg', 'png', 'dot', 'json'),
+        default='html',
+        help='Output format (default: html).',
+    )
+    group.add_argument(
+        '--output',
+        '-o',
+        dest='output',
+        default=None,
+        type=str,
+        help=(
+            'Output path (default: <base-dir>/reduction/alignment_graph.<fmt>).'
+        ),
+    )
+    return parser
+
+
 def parse_instruments(raw: Sequence[str] | None) -> list[str] | None:
     """Split ``--instruments`` values on commas and/or spaces."""
     if raw is None:
@@ -1028,12 +1101,13 @@ def expand_mission_instruments(
 
     * ``hst`` -> ACS, WFC3, WFPC2
     * ``jwst`` -> NIRCAM, MIRI
-    * ``all`` -> NIRCAM, MIRI, ACS, WFC3, WFPC2
+    * ``euclid`` -> VIS, NISP
+    * ``all`` -> NIRCAM, MIRI, ACS, WFC3, WFPC2, VIS, NISP
     * ``nrc`` -> NIRCAM
 
     Other tokens are upper-cased and de-duplicated (order preserved).
     """
-    from st123.datamodels import HSTDataModel, JWSTDataModel
+    from st123.datamodels import EuclidDataModel, HSTDataModel, JWSTDataModel
 
     if tokens is None:
         return None
@@ -1044,7 +1118,11 @@ def expand_mission_instruments(
         if key and key not in out:
             out.append(key)
 
-    all_instruments = JWSTDataModel.INSTRUMENTS + HSTDataModel.INSTRUMENTS
+    all_instruments = (
+        JWSTDataModel.INSTRUMENTS
+        + HSTDataModel.INSTRUMENTS
+        + EuclidDataModel.INSTRUMENTS
+    )
     for token in tokens:
         key = str(token).strip().upper()
         if not key:
@@ -1055,6 +1133,10 @@ def expand_mission_instruments(
             continue
         if key == 'JWST':
             for name in JWSTDataModel.INSTRUMENTS:
+                _add(name)
+            continue
+        if key == 'EUCLID':
+            for name in EuclidDataModel.INSTRUMENTS:
                 _add(name)
             continue
         if key == 'ALL':
@@ -1094,18 +1176,31 @@ def resolve_photometry_instrument(
             return 'nircam'
         if key == 'jwst':
             return 'nircam'
-        if key in {'hst', 'nircam', 'miri', 'acs', 'wfc3', 'wfpc2'}:
+        if key in {
+            'hst',
+            'nircam',
+            'miri',
+            'acs',
+            'wfc3',
+            'wfpc2',
+            'euclid',
+            'vis',
+            'nisp',
+        }:
             return key
     expanded = expand_mission_instruments(tokens) or []
     hst = [u for u in expanded if u in {'ACS', 'WFC3', 'WFPC2', 'WFC'}]
     jwst = [u for u in expanded if u in {'NIRCAM', 'MIRI'}]
-    if hst and not jwst:
+    euclid = [u for u in expanded if u in {'VIS', 'NISP', 'EUCLID'}]
+    if euclid and not hst and not jwst:
+        return 'euclid'
+    if hst and not jwst and not euclid:
         return 'hst' if len(hst) > 1 else hst[0].lower()
-    if jwst and not hst:
+    if jwst and not hst and not euclid:
         return jwst[0].lower() if len(jwst) == 1 else 'nircam'
     raise ValueError(
-        'Cannot mix HST and JWST in one dolphot-prep / run-dolphot call; '
-        f'got {expanded}. Run each mission separately.'
+        'Cannot mix HST, JWST, and Euclid in one dolphot-prep / '
+        f'run-dolphot call; got {expanded}. Run each mission separately.'
     )
 
 
@@ -1191,11 +1286,12 @@ def default_instruments_for_telescope(
 
     * ``hst`` -> ACS, WFC3, WFPC2 (:attr:`HSTDataModel.INSTRUMENTS`)
     * ``jwst`` -> NIRCAM, MIRI (:attr:`JWSTDataModel.INSTRUMENTS`)
+    * ``euclid`` -> VIS, NISP (:attr:`EuclidDataModel.INSTRUMENTS`)
 
     Parameters
     ----------
     telescope : str or None
-        ``hst``, ``jwst``, or ``None`` when the flag was omitted.
+        ``hst``, ``jwst``, ``euclid``, or ``None`` when the flag was omitted.
 
     Returns
     -------
@@ -1205,7 +1301,7 @@ def default_instruments_for_telescope(
     Raises
     ------
     ValueError
-        If *telescope* is set but not ``hst`` / ``jwst``.
+        If *telescope* is set but not ``hst`` / ``jwst`` / ``euclid``.
     """
     if telescope is None:
         return None
@@ -1220,9 +1316,49 @@ def default_instruments_for_telescope(
         from st123.datamodels import JWSTDataModel
 
         return list(JWSTDataModel.INSTRUMENTS)
+    if key == 'euclid':
+        from st123.datamodels import EuclidDataModel
+
+        return list(EuclidDataModel.INSTRUMENTS)
     raise ValueError(
-        f'Unsupported telescope {telescope!r}; choose from hst, jwst'
+        f'Unsupported telescope {telescope!r}; choose from hst, jwst, euclid'
     )
+
+
+def euclid_stamp_from_args(args) -> tuple[float, float, float]:
+    """
+    Stamp ``(ra_deg, dec_deg, side_arcmin)`` for ``--telescope euclid`` stages.
+
+    Center comes from ``--ra/--dec`` (or ``--center-ra/--center-dec``).
+    Side length defaults to 12 arcmin. When ``--stamp-size`` is set, its
+    first value is interpreted in **arcsec** (same as mosaic JWST/HST), so
+    a 12-arcmin Euclid stamp is ``--stamp-size 720``. Raises ``ValueError``
+    when no center was given.
+    """
+    from st123.stages.alignment.euclid_align import parse_sky_coord
+
+    ra = getattr(args, 'ra', None)
+    dec = getattr(args, 'dec', None)
+    if ra is None or dec is None:
+        ra = getattr(args, 'center_ra', None)
+        dec = getattr(args, 'center_dec', None)
+    if ra is None or dec is None:
+        raise ValueError('--telescope euclid requires --ra and --dec')
+    ra_deg, dec_deg = parse_sky_coord(ra, dec)
+    size = getattr(args, 'stamp_size', None)
+    arcmin = 12.0
+    if size:
+        # Shared --stamp-size is arcsec; Euclid stages consume arcmin.
+        arcmin = float(str(size).split(',')[0]) / 60.0
+        if arcmin < 0.5:
+            logger = __import__('logging').getLogger(__name__)
+            logger.warning(
+                'Euclid stamp side is %.3f arcmin (from --stamp-size %s arcsec). '
+                'For a 12-arcmin field use --stamp-size 720 or omit the flag.',
+                arcmin,
+                size,
+            )
+    return ra_deg, dec_deg, arcmin
 
 
 def resolve_instruments_with_telescope(

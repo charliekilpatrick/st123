@@ -22,7 +22,7 @@ PathLike = Union[str, os.PathLike]
 logger = logging.getLogger(__name__)
 
 _PHOT_DIR_RE = re.compile(
-    r'^(?:phot|nircam|miri|acs|wfc3|wfpc2|hst|nircam_miri|nircam_hst)_(\d+)_(.+)$',
+    r'^(?:phot|nircam|miri|acs|wfc3|wfpc2|hst|euclid|nircam_miri|nircam_hst)_(\d+)_(.+)$',
     re.IGNORECASE,
 )
 
@@ -54,6 +54,10 @@ def _is_miri_warmstart_dir(name: str) -> bool:
 
 def _is_hst_warmstart_dir(name: str) -> bool:
     return name.lower().startswith('nircam_hst')
+
+
+def _is_euclid_dir(name: str) -> bool:
+    return name.lower().startswith('euclid_')
 
 
 def _finished_phot(outdir: Path) -> Path | None:
@@ -96,6 +100,7 @@ def discover_megacatalog_phot_files(
     nircam: list[tuple[tuple[int, str] | None, Path]] = []
     miri: list[tuple[tuple[int, str] | None, Path]] = []
     hst: list[tuple[tuple[int, str] | None, Path]] = []
+    euclid: list[tuple[tuple[int, str] | None, Path]] = []
 
     for outdir in _iter_run_dirs(base_dir):
         phot = _finished_phot(outdir)
@@ -116,11 +121,13 @@ def discover_megacatalog_phot_files(
             miri.append((gb, phot))
         elif _is_hst_warmstart_dir(outdir.name):
             hst.append((gb, phot))
+        elif _is_euclid_dir(outdir.name):
+            euclid.append((gb, phot))
 
-    if not nircam:
+    if not nircam and not euclid:
         raise FileNotFoundError(
-            f'No finished free-NIRCam DOLPHOT catalog under {base_dir} '
-            '(need phot_* or nircam_* with .phot/.columns; excluding '
+            f'No finished free-NIRCam or Euclid DOLPHOT catalog under {base_dir} '
+            '(need phot_* / nircam_* / euclid_* with .phot/.columns; excluding '
             'nircam_miri_* / nircam_hst_*)'
         )
 
@@ -130,6 +137,10 @@ def discover_megacatalog_phot_files(
         kind = 0 if name.startswith('phot_') else 1
         label = gb[1] if gb else name
         return (kind, label)
+
+    # Euclid-only fields: mega catalog is the single Euclid run (no NIRCam hub).
+    if not nircam:
+        return [p for _, p in sorted(euclid, key=_rank)]
 
     nircam_sorted = sorted(nircam, key=_rank)
     primary_gb, primary = nircam_sorted[0]
@@ -143,6 +154,7 @@ def discover_megacatalog_phot_files(
     ordered = [primary]
     ordered.extend(_matching(miri))
     ordered.extend(_matching(hst))
+    ordered.extend(_matching(euclid))
     seen: set[Path] = set()
     unique: list[Path] = []
     for path in ordered:

@@ -14,6 +14,7 @@ from astropy.io import fits
 
 from st123.stages.download import (
     filter_hst_observations,
+    filter_jwst_observations,
     filter_jwst_observations_by_stage,
     filter_jwst_products,
     is_hst_science_product,
@@ -229,6 +230,53 @@ def test_filter_hst_observations_keeps_acs_wfc_and_hrc():
     out = filter_hst_observations(obs, instruments=['ACS', 'WFC3'])
     assert list(out['obsid']) == [1, 2, 3]
     assert list(out['instrument_name']) == ['ACS/WFC', 'ACS/HRC', 'WFC3/UVIS']
+
+
+def test_filter_hst_observations_drops_spectroscopic_filters():
+    """G102/G141/G280/G800L rows never enter the imaging download set."""
+    obs = Table(
+        {
+            'obs_collection': ['HST'] * 5,
+            'dataproduct_type': ['IMAGE'] * 5,
+            'instrument_name': [
+                'WFC3/IR',
+                'WFC3/IR',
+                'WFC3/UVIS',
+                'ACS/WFC',
+                'WFC3/IR',
+            ],
+            'filters': ['F160W', 'G102', 'G280', 'G800L', 'G141'],
+            'intentType': ['science'] * 5,
+            'dataRights': ['PUBLIC'] * 5,
+            'project': ['HST'] * 5,
+            'obsid': [1, 2, 3, 4, 5],
+            'obs_id': ['f160', 'g102', 'g280', 'g800', 'g141'],
+            't_min': [1.0, 2.0, 3.0, 4.0, 5.0],
+        }
+    )
+    out = filter_hst_observations(obs, instruments=['ACS', 'WFC3'])
+    assert list(out['obsid']) == [1]
+    assert list(out['filters']) == ['F160W']
+
+
+def test_filter_jwst_observations_drops_grism_filters():
+    """NIRCam GRISMR/GRISMC rows never enter the imaging download set."""
+    obs = Table(
+        {
+            'obs_collection': ['JWST'] * 3,
+            'dataproduct_type': ['IMAGE'] * 3,
+            'instrument_name': ['NIRCAM'] * 3,
+            'filters': ['F150W', 'F150W;GRISMR', 'CLEAR;GRISMC'],
+            'intentType': ['science'] * 3,
+            'dataRights': ['PUBLIC'] * 3,
+            'obsid': [1, 2, 3],
+            'obs_id': ['img', 'gr', 'gc'],
+            't_min': [1.0, 2.0, 3.0],
+        }
+    )
+    out = filter_jwst_observations(obs, instruments=['NIRCAM'])
+    assert list(out['obsid']) == [1]
+    assert list(out['filters']) == ['F150W']
 
 
 def test_flatten_mast_download_dir(tmp_path: Path):

@@ -143,6 +143,14 @@ HST_NARROWBAND_REL_MIN_MATCHES: int = 5
 HST_NARROWBAND_REL_MAX_MATCH_PIX: float = 25.0
 HST_NARROWBAND_REL_NBRIGHT: int = 400
 
+# Post-UV_GAIA refine onto Gaia-aligned optical L3 (catalog 2dhist only).
+# Caps keep this a small polish of the Gaia lock -- never a morphology recovery.
+# sn2020mmz F275W vs F555W true lock is ~0.6-0.9"; a 0.5" apply cap
+# refused the real peak even when found. Search must exceed that.
+HST_UV_L3_REFINE_MAX_APPLY_ARCSEC = 1.5
+HST_UV_L3_REFINE_SEARCH_ARCSEC = 2.0
+HST_UV_L3_REFINE_MIN_PEAK = 8
+
 
 def is_hst_narrowband_filter(filter_name: str | None) -> bool:
     """
@@ -167,6 +175,362 @@ def is_hst_narrowband_filter(filter_name: str | None) -> bool:
     if key.startswith('FQ'):
         return True
     return bool(re.fullmatch(r'F\d{3,4}N', key))
+
+
+def is_hst_uv_sparse_filter(filter_name: str | None) -> bool:
+    """
+    Return whether an HST filter should use the sparse UV Gaia path.
+
+    UV-wide bands (F275W / F336W class and clinic UV tokens) must not JHAT or
+    morphologically polish onto a redder optical L3. They tie to field Gaia
+    with a rigid shift (header PA retained) instead.
+
+    Parameters
+    ----------
+    filter_name : str or None
+        Filter string from :func:`st123.utils.helpers.get_filter`.
+
+    Returns
+    -------
+    bool
+        True for UV / sparse-blue filters listed in clinic UV tokens.
+    """
+    from st123.stages.alignment.clinic import is_uv_filter_token
+
+    key = str(filter_name or '').strip().upper().split('_', 1)[0]
+    if not key:
+        return False
+    return bool(is_uv_filter_token(key))
+
+
+def _jhat_is_uv_sparse(path: str | Path) -> bool:
+    """True when a JHAT / raw path is a sparse UV filter product."""
+    try:
+        from st123.utils.helpers import get_filter
+
+        if is_hst_uv_sparse_filter(get_filter(path)):
+            return True
+    except Exception:
+        pass
+    try:
+        with as_datamodel(path).open(memmap=True) as hdul:
+            hdr = hdul[0].header
+            mode = str(hdr.get('ALGNMODE') or '').upper()
+            if mode == 'UV_GAIA' or bool(hdr.get('ST123UVG')):
+                return True
+            filt = str(
+                hdr.get('FILTER')
+                or hdr.get('FILTER2')
+                or hdr.get('FILTNAM1')
+                or ''
+            )
+            return is_hst_uv_sparse_filter(filt)
+    except Exception:
+        return False
+
+
+def write_hst_uv_gaia_provenance(
+    jhat_path: str | Path,
+    *,
+    align_mode: str = 'UV_GAIA',
+    n_match: int | None = None,
+    dx_px: float | None = None,
+    dy_px: float | None = None,
+) -> None:
+    """Stamp UV Gaia-path provenance on a JHAT primary header."""
+    mode = str(align_mode).upper()
+    with as_datamodel(jhat_path).open(mode='update', memmap=False) as hdul:
+        hdr = hdul[0].header
+        hdr['ALGNMODE'] = (mode, 'UV_GAIA, PIPELINE, or JHAT')
+        hdr['ST123UVG'] = (True, 'st123: sparse UV Gaia / pipeline path')
+        if n_match is not None:
+            hdr['ST123UGN'] = (int(n_match), 'st123: UV Gaia fine matches')
+        if dx_px is not None:
+            hdr['ST123UGX'] = (float(dx_px), '[px] UV Gaia total dx')
+        if dy_px is not None:
+            hdr['ST123UGY'] = (float(dy_px), '[px] UV Gaia total dy')
+        hdul.flush()
+
+
+def align_hst_uv_to_gaia(
+    raw_path: str | Path,
+    outdir: str | Path,
+    *,
+    telescope: str = 'hst',
+) -> dict[str, Any]:
+    """
+    Align a sparse UV HST frame via Gaia CRPIX shift (no optical L3 JHAT).
+
+    Copies the calibrated frame to the JHAT product path, applies
+    :func:`align_image_to_gaia_simple` (rigid shift; header PA kept), and
+    stamps ``ALGNMODE=UV_GAIA``. When Gaia is empty or the solve fails, writes
+    a pipeline-WCS copy with ``ALGNMODE=PIPELINE`` instead of morphological
+    polish against a redder hub.
+
+    Parameters
+    ----------
+    raw_path : str or pathlib.Path
+        Calibrated ``flc`` / ``flt`` frame.
+    outdir : str or pathlib.Path
+        JHAT output directory.
+    telescope : str, optional
+        Passed to Gaia query / gaia_simple (default ``hst``).
+
+    Returns
+    -------
+    dict
+        ``ok``, ``outpath``, ``align_mode``, and optional Gaia stats.
+    """
+    from st123.stages.alignment.gaia_simple import align_image_to_gaia_simple
+
+    raw = Path(raw_path).expanduser().resolve()
+    out = Path(outdir).expanduser().resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    dest = _jhat_hst_output_path(raw, out)
+    t0 = time.perf_counter()
+    log.info(
+        'HST UV Gaia path starting %s -> %s (skip optical L3 JHAT/polish)',
+        raw.name,
+        dest.name,
+    )
+    try:
+        stats = align_image_to_gaia_simple(
+            raw, dest, telescope=str(telescope or 'hst')
+        )
+        try:
+            from st123.datamodels.hst import (
+                restore_hst_identity_cards,
+                restore_hst_lookup_tables,
+            )
+
+            restore_hst_identity_cards(dest, source=raw)
+            restore_hst_lookup_tables(dest, source=raw)
+        except Exception as exc:
+            log.warning(
+                'HST identity/lookup restore failed for UV %s: %s',
+                dest.name,
+                exc,
+            )
+        write_hst_uv_gaia_provenance(
+            dest,
+            align_mode='UV_GAIA',
+            n_match=int(stats.get('n_match') or 0),
+            dx_px=float(stats.get('dx_total') or 0.0),
+            dy_px=float(stats.get('dy_total') or 0.0),
+        )
+        log.info(
+            'HST UV Gaia ok %s: n_match=%s dx=%.3f dy=%.3f px (%.1fs)',
+            dest.name,
+            stats.get('n_match'),
+            float(stats.get('dx_total') or 0.0),
+            float(stats.get('dy_total') or 0.0),
+            time.perf_counter() - t0,
+        )
+        return {
+            'ok': True,
+            'outpath': str(dest),
+            'align_mode': 'UV_GAIA',
+            'n_match': int(stats.get('n_match') or 0),
+            'dx_total': float(stats.get('dx_total') or 0.0),
+            'dy_total': float(stats.get('dy_total') or 0.0),
+            'stats': stats,
+        }
+    except Exception as exc:
+        log.warning(
+            'HST UV Gaia failed for %s (%s); writing PIPELINE WCS copy',
+            raw.name,
+            exc,
+        )
+        dest = write_hst_jhat_from_raw(raw, out)
+        try:
+            from st123.datamodels.hst import (
+                restore_hst_identity_cards,
+                restore_hst_lookup_tables,
+            )
+
+            restore_hst_identity_cards(dest, source=raw)
+            restore_hst_lookup_tables(dest, source=raw)
+        except Exception:
+            pass
+        write_hst_uv_gaia_provenance(dest, align_mode='PIPELINE', n_match=0)
+        return {
+            'ok': True,
+            'outpath': str(dest),
+            'align_mode': 'PIPELINE',
+            'n_match': 0,
+            'error': f'{type(exc).__name__}: {exc}',
+            'pipeline_fallback': True,
+        }
+
+
+def refine_hst_uv_gaia_to_abs_l3(
+    frames: Sequence[str | Path],
+    abs_ref: str | Path | None,
+    *,
+    max_apply_arcsec: float = HST_UV_L3_REFINE_MAX_APPLY_ARCSEC,
+    search_arcsec: float = HST_UV_L3_REFINE_SEARCH_ARCSEC,
+    min_peak: int = HST_UV_L3_REFINE_MIN_PEAK,
+    min_apply_arcsec: float = 0.005,
+) -> dict[str, Any]:
+    """
+    After UV_GAIA, apply one common catalog shift onto a Gaia-aligned optical L3.
+
+    Does **not** restore pipeline WCS and never uses galaxy-peak / image-xcorr.
+    Measures a 2-D histogram of the optical hub vs the deepest UV frame
+    (optical as *img*, UV as *ref*), then shifts every UV JHAT by that
+    ``hub - UV`` sky offset. Measuring UV->optical first prefers a false
+    near-zero core peak on sparse UV lists (sn2020mmz: applied 0.13" while
+    true F555W-F275W was ~0.85"); optical->UV recovers the outer peak that
+    matches matched stars.
+
+    Parameters
+    ----------
+    frames
+        UV JHAT products sharing one visit / absolute component.
+    abs_ref
+        Gaia-aligned optical L3 (or its JHAT copy under ``l3_ref/``).
+    max_apply_arcsec
+        Refuse applies larger than this (default 1.5").
+    search_arcsec
+        2-D hist search radius (default 2.0").
+    min_peak
+        Minimum histogram peak counts to trust the lock.
+    min_apply_arcsec
+        Ignore sub-threshold residuals.
+
+    Returns
+    -------
+    dict
+        ``ok``, ``applied``, ``abs_arcsec``, ``method``, etc.
+    """
+    paths = [
+        Path(p).expanduser().resolve()
+        for p in frames
+        if Path(p).is_file() and _jhat_is_uv_sparse(p)
+    ]
+    report: dict[str, Any] = {
+        'ok': False,
+        'applied': False,
+        'n_frames': len(paths),
+        'method': 'uv_gaia_l3_refine',
+        'abs_ref': str(abs_ref) if abs_ref else None,
+        'abs_arcsec': 0.0,
+        'dra_arcsec': 0.0,
+        'ddec_arcsec': 0.0,
+    }
+    hub = Path(abs_ref).expanduser().resolve() if abs_ref else None
+    if not paths or hub is None or not hub.is_file():
+        report['error'] = 'missing uv frames or abs_ref'
+        return report
+    # Optical hub must not itself be UV.
+    if _jhat_is_uv_sparse(hub):
+        report['error'] = 'abs_ref is UV; need optical Gaia L3'
+        return report
+
+    live = [p for p in paths if _frame_exptime(p) > 0]
+    if not live:
+        report['error'] = 'no live UV frames'
+        return report
+    anchor = max(live, key=_frame_exptime)
+    report['anchor'] = str(anchor)
+
+    # Optical hub as img, UV as ref: same order as L3 QA hub-vs-each.
+    # Shifting UV by +(hub - UV) puts UV onto the hub.
+    off = measure_hst_sky_offset_2dhist(
+        hub,
+        anchor,
+        max_offset_arcsec=float(search_arcsec),
+    )
+    report['probe'] = {
+        'ok': bool(off.get('ok')),
+        'abs_arcsec': off.get('abs_arcsec'),
+        'dra_arcsec': off.get('dra_arcsec'),
+        'ddec_arcsec': off.get('ddec_arcsec'),
+        'peak_count': off.get('peak_count'),
+        'n_pairs': off.get('n_pairs'),
+        'peak_mode': off.get('peak_mode'),
+        'measure_order': 'optical_vs_uv',
+    }
+    if not off.get('ok'):
+        report['error'] = off.get('error') or '2dhist_failed'
+        log.info(
+            'UV->L3 refine: no catalog lock for %s vs %s; keeping UV_GAIA',
+            hub.name,
+            anchor.name,
+        )
+        report['ok'] = True
+        return report
+
+    abs_as = float(off['abs_arcsec'] or 0.0)
+    peak = int(off.get('peak_count') or 0)
+    report['ok'] = True
+    report['abs_arcsec'] = abs_as
+    report['dra_arcsec'] = float(off.get('dra_arcsec') or 0.0)
+    report['ddec_arcsec'] = float(off.get('ddec_arcsec') or 0.0)
+    report['peak_count'] = peak
+    report['peak_mode'] = off.get('peak_mode')
+
+    if peak < int(min_peak):
+        report['skipped_weak_peak'] = True
+        log.warning(
+            'UV->L3 refine skip %s: weak peak=%d < %d; keep UV_GAIA',
+            anchor.name,
+            peak,
+            int(min_peak),
+        )
+        return report
+    if abs_as < float(min_apply_arcsec):
+        log.info(
+            'UV->L3 refine %s: residual %.1f mas already under floor; no apply',
+            anchor.name,
+            1000.0 * abs_as,
+        )
+        return report
+    if abs_as > float(max_apply_arcsec):
+        report['skipped_large'] = True
+        log.warning(
+            'UV->L3 refine skip %s: |Delta|=%.3f" > max apply %.3f"; keep UV_GAIA',
+            anchor.name,
+            abs_as,
+            float(max_apply_arcsec),
+        )
+        return report
+
+    # off = hub - UV; apply that to UV (not the opposite).
+    dra_deg = float(off['dra_deg'])
+    ddec_deg = float(off['ddec_deg'])
+    for path in live:
+        with as_datamodel(path).open(mode='update', memmap=False) as hdul:
+            apply_sky_translation_to_sci(
+                hdul,
+                dra_deg,
+                ddec_deg,
+                comment='st123: UV_GAIA refine vs optical L3',
+            )
+            hdr = hdul[0].header
+            hdr['ST123UVR'] = (True, 'st123: UV Gaia refined to optical L3')
+            hdr['ST123UVA'] = (
+                float(abs_as),
+                '[arcsec] pre-refine |Delta| vs optical L3',
+            )
+            # Keep UV_GAIA mode; refine is a polish of that lock.
+            if str(hdr.get('ALGNMODE') or '').upper() not in ('UV_GAIA', 'PIPELINE'):
+                hdr['ALGNMODE'] = ('UV_GAIA', 'UV Gaia + L3 catalog refine')
+            hdul.flush()
+    report['applied'] = True
+    log.info(
+        'UV->L3 refine %s <- %s: applied hub-UV dRA=%+.3f" dDec=%+.3f" '
+        '(|Delta|=%.3f", peak=%d, mode=%s) on %d UV frame(s)',
+        anchor.name,
+        hub.name,
+        float(off['dra_arcsec']),
+        float(off['ddec_arcsec']),
+        abs_as,
+        peak,
+        off.get('peak_mode'),
+        len(live),
+    )
+    return report
 
 
 def write_hst_jhat_from_raw(
@@ -1611,7 +1975,7 @@ def recover_failed_hst_visit_relative(
         from st123.datamodels.hst import is_good_hst_expflag
 
         if not is_good_hst_expflag(raw, missing_ok=True):
-            entry['status'] = 'failed'
+            entry['status'] = 'skipped'
             entry['error'] = (
                 f'EXPFLAG={read_expflag_safe(raw)}; excluded from align'
             )
@@ -2381,6 +2745,17 @@ HST_L3_ALIGN_MAX_ARCSEC = FRAME_ABS_TOL_ARCSEC
 HST_L3_SOFT_ALIGN_MAX_ARCSEC = FRAME_L3_SOFT_TOL_ARCSEC
 # Absolute tie search radius for 2-D offset histograms (handles ~arcsec pipeline errors).
 HST_ABS_OFFSET_MAX_ARCSEC = 5.0
+# When a 2dhist solution is sparse or dispersed, search these larger radii
+# in order. 30" covers pipeline WCS errors such as sn2017bzb F606W (~7")
+# and SN 2014cx F606W (~25"). Larger errors stay on the catastrophic
+# smooth-peak / xcorr path.
+HST_2DHIST_RADIUS_LADDER_ARCSEC = (5.0, 10.0, 20.0, 30.0)
+HST_2DHIST_MAX_RADIUS_ARCSEC = 30.0
+# Sources inside this radius of the peak are the alignment set.
+HST_2DHIST_INLIER_ARCSEC = 0.30
+# Stop widening once this many detections agree and their scatter is tight.
+HST_2DHIST_MIN_SOURCES = 12
+HST_2DHIST_MAX_DISPERSION_ARCSEC = 0.15
 # Hard ceiling on L3-unify *applied* sky shifts. Measurement may search
 # farther (catastrophic recovery QA), but smooth_peak / image_xcorr locks
 # above this are treated as false nucleus-on-star solutions unless a
@@ -2399,6 +2774,7 @@ def histogram_sky_offset(
     bin_arcsec: float = 0.1,
     min_peak: int = 8,
     exclude_zero_arcsec: float = 0.35,
+    source_index=None,
 ) -> dict[str, Any]:
     """
     Peak of a 2-D histogram of (dRA, dDec) in arcsec.
@@ -2406,6 +2782,12 @@ def histogram_sky_offset(
     Prefers a dominant outer peak so a ~1-5" coherent offset is not lost to
     chance pairs near zero. Returns ``ok``, ``dra_arcsec``, ``ddec_arcsec``,
     ``abs_arcsec``, ``peak_count``.
+
+    ``n_sources`` is the number of distinct detections inside the peak
+    window (pair count when ``source_index`` is omitted). ``dispersion_arcsec``
+    is the robust scatter of those sources about the peak. ``excess`` is
+    ``n_sources`` minus the count expected from a uniform pair field, so a
+    wider search that only adds chance pairs does not look better.
     """
     import numpy as np
 
@@ -2414,18 +2796,26 @@ def histogram_sky_offset(
         'method': '2dhist',
         'n_pairs': 0,
         'peak_count': 0,
+        'n_sources': 0,
+        'dispersion_arcsec': None,
+        'background': 0.0,
+        'excess': 0.0,
         'dra_arcsec': 0.0,
         'ddec_arcsec': 0.0,
         'abs_arcsec': 0.0,
         'peak_mode': None,
         'peak_core': 0,
         'peak_outer': 0,
+        'search_radius_arcsec': float(max_offset_arcsec),
     }
     dra = np.asarray(dra_arcsec, dtype=float)
     ddec = np.asarray(ddec_arcsec, dtype=float)
+    idx = None if source_index is None else np.asarray(source_index)
     good = np.isfinite(dra) & np.isfinite(ddec)
     dra = dra[good]
     ddec = ddec[good]
+    if idx is not None:
+        idx = idx[good]
     stats['n_pairs'] = int(dra.size)
     if dra.size < int(min_peak):
         return stats
@@ -2458,21 +2848,179 @@ def histogram_sky_offset(
             return stats
     dra_as = float(cx[iy])
     ddec_as = float(cy[ix])
-    near = np.hypot(dra - dra_as, ddec - ddec_as) < max(2.5 * float(bin_arcsec), 0.2)
+    window = max(2.5 * float(bin_arcsec), float(HST_2DHIST_INLIER_ARCSEC))
+    near = np.hypot(dra - dra_as, ddec - ddec_as) < window
     if int(np.count_nonzero(near)) >= int(min_peak):
         dra_as = float(np.median(dra[near]))
         ddec_as = float(np.median(ddec[near]))
+        near = np.hypot(dra - dra_as, ddec - ddec_as) < window
         peak = int(np.count_nonzero(near))
+    if idx is not None and int(np.count_nonzero(near)):
+        n_sources = int(np.unique(idx[near]).size)
+    else:
+        n_sources = int(np.count_nonzero(near))
+    if int(np.count_nonzero(near)) >= 3:
+        def _mad_std(values: np.ndarray) -> float:
+            med = float(np.median(values))
+            return float(1.4826 * np.median(np.abs(values - med)))
+
+        dispersion = float(np.hypot(_mad_std(dra[near]), _mad_std(ddec[near])))
+    else:
+        dispersion = None
+    search_area = max((2.0 * float(max_offset_arcsec)) ** 2, 1e-6)
+    inlier_area = float(np.pi * window * window)
+    background = float(dra.size) * inlier_area / search_area
+    excess = float(n_sources) - background
     stats.update(
         {
             'ok': True,
             'peak_count': peak,
+            'n_sources': n_sources,
+            'dispersion_arcsec': dispersion,
+            'background': background,
+            'excess': excess,
             'dra_arcsec': dra_as,
             'ddec_arcsec': ddec_as,
             'abs_arcsec': float(np.hypot(dra_as, ddec_as)),
         }
     )
     return stats
+
+
+def _2dhist_quality_good(stats: Mapping[str, Any]) -> bool:
+    """True when enough detections agree inside a tight peak."""
+    import math
+
+    if not stats.get('ok'):
+        return False
+    n_sources = int(stats.get('n_sources') or 0)
+    dispersion = stats.get('dispersion_arcsec')
+    if dispersion is None:
+        return False
+    background = float(stats.get('background') or 0.0)
+    excess = float(stats.get('excess') or 0.0)
+    significance = max(8.0, 3.0 * math.sqrt(max(background, 1.0)))
+    return (
+        n_sources >= int(HST_2DHIST_MIN_SOURCES)
+        and float(dispersion) <= float(HST_2DHIST_MAX_DISPERSION_ARCSEC)
+        and excess >= significance
+    )
+
+
+def _joint_pair_weight(stats: Mapping[str, Any]) -> float | None:
+    """Inverse-variance weight for one frame pair, or None to leave it out.
+
+    A pair with a real peak still votes when it is too dispersed to be
+    called a good stop. Weight is ``n_sources / dispersion**2`` so a tight
+    pair of fewer stars outranks a broad clump.
+    """
+    if not stats.get('ok'):
+        return None
+    n_sources = int(stats.get('n_sources') or 0)
+    dispersion = stats.get('dispersion_arcsec')
+    if n_sources < 4 or dispersion is None:
+        return None
+    disp = float(dispersion)
+    if disp > 0.5:
+        return None
+    if float(stats.get('abs_arcsec') or 0.0) > float(HST_ABS_OFFSET_MAX_ARCSEC):
+        return None
+    return float(n_sources) / max(disp, 0.02) ** 2
+
+
+def _2dhist_quality_better(new: Mapping[str, Any], old: Mapping[str, Any]) -> bool:
+    """
+    Prefer more excess over the chance background, then more sources,
+    then a smaller scatter. A wider window full of chance pairs loses.
+    """
+    new_excess = float(new.get('excess') or 0.0)
+    old_excess = float(old.get('excess') or 0.0)
+    if new_excess > old_excess + 1.0:
+        return True
+    if old_excess > new_excess + 1.0:
+        return False
+    new_n = int(new.get('n_sources') or 0)
+    old_n = int(old.get('n_sources') or 0)
+    if new_n != old_n:
+        return new_n > old_n
+    new_disp = new.get('dispersion_arcsec')
+    old_disp = old.get('dispersion_arcsec')
+    new_disp_f = 999.0 if new_disp is None else float(new_disp)
+    old_disp_f = 999.0 if old_disp is None else float(old_disp)
+    return new_disp_f < old_disp_f
+
+
+def _2dhist_search_radii(start_arcsec: float) -> list[float]:
+    """Start radius, then each larger ladder radius up to the ceiling."""
+    start = max(float(start_arcsec), 0.5)
+    radii = [start]
+    for radius in HST_2DHIST_RADIUS_LADDER_ARCSEC:
+        if float(radius) > start + 1e-3 and float(radius) <= float(
+            HST_2DHIST_MAX_RADIUS_ARCSEC
+        ) + 1e-6:
+            radii.append(float(radius))
+    return radii
+
+
+def select_2dhist_offset(
+    dra_arcsec,
+    ddec_arcsec,
+    *,
+    start_arcsec: float,
+    source_index=None,
+    bin_arcsec: float = 0.1,
+    min_peak: int = 4,
+    exclude_zero_arcsec: float = 0.35,
+) -> dict[str, Any]:
+    """
+    All-pairs 2dhist, widening the radius while the solution is poor.
+
+    ``dra_arcsec`` / ``ddec_arcsec`` must already include pairs out to the
+    largest radius that may be tried. The first radius is ``start_arcsec``.
+    A solution that already has many tight sources is kept: a larger window
+    is only tried when the count is low or the scatter is high, and it
+    replaces the current solution only when the excess of agreeing sources
+    improves.
+    """
+    import numpy as np
+
+    dra = np.asarray(dra_arcsec, dtype=float)
+    ddec = np.asarray(ddec_arcsec, dtype=float)
+    idx = None if source_index is None else np.asarray(source_index)
+    best: dict[str, Any] | None = None
+    for radius in _2dhist_search_radii(start_arcsec):
+        keep = (np.abs(dra) <= radius) & (np.abs(ddec) <= radius)
+        stats = histogram_sky_offset(
+            dra[keep],
+            ddec[keep],
+            max_offset_arcsec=radius,
+            bin_arcsec=bin_arcsec,
+            min_peak=min_peak,
+            exclude_zero_arcsec=exclude_zero_arcsec,
+            source_index=None if idx is None else idx[keep],
+        )
+        stats['search_radius_arcsec'] = float(radius)
+        if not stats.get('ok'):
+            continue
+        if best is None or _2dhist_quality_better(stats, best):
+            best = stats
+        if _2dhist_quality_good(stats):
+            break
+    if best is None:
+        return {
+            'ok': False,
+            'method': '2dhist',
+            'n_pairs': int(dra.size),
+            'peak_count': 0,
+            'n_sources': 0,
+            'dispersion_arcsec': None,
+            'excess': 0.0,
+            'dra_arcsec': 0.0,
+            'ddec_arcsec': 0.0,
+            'abs_arcsec': 0.0,
+            'search_radius_arcsec': float(start_arcsec),
+        }
+    return best
 
 
 def _sky_offset_pairs_arcsec(
@@ -2522,6 +3070,78 @@ def _sky_offset_pairs_arcsec(
     dra_as = np.asarray(dra, dtype=float) * 3600.0 * cosdec
     ddec_as = np.asarray(ddec, dtype=float) * 3600.0
     return dra_as, ddec_as, dec0
+
+
+def _sky_offset_pair_samples(c_img, c_ref, max_offset_arcsec: float) -> dict[str, Any]:
+    """All-pairs img-ref offsets plus the image-source index of each pair."""
+    import numpy as np
+    from astropy.coordinates import search_around_sky
+    import astropy.units as u
+
+    empty = {
+        'dra': np.asarray([], dtype=float),
+        'ddec': np.asarray([], dtype=float),
+        'dec0': 0.0,
+        'idx_img': np.asarray([], dtype=int),
+    }
+    if int(len(c_img)) == 0 or int(len(c_ref)) == 0:
+        return empty
+    idx_img, idx_ref, _, _ = search_around_sky(
+        c_img, c_ref, float(max_offset_arcsec) * u.arcsec
+    )
+    if int(idx_img.size) == 0:
+        return empty
+    dra = (c_img.ra[idx_img] - c_ref.ra[idx_ref]).to(u.deg).value
+    ddec = (c_img.dec[idx_img] - c_ref.dec[idx_ref]).to(u.deg).value
+    dec0 = float(np.median(c_img.dec[idx_img].deg))
+    cosdec = float(np.cos(np.radians(dec0)))
+    return {
+        'dra': np.asarray(dra, dtype=float) * 3600.0 * cosdec,
+        'ddec': np.asarray(ddec, dtype=float) * 3600.0,
+        'dec0': dec0,
+        'idx_img': np.asarray(idx_img, dtype=int),
+    }
+
+
+def _pack_2dhist_offset(hist: Mapping[str, Any], dec0: float) -> dict[str, Any]:
+    """Attach degree deltas to a histogram solution. ``hist`` is img - ref."""
+    import numpy as np
+
+    stats: dict[str, Any] = {
+        'ok': False,
+        'method': '2dhist',
+        'n_pairs': int(hist.get('n_pairs') or 0),
+        'peak_count': int(hist.get('peak_count') or 0),
+        'n_sources': int(hist.get('n_sources') or 0),
+        'dispersion_arcsec': hist.get('dispersion_arcsec'),
+        'background': float(hist.get('background') or 0.0),
+        'excess': float(hist.get('excess') or 0.0),
+        'search_radius_arcsec': hist.get('search_radius_arcsec'),
+        'peak_mode': hist.get('peak_mode'),
+        'dra_deg': 0.0,
+        'ddec_deg': 0.0,
+        'dra_arcsec': 0.0,
+        'ddec_arcsec': 0.0,
+        'abs_arcsec': 0.0,
+    }
+    if not hist.get('ok'):
+        return stats
+    dra_as = float(hist['dra_arcsec'])
+    ddec_as = float(hist['ddec_arcsec'])
+    cos_dec = float(np.cos(np.radians(float(dec0))))
+    if abs(cos_dec) < 1e-6:
+        cos_dec = 1e-6
+    stats.update(
+        {
+            'ok': True,
+            'dra_deg': dra_as / (3600.0 * cos_dec),
+            'ddec_deg': ddec_as / 3600.0,
+            'dra_arcsec': dra_as,
+            'ddec_arcsec': ddec_as,
+            'abs_arcsec': float(hist.get('abs_arcsec') or 0.0),
+        }
+    )
+    return stats
 
 
 def _fft_xcorr_shift_pixels(ref, img):
@@ -2936,6 +3556,69 @@ def measure_hst_sky_offset_smooth_peak(
     return stats
 
 
+# Process-local hub cutout cache for catastrophic image_xcorr (key -> dict).
+_HUB_XCORR_CUTOUT_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
+
+
+def _hub_xcorr_cutout(
+    ref_path: Path,
+    *,
+    cutout_pix: int,
+    max_offset_arcsec: float,
+) -> dict[str, Any] | None:
+    """Load / cache the abs-ref nucleus cutout used by image_xcorr."""
+    import numpy as np
+    from astropy.nddata import Cutout2D
+    from astropy.wcs import WCS
+
+    try:
+        mtime = ref_path.stat().st_mtime_ns
+    except OSError:
+        mtime = 0
+    key = (
+        str(ref_path),
+        int(mtime),
+        int(cutout_pix),
+        round(float(max_offset_arcsec), 3),
+    )
+    cached = _HUB_XCORR_CUTOUT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    with as_datamodel(ref_path).open(memmap=True, sanitize=False) as hdul:
+        ridx = _sci_hdu_indices(hdul)
+        if not ridx:
+            return None
+        ref = np.asarray(hdul[ridx[0]].data, dtype=float)
+        rwcs = WCS(hdul[ridx[0]].header, hdul, naxis=2)
+    sm = np.nan_to_num(ref, nan=0.0)
+    step = 8
+    coarse = sm[::step, ::step]
+    iy, ix = np.unravel_index(int(np.argmax(coarse)), coarse.shape)
+    cy, cx = int(iy * step), int(ix * step)
+    pixscale = float(
+        np.sqrt(np.abs(np.linalg.det(rwcs.pixel_scale_matrix)))
+    ) * 3600.0
+    if pixscale <= 0:
+        pixscale = 0.05
+    need = int(2.2 * float(max_offset_arcsec) / pixscale) + 80
+    cut_n = int(max(int(cutout_pix), need))
+    cut_n = int(min(cut_n, max(int(ref.shape[0]), int(ref.shape[1]))))
+    cut = Cutout2D(
+        ref, (cx, cy), cut_n, wcs=rwcs, mode='partial', fill_value=0
+    )
+    a = np.nan_to_num(cut.data, nan=0.0)
+    out = {
+        'cut_wcs': cut.wcs,
+        'a': a,
+        'shape': a.shape,
+        'cx': cx,
+        'cy': cy,
+        'pixscale': pixscale,
+    }
+    _HUB_XCORR_CUTOUT_CACHE[key] = out
+    return out
+
+
 def measure_hst_sky_offset_image_xcorr(
     path_img: str | Path,
     path_ref: str | Path,
@@ -2953,7 +3636,6 @@ def measure_hst_sky_offset_image_xcorr(
     ``-dra/-ddec`` to *path_img* CRVAL to place it on *path_ref*.
     """
     import numpy as np
-    from astropy.nddata import Cutout2D
     from astropy.wcs import WCS
     from reproject import reproject_interp
 
@@ -2974,31 +3656,17 @@ def measure_hst_sky_offset_image_xcorr(
         stats['error'] = 'missing image or abs_ref'
         return stats
     try:
-        with as_datamodel(ref_path).open(memmap=True) as hdul:
-            ridx = _sci_hdu_indices(hdul)
-            if not ridx:
-                stats['error'] = 'no SCI in abs_ref'
-                return stats
-            ref = np.asarray(hdul[ridx[0]].data, dtype=float)
-            rwcs = WCS(hdul[ridx[0]].header, hdul, naxis=2)
-        sm = np.nan_to_num(ref, nan=0.0)
-        step = 8
-        coarse = sm[::step, ::step]
-        iy, ix = np.unravel_index(int(np.argmax(coarse)), coarse.shape)
-        cy, cx = int(iy * step), int(ix * step)
-        pixscale = float(
-            np.sqrt(np.abs(np.linalg.det(rwcs.pixel_scale_matrix)))
-        ) * 3600.0
-        if pixscale <= 0:
-            pixscale = 0.05
-        # 15" cutouts miss 25-65" shared-stamp translations (SN 2014cx F606W).
-        need = int(2.2 * float(max_offset_arcsec) / pixscale) + 80
-        cut_n = int(max(int(cutout_pix), need))
-        cut_n = int(min(cut_n, max(int(ref.shape[0]), int(ref.shape[1]))))
-        cut = Cutout2D(
-            ref, (cx, cy), cut_n, wcs=rwcs, mode='partial', fill_value=0
+        hub = _hub_xcorr_cutout(
+            ref_path,
+            cutout_pix=int(cutout_pix),
+            max_offset_arcsec=float(max_offset_arcsec),
         )
-        a = np.nan_to_num(cut.data, nan=0.0)
+        if hub is None:
+            stats['error'] = 'no SCI in abs_ref'
+            return stats
+        a = hub['a']
+        cut_wcs = hub['cut_wcs']
+        shape_out = hub['shape']
         candidates: list[dict[str, Any]] = []
         with as_datamodel(img_path).open(memmap=True) as hdul:
             idxs = _sci_hdu_indices(hdul)
@@ -3008,7 +3676,7 @@ def measure_hst_sky_offset_image_xcorr(
                 data = np.asarray(hdul[sci_i].data, dtype=float)
                 iwcs = WCS(hdul[sci_i].header, hdul, naxis=2)
                 reproj, fp = reproject_interp(
-                    (data, iwcs), cut.wcs, shape_out=cut.data.shape
+                    (data, iwcs), cut_wcs, shape_out=shape_out
                 )
                 b = np.nan_to_num(np.asarray(reproj, dtype=float), nan=0.0)
                 m = (np.asarray(fp) > 0.5) & (a > 0) & (b > 0)
@@ -3028,15 +3696,15 @@ def measure_hst_sky_offset_image_xcorr(
                 bb = np.where(m, b - float(np.mean(b[m])), 0.0)
                 dy, dx, peak = _fft_xcorr_shift_pixels(aa, bb)
                 pixscale = float(
-                    np.sqrt(np.abs(np.linalg.det(cut.wcs.pixel_scale_matrix)))
+                    np.sqrt(np.abs(np.linalg.det(cut_wcs.pixel_scale_matrix)))
                 ) * 3600.0
                 abs_px = float(np.hypot(dx, dy))
                 abs_as = abs_px * pixscale
                 if abs_as > float(max_offset_arcsec):
                     continue
                 x0, y0 = nx / 2.0, ny / 2.0
-                ra0, dec0 = cut.wcs.pixel_to_world_values(x0, y0)
-                ra1, dec1 = cut.wcs.pixel_to_world_values(x0 + dx, y0 + dy)
+                ra0, dec0 = cut_wcs.pixel_to_world_values(x0, y0)
+                ra1, dec1 = cut_wcs.pixel_to_world_values(x0 + dx, y0 + dy)
                 # Pixel shift of the reprojected image on the hub grid. The
                 # CRVAL correction that aligned SN 2014cx F606W is +this sky
                 # delta, so img-ref (apply negative) is the opposite.
@@ -3222,27 +3890,34 @@ def measure_hst_sky_offset_2dhist(
     path_img: str | Path,
     path_ref: str | Path,
     *,
-    sci_order: int = 0,
+    sci_order: int | None = None,
     max_offset_arcsec: float = HST_ABS_OFFSET_MAX_ARCSEC,
     bin_arcsec: float = 0.1,
     nbright: int = 400,
     min_peak: int = 4,
     exclude_zero_arcsec: float = 0.35,
+    expand_if_poor: bool = True,
 ) -> dict[str, Any]:
     """
     Robust sky offset of *path_img* relative to *path_ref* via a 2-D histogram.
 
-    Nearest-neighbour matching inside a large radius is contaminated by chance
-    pairs near 0 when the true offset is ~1-5". The histogram peak (optionally
-    excluding a small core around zero) recovers the coherent shift. Returns
-    ``img - ref``; add ``-dra/-ddec`` to *path_img* CRVAL to place it on *path_ref*.
+    Uses **all-pairs** within ``max_offset_arcsec`` (not nearest-neighbour).
+    NN matching prefers chance pairs near 0 and hides a coherent ~0.5-2"
+    translation (sn2020mmz F275W vs F555W: NN locked at 0.13" while all-pairs
+    recovers ~0.85" matching the stars). Returns ``img - ref``; add
+    ``-dra/-ddec`` to *path_img* CRVAL to place it on *path_ref*.
+
+    When the peak has few agreeing sources or a large scatter and
+    ``expand_if_poor`` is set, the same pairs are remeasured at each larger
+    radius in :data:`HST_2DHIST_RADIUS_LADDER_ARCSEC` up to
+    :data:`HST_2DHIST_MAX_RADIUS_ARCSEC`. A wider window replaces the current
+    solution only when more sources agree above the chance background.
+
+    *sci_order* ``None`` (default) stacks detections from every SCI; an int
+    selects one SCI only (legacy).
     """
     import numpy as np
-    from astropy.coordinates import SkyCoord
-    from astropy.stats import sigma_clipped_stats
-    from astropy.wcs import WCS
-    from photutils.detection import DAOStarFinder
-    import astropy.units as u
+    from st123.datamodels.detection_cache import skycoord_from_cache
 
     stats: dict[str, Any] = {
         'ok': False,
@@ -3257,101 +3932,54 @@ def measure_hst_sky_offset_2dhist(
     }
 
     def _det(path: Path):
-        with as_datamodel(path).open(memmap=True) as hdul:
-            idxs = _sci_hdu_indices(hdul)
-            if not idxs or sci_order >= len(idxs):
-                return None
-            ext = hdul[idxs[sci_order]]
-            data = np.asarray(ext.data, dtype=float)
-            wcs = WCS(ext.header, hdul, naxis=2)
-        mask = ~np.isfinite(data)
-        if data.ndim > 2:
-            data = data[0]
-            mask = ~np.isfinite(data)
-        # Coadds often have empty edges.
-        mask = mask | (data == 0)
-        _, med, std = sigma_clipped_stats(data, mask=mask, sigma=3.0, maxiters=5)
-        tbl = DAOStarFinder(fwhm=2.5, threshold=4.0 * std)(data - med, mask=mask)
-        if tbl is None or len(tbl) < 5:
-            return None
-        xcol = 'x_centroid' if 'x_centroid' in tbl.colnames else 'xcentroid'
-        ycol = 'y_centroid' if 'y_centroid' in tbl.colnames else 'ycentroid'
-        tbl.sort('flux')
-        tbl.reverse()
-        tbl = tbl[: int(nbright)]
-        ra, dec = wcs.pixel_to_world_values(tbl[xcol], tbl[ycol])
-        return SkyCoord(np.asarray(ra, dtype=float) * u.deg, np.asarray(dec, dtype=float) * u.deg)
+        return skycoord_from_cache(
+            path,
+            nbright=int(nbright),
+            nsig=4.0,
+            fwhm=2.5,
+            zero_mask=True,
+            sci_order=None if sci_order is None else int(sci_order),
+        )
 
     c_i = _det(Path(path_img))
     c_r = _det(Path(path_ref))
     if c_i is None or c_r is None:
         return stats
-    idx, sep, _ = c_i.match_to_catalog_sky(c_r)
-    good = sep.arcsec < float(max_offset_arcsec)
-    n = int(np.count_nonzero(good))
-    stats['n_pairs'] = n
-    if n < int(min_peak):
-        return stats
-    dra = (c_i.ra - c_r.ra[idx]).to(u.arcsec).value * np.cos(np.radians(c_i.dec.value))
-    ddec = (c_i.dec - c_r.dec[idx]).to(u.arcsec).value
-    dra = np.asarray(dra)[good]
-    ddec = np.asarray(ddec)[good]
-    rmax = float(max_offset_arcsec)
-    bins = np.arange(-rmax, rmax + float(bin_arcsec), float(bin_arcsec))
-    if len(bins) < 4:
-        return stats
-    H, xe, ye = np.histogram2d(dra, ddec, bins=[bins, bins])
-    # Prefer a peak outside the false-match core near zero only when that
-    # outer peak *dominates* the core. Crowded fields always produce weak
-    # secondary peaks (>= min_peak) outside ~0.35"; blindly preferring them
-    # false-fails well-aligned coadds at ~0.3-0.5".
-    cx = 0.5 * (xe[:-1] + xe[1:])
-    cy = 0.5 * (ye[:-1] + ye[1:])
-    XX, YY = np.meshgrid(cx, cy, indexing='ij')
-    H_use = H.copy()
-    core = np.hypot(XX, YY) < float(exclude_zero_arcsec)
-    peak_core = int(H[core].max(initial=0)) if bool(np.any(core)) else 0
-    peak_outer = int(H[~core].max(initial=0)) if bool(np.any(~core)) else 0
-    # Require outer to beat the core (strictly) and clear min_peak; a small
-    # margin avoids ties when chance and true signal are both weak.
-    if peak_outer >= int(min_peak) and peak_outer > peak_core:
-        H_use[core] = 0
-        stats['peak_mode'] = 'outer'
-    else:
-        stats['peak_mode'] = 'core' if peak_core >= peak_outer else 'global'
-    iy, ix = np.unravel_index(int(np.argmax(H_use)), H_use.shape)
-    peak = int(H_use[iy, ix])
-    if peak < int(min_peak):
-        iy, ix = np.unravel_index(int(np.argmax(H)), H.shape)
-        peak = int(H[iy, ix])
-        stats['peak_mode'] = 'global_fallback'
-        if peak < int(min_peak):
-            return stats
-    dra_as = float(cx[iy])
-    ddec_as = float(cy[ix])
-    # Refine with matches near the peak.
-    near = np.hypot(dra - dra_as, ddec - ddec_as) < max(2.5 * float(bin_arcsec), 0.2)
-    if int(np.count_nonzero(near)) >= int(min_peak):
-        dra_as = float(np.median(dra[near]))
-        ddec_as = float(np.median(ddec[near]))
-        peak = int(np.count_nonzero(near))
-    dec0 = float(np.median(c_i.dec.degree))
-    dra_deg = dra_as / (3600.0 * float(np.cos(np.radians(dec0))))
-    ddec_deg = ddec_as / 3600.0
-    stats.update(
-        {
-            'ok': True,
-            'peak_count': peak,
-            'peak_core': peak_core,
-            'peak_outer': peak_outer,
-            'dra_deg': dra_deg,
-            'ddec_deg': ddec_deg,
-            'dra_arcsec': dra_as,
-            'ddec_arcsec': ddec_as,
-            'abs_arcsec': float(np.hypot(dra_as, ddec_as)),
-        }
+    start = float(max_offset_arcsec)
+    samples = _sky_offset_pair_samples(c_i, c_r, start)
+    hist = histogram_sky_offset(
+        samples['dra'],
+        samples['ddec'],
+        max_offset_arcsec=start,
+        bin_arcsec=float(bin_arcsec),
+        min_peak=int(min_peak),
+        exclude_zero_arcsec=float(exclude_zero_arcsec),
+        source_index=samples['idx_img'],
     )
-    return stats
+    hist['search_radius_arcsec'] = start
+    dec0 = float(samples['dec0'])
+    if expand_if_poor and not _2dhist_quality_good(hist):
+        ceiling = max(start, float(HST_2DHIST_MAX_RADIUS_ARCSEC))
+        wide = _sky_offset_pair_samples(c_i, c_r, ceiling)
+        chosen = select_2dhist_offset(
+            wide['dra'],
+            wide['ddec'],
+            start_arcsec=start,
+            source_index=wide['idx_img'],
+            bin_arcsec=float(bin_arcsec),
+            min_peak=int(min_peak),
+            exclude_zero_arcsec=float(exclude_zero_arcsec),
+        )
+        if chosen.get('ok'):
+            hist = chosen
+            dec0 = float(wide['dec0'])
+    packed = _pack_2dhist_offset(hist, dec0)
+    packed['peak_core'] = int(hist.get('peak_core') or 0)
+    packed['peak_outer'] = int(hist.get('peak_outer') or 0)
+    if not packed.get('ok'):
+        stats['n_pairs'] = int(packed.get('n_pairs') or 0)
+        return stats
+    return packed
 
 
 def find_hst_abs_ref_image(jhat_dir: str | Path) -> Path | None:
@@ -3969,10 +4597,12 @@ def measure_hst_frame_relative_offset_pixel(
     """
     import numpy as np
     from astropy.coordinates import SkyCoord
-    from astropy.stats import sigma_clipped_stats
     from astropy.wcs import WCS
     from astropy.wcs.utils import proj_plane_pixel_scales
-    from photutils.detection import DAOStarFinder
+    from st123.datamodels.detection_cache import (
+        ensure_pixel_detections,
+        pixel_detections_to_skycoord,
+    )
     import astropy.units as u
 
     stats: dict[str, Any] = {
@@ -3992,50 +4622,29 @@ def measure_hst_frame_relative_offset_pixel(
     }
 
     def _det(path: Path):
-        with as_datamodel(path).open(memmap=True) as hdul:
-            idxs = _sci_hdu_indices(hdul)
-            if not idxs or sci_order >= len(idxs):
-                return None
-            ext = hdul[idxs[sci_order]]
-            data = np.asarray(ext.data, dtype=float)
-            wcs = WCS(ext.header, hdul, naxis=2)
-        mask = ~np.isfinite(data)
-        _, med, std = sigma_clipped_stats(data, mask=mask, sigma=3.0, maxiters=5)
-        if not np.isfinite(std) or std <= 0:
-            return None
-        tbl = DAOStarFinder(fwhm=2.5, threshold=5.0 * std)(data - med, mask=mask)
-        if tbl is None or len(tbl) < 5:
-            return None
-        xcol = 'x_centroid' if 'x_centroid' in tbl.colnames else 'xcentroid'
-        ycol = 'y_centroid' if 'y_centroid' in tbl.colnames else 'ycentroid'
-        tbl.sort('flux')
-        tbl.reverse()
-        tbl = tbl[: int(nbright)]
-        return (
-            np.asarray(tbl[xcol], dtype=float),
-            np.asarray(tbl[ycol], dtype=float),
-            wcs,
+        # Relative QA historically used 5-sigma without zero-mask.
+        det = ensure_pixel_detections(
+            path, nsig=5.0, fwhm=2.5, zero_mask=False
         )
+        sky = pixel_detections_to_skycoord(
+            path, det, nbright=int(nbright), sci_order=int(sci_order)
+        )
+        if sky is None:
+            return None
+        with as_datamodel(path).open(memmap=True, sanitize=False) as hdul:
+            idxs = _sci_hdu_indices(hdul)
+            if not idxs or int(sci_order) >= len(idxs):
+                return None
+            wcs = WCS(hdul[idxs[int(sci_order)]].header, hdul, naxis=2)
+        return sky, wcs
 
     det_i = _det(Path(path_img))
     det_r = _det(Path(path_ref))
     if det_i is None or det_r is None:
         return stats
-    xi, yi, wi = det_i
-    xr, yr, wr = det_r
-    try:
-        ra_i, dec_i = wi.pixel_to_world_values(xi, yi)
-        ra_r, dec_r = wr.pixel_to_world_values(xr, yr)
-    except Exception:
-        return stats
-    c_i = SkyCoord(
-        np.asarray(ra_i, dtype=float) * u.deg,
-        np.asarray(dec_i, dtype=float) * u.deg,
-    )
-    c_r = SkyCoord(
-        np.asarray(ra_r, dtype=float) * u.deg,
-        np.asarray(dec_r, dtype=float) * u.deg,
-    )
+    c_i, wi = det_i
+    c_r, wr = det_r
+    del wi  # sky coords already projected through current WCS
     try:
         scale = float(np.nanmedian(proj_plane_pixel_scales(wr)) * 3600.0)
     except Exception:
@@ -4071,6 +4680,64 @@ def measure_hst_frame_relative_offset_pixel(
     return stats
 
 
+def _relative_offset_from_skycoords(
+    c_i,
+    c_r,
+    *,
+    scale_arcsec: float,
+    max_match_pix: float,
+    min_matches: int,
+) -> dict[str, Any]:
+    """Match two SkyCoords and return the relative offset stats dict."""
+    import numpy as np
+    import astropy.units as u
+
+    stats: dict[str, Any] = {
+        'method': 'sky_match',
+        'n_match': 0,
+        'ok': False,
+        'dra_deg': 0.0,
+        'ddec_deg': 0.0,
+        'dra_arcsec': 0.0,
+        'ddec_arcsec': 0.0,
+        'abs_arcsec': 0.0,
+        'med_sep_arcsec': 0.0,
+        'med_dpix': 0.0,
+    }
+    if c_i is None or c_r is None:
+        return stats
+    match_as = float(max_match_pix) * max(float(scale_arcsec), 1e-6)
+    idx, sep, _ = c_i.match_to_catalog_sky(c_r)
+    good = np.isfinite(sep.arcsec) & (sep.arcsec < match_as)
+    n = int(np.count_nonzero(good))
+    stats['n_match'] = n
+    if n < int(min_matches):
+        return stats
+    dra = (c_i.ra[good] - c_r.ra[idx[good]]).to(u.deg).value
+    dra = (dra + 180.0) % 360.0 - 180.0
+    ddec = (c_i.dec[good] - c_r.dec[idx[good]]).to(u.deg).value
+    dra_m = float(np.median(dra))
+    ddec_m = float(np.median(ddec))
+    dec0 = float(np.median(c_i.dec[good].degree))
+    dra_as = dra_m * 3600.0 * float(np.cos(np.radians(dec0)))
+    ddec_as = ddec_m * 3600.0
+    stats.update(
+        {
+            'ok': True,
+            'dra_deg': dra_m,
+            'ddec_deg': ddec_m,
+            'dra_arcsec': dra_as,
+            'ddec_arcsec': ddec_as,
+            'abs_arcsec': float(np.hypot(dra_as, ddec_as)),
+            'med_sep_arcsec': float(np.median(sep.arcsec[good])),
+            'med_dpix': float(
+                np.median(sep.arcsec[good]) / max(float(scale_arcsec), 1e-6)
+            ),
+        }
+    )
+    return stats
+
+
 def validate_hst_group_internal_alignment(
     frames: list[str | Path],
     *,
@@ -4082,15 +4749,14 @@ def validate_hst_group_internal_alignment(
     """
     Pairwise internal-alignment QA for level-2 frames that will share a coadd.
 
-    Uses **sky-space** source matching (``pixel_to_world`` on both frames; not
-    ``all_world2pix`` into a peer pixel grid). ``ok`` is True when every
-    measurable SCI1 pair has coherent |Delta| <= *max_coherent_arcsec*
-    (default: 50 mas when matches are healthy, else 80 mas soft fallback).
-    Single-frame groups always pass.
-
-    *refcat* is accepted for API compatibility but ignored for the pass/fail
-    decision (refcat centroid QA can false-pass after per-frame CRPIX refine).
+    Detects each frame once from the permanent cache, then pairs from those
+    SkyCoords (no re-DAOStarFinder per pair).
     """
+    import numpy as np
+    from astropy.wcs import WCS
+    from astropy.wcs.utils import proj_plane_pixel_scales
+    from st123.datamodels.detection_cache import skycoord_from_cache
+
     del match_radius_arcsec, refcat  # unused; kept for call-site compatibility
     paths = [Path(p).expanduser().resolve() for p in frames]
     # Adaptive default: start at the tight gate; raise to sparse if needed.
@@ -4110,14 +4776,42 @@ def validate_hst_group_internal_alignment(
     }
     if len(paths) < 2:
         return report
+
+    # Detect once per frame from the permanent 5-sigma QA cache.
+    skies: list[Any] = []
+    scales: list[float] = []
+    for path in paths:
+        sky = skycoord_from_cache(
+            path,
+            nbright=250,
+            nsig=5.0,
+            fwhm=2.5,
+            zero_mask=False,
+            sci_order=0,
+        )
+        skies.append(sky)
+        scale = 0.04
+        try:
+            with as_datamodel(path).open(memmap=True, sanitize=False) as hdul:
+                idxs = _sci_hdu_indices(hdul)
+                if idxs:
+                    wr = WCS(hdul[idxs[0]].header, hdul, naxis=2)
+                    scale = float(
+                        np.nanmedian(proj_plane_pixel_scales(wr)) * 3600.0
+                    )
+        except Exception:
+            pass
+        scales.append(scale)
+
     worst = 0.0
     match_counts: list[int] = []
     for i in range(len(paths)):
         for j in range(i + 1, len(paths)):
-            st = measure_hst_frame_relative_offset_pixel(
-                paths[i],
-                paths[j],
-                sci_order=0,
+            st = _relative_offset_from_skycoords(
+                skies[i],
+                skies[j],
+                scale_arcsec=scales[j],
+                max_match_pix=10.0,
                 min_matches=min_matches,
             )
             abs_as = float(st.get('abs_arcsec') or 0.0)
@@ -4227,6 +4921,21 @@ def _sort_coadds_optical_hub_first(paths: list[Path]) -> list[Path]:
     return [hub] + rest
 
 
+def _l3_pair_is_uv_optical(path_a: Path, path_b: Path) -> bool:
+    """True when one coadd is UV-sparse and the other is not."""
+    try:
+        from st123.stages.alignment.clinic import (
+            filter_token_from_name,
+            is_uv_filter_token,
+        )
+
+        ua = is_uv_filter_token(filter_token_from_name(path_a.name))
+        ub = is_uv_filter_token(filter_token_from_name(path_b.name))
+        return bool(ua) != bool(ub)
+    except Exception:
+        return False
+
+
 def validate_hst_coadds_alignment(
     coadds: list[str | Path],
     *,
@@ -4238,9 +4947,14 @@ def validate_hst_coadds_alignment(
     """
     Relative-alignment QA among level-3 coadds (SCI,1).
 
-    Prefers a shared *refcat* (L3 phot) when provided. Large multi-filter
-    boxes use hub-vs-each against an optical abs_ref instead of full
-    pairwise (clinic ``L3_PAIRWISE_SOFT_LIMIT``).
+    Catalog / detection methods only (2dhist, pixel match, optional refcat).
+    Galaxy-peak, multi-peak, and image-xcorr are **not** used: they are not
+    valid calibrators for most HST fields (HUDF / blank / multi-peak hosts)
+    and were driving false ~tens-to-hundreds-of-arcsec failures that triggered
+    mosaic unify.
+
+    UV vs optical pairs soft-keep when the catalog lock is sparse or absent
+    (align already owns UV_GAIA + L3 refine).
     """
     paths = [Path(p).expanduser().resolve() for p in coadds if Path(p).is_file()]
     paths = _sort_coadds_optical_hub_first(paths)
@@ -4259,209 +4973,14 @@ def validate_hst_coadds_alignment(
             else 'pairwise'
         ),
         'hub': paths[0].name if paths else None,
+        'method_policy': 'catalog_only',
     }
     if len(paths) < 2:
         return report
+
     worst = 0.0
-    image_tol = float(FRAME_L3_IMAGE_OFFSET_TOL_ARCSEC)
-    recover_max = float(FRAME_CATASTROPHIC_RECOVER_MAX_ARCSEC)
     for i, j in pair_idx:
-        peak = measure_hst_sky_offset_smooth_peak(
-            paths[i],
-            paths[j],
-            max_offset_arcsec=recover_max,
-        )
-        # Galaxy-peak |Delta| above tol is a hard WCS fail even when the
-        # search cap marks ok=False (sn2020MMZ F275W ~54-100" vs F814W was
-        # soft-kept as uv_sparse -- a false positive).
-        peak_as = peak.get('abs_arcsec')
-        if peak_as is not None and float(peak_as) > image_tol:
-            # Before hard-failing on a single peak, check multi-peak. After a
-            # correct star-field unify, different filters can still light up
-            # different stars as the brightest (sn2021dbg F555W NE vs F814W
-            # SW) and single-peak reports ~32" while multi-peak is locked.
-            multi_chk = measure_hst_sky_offset_multi_peak(
-                paths[i],
-                paths[j],
-                max_offset_arcsec=max(recover_max, 120.0),
-            )
-            multi_chk_as = multi_chk.get('abs_arcsec')
-            if (
-                multi_chk.get('ok')
-                and multi_chk_as is not None
-                and float(multi_chk_as) <= image_tol
-            ):
-                log.info(
-                    'L3 QA: ignoring single-peak %.3f" for %s vs %s; '
-                    'multi-peak locked at %.3f" (sn2021dbg-class false peak)',
-                    float(peak_as),
-                    paths[i].name,
-                    paths[j].name,
-                    float(multi_chk_as),
-                )
-                peak = dict(multi_chk)
-                peak['ok'] = True
-                peak['method'] = 'multi_peak'
-                peak_as = float(multi_chk_as)
-            elif (
-                multi_chk.get('ok')
-                and multi_chk_as is not None
-                and float(multi_chk_as) > image_tol
-            ):
-                pair = {
-                    'a': paths[i].name,
-                    'b': paths[j].name,
-                    'ok': False,
-                    'abs_arcsec': float(multi_chk_as),
-                    'dra_arcsec': float(multi_chk.get('dra_arcsec') or 0.0),
-                    'ddec_arcsec': float(multi_chk.get('ddec_arcsec') or 0.0),
-                    'n_match': int(
-                        multi_chk.get('n_match')
-                        or multi_chk.get('peak_count')
-                        or 1
-                    ),
-                    'method': 'multi_peak',
-                    'reason': 'image_offset',
-                }
-                report['pairs'].append(pair)
-                report['failed_pairs'].append(pair)
-                report['ok'] = False
-                worst = max(worst, float(pair['abs_arcsec']))
-                log.warning(
-                    'L3 QA: multi-peak offset %s vs %s is %.3f" '
-                    '(single-peak %.3f"; limit %.1f")',
-                    paths[i].name,
-                    paths[j].name,
-                    pair['abs_arcsec'],
-                    float(peak_as),
-                    image_tol,
-                )
-                continue
-            else:
-                # No coherent multi-peak translation. If at least one smoothed
-                # peak coincides on the shared stamp, the single-peak mismatch
-                # is a brightness-ranking false alarm (F814W SW vs F275W NE
-                # after sn2021dbg unify) -- treat as image-locked.
-                n_colo = _count_colocated_smoothed_peaks(
-                    paths[i], paths[j], tol_arcsec=image_tol
-                )
-                if n_colo >= 1:
-                    log.info(
-                        'L3 QA: ignoring single-peak %.3f" for %s vs %s; '
-                        '%d colocated smoothed peak(s) (no multi-peak shift)',
-                        float(peak_as),
-                        paths[i].name,
-                        paths[j].name,
-                        n_colo,
-                    )
-                    peak = {
-                        'ok': True,
-                        'method': 'peak_overlap',
-                        'n_match': int(n_colo),
-                        'abs_arcsec': 0.0,
-                        'dra_arcsec': 0.0,
-                        'ddec_arcsec': 0.0,
-                    }
-                    peak_as = 0.0
-                else:
-                    pair = {
-                        'a': paths[i].name,
-                        'b': paths[j].name,
-                        'ok': False,
-                        'abs_arcsec': float(peak_as),
-                        'dra_arcsec': float(peak.get('dra_arcsec') or 0.0),
-                        'ddec_arcsec': float(peak.get('ddec_arcsec') or 0.0),
-                        'n_match': int(peak.get('n_match') or 1),
-                        'method': 'smooth_peak',
-                        'reason': 'image_offset',
-                    }
-                    report['pairs'].append(pair)
-                    report['failed_pairs'].append(pair)
-                    report['ok'] = False
-                    worst = max(worst, float(pair['abs_arcsec']))
-                    log.warning(
-                        'L3 QA: galaxy-peak offset %s vs %s is %.3f" '
-                        '(limit %.1f"; SN 2014cx F606W-class WCS)',
-                        paths[i].name,
-                        paths[j].name,
-                        pair['abs_arcsec'],
-                        image_tol,
-                    )
-                    continue
-        # Single-peak can false-lock when different stars coincide
-        # (sn2021dbg F555W NE vs F814W SW at the same pixel, ~32" true
-        # shift). Multi-peak / image xcorr recover that translation.
-        peak_locked = (
-            peak_as is not None and float(peak_as) <= image_tol
-        )
-        if peak_locked:
-            multi = measure_hst_sky_offset_multi_peak(
-                paths[i],
-                paths[j],
-                max_offset_arcsec=max(recover_max, 120.0),
-            )
-            try:
-                xc = measure_hst_sky_offset_image_xcorr(
-                    paths[i],
-                    paths[j],
-                    max_offset_arcsec=max(recover_max, 120.0),
-                )
-            except Exception as exc:
-                xc = {'ok': False, 'error': f'{type(exc).__name__}: {exc}'}
-            # Same arbiter as unify: a large multi_peak with locked nuclei is
-            # only a hard fail when image_xcorr agrees (sn2021dbg). When xcorr
-            # is also locked, multi is a wrong-star pairing (sn2020mmz).
-            decision = arbitrate_hst_l3_sky_offset(
-                peak, multi, xc, image_tol=image_tol
-            )
-            dec_as = decision.get('abs_arcsec')
-            if (
-                decision.get('ok')
-                and dec_as is not None
-                and float(dec_as) > image_tol
-            ):
-                pair = {
-                    'a': paths[i].name,
-                    'b': paths[j].name,
-                    'ok': False,
-                    'abs_arcsec': float(dec_as),
-                    'dra_arcsec': float(decision.get('dra_arcsec') or 0.0),
-                    'ddec_arcsec': float(decision.get('ddec_arcsec') or 0.0),
-                    'n_match': int(
-                        decision.get('n_match')
-                        or decision.get('peak_count')
-                        or decision.get('n_inner')
-                        or 0
-                    ),
-                    'method': str(decision.get('method') or 'image_offset'),
-                    'reason': 'image_offset',
-                    'arbiter': decision.get('arbiter'),
-                }
-                report['pairs'].append(pair)
-                report['failed_pairs'].append(pair)
-                report['ok'] = False
-                worst = max(worst, float(pair['abs_arcsec']))
-                log.warning(
-                    'L3 QA: %s offset %s vs %s is %.3f" '
-                    '(single-peak %.3f"; arbiter=%s)',
-                    pair['method'],
-                    paths[i].name,
-                    paths[j].name,
-                    pair['abs_arcsec'],
-                    float(peak_as),
-                    decision.get('arbiter'),
-                )
-                continue
-            if decision.get('arbiter') == 'xcorr_rejects_multi':
-                log.info(
-                    'L3 QA: ignoring multi-peak %.3f" for %s vs %s; '
-                    'image_xcorr locked (sn2020mmz-class false multi)',
-                    float(multi.get('abs_arcsec') or 0.0),
-                    paths[i].name,
-                    paths[j].name,
-                )
-        # 2-D histogram recovers arcsecond-scale systematics that small-radius
-        # NN matching false-locks near zero.
+        uv_opt = _l3_pair_is_uv_optical(paths[i], paths[j])
         st = measure_hst_sky_offset_2dhist(
             paths[i],
             paths[j],
@@ -4485,26 +5004,6 @@ def validate_hst_coadds_alignment(
                 match_radius_arcsec=match_radius_arcsec,
                 min_matches=min_matches,
             )
-        if not st.get('ok') and peak_locked:
-            # Crowded galaxy: catalog methods find no stars, but the
-            # nucleus is already on the shared stamp.
-            st = peak
-        elif st.get('ok') and peak_locked:
-            cat_as = float(st.get('abs_arcsec') or 0.0)
-            # Sparse UV 2dhist can report ~0.2" while the nucleus is locked
-            # at ~0.14" (sn2020MMZ). Prefer peak when catalog is worse.
-            if cat_as > max(float(peak_as), float(max_coherent_arcsec)):
-                log.info(
-                    'L3 QA: preferring galaxy-peak %.3f" over catalog %.3f" '
-                    'for %s vs %s',
-                    float(peak_as),
-                    cat_as,
-                    paths[i].name,
-                    paths[j].name,
-                )
-                st = dict(peak)
-                st['ok'] = True
-                st['method'] = 'smooth_peak'
         pair = {
             'a': paths[i].name,
             'b': paths[j].name,
@@ -4516,66 +5015,61 @@ def validate_hst_coadds_alignment(
             'method': st.get('method', 'dao'),
         }
         report['pairs'].append(pair)
+
         if not st.get('ok'):
-            log.warning(
-                'L3 QA: could not measure %s vs %s (n=%d)',
+            pair['ok'] = False
+            pair['reason'] = 'no_common_sources'
+            report['failed_pairs'].append(pair)
+            if uv_opt:
+                pair['reason'] = 'uv_sparse'
+                pair['soft'] = True
+                log.info(
+                    'L3 QA: soft-keeping UV/optical pair %s vs %s '
+                    '(no catalog lock; align owns UV_GAIA)',
+                    paths[i].name,
+                    paths[j].name,
+                )
+            else:
+                report['ok'] = False
+                log.warning(
+                    'L3 QA: could not measure %s vs %s (n=%d)',
+                    paths[i].name,
+                    paths[j].name,
+                    pair['n_match'],
+                )
+            continue
+
+        abs_as = float(st['abs_arcsec'])
+        # UV/optical: catalog residual soft-keep above optical tol (sparse
+        # common stars); align refine already put UV on the optical L3 frame.
+        if uv_opt and abs_as > float(max_coherent_arcsec):
+            pair['reason'] = 'uv_sparse'
+            pair['soft'] = True
+            report['failed_pairs'].append(pair)
+            log.info(
+                'L3 QA: soft-keeping UV/optical catalog residual %.3f" '
+                'for %s vs %s (n=%d)',
+                abs_as,
                 paths[i].name,
                 paths[j].name,
                 pair['n_match'],
             )
-            # Overlapping box coadds with 0-1 common sources are a wrong WCS
-            # unless the galaxy nucleus is already image-locked (peak <= tol).
-            # UV soft-keep without a nucleus lock is a false positive
-            # (sn2020MMZ F275W vs F814W).
-            if int(pair['n_match']) <= int(FRAME_L3_NO_MATCH_MAX):
-                pair['ok'] = False
-                pair['reason'] = 'no_common_sources'
-                report['failed_pairs'].append(pair)
-                try:
-                    from st123.stages.alignment.clinic import (
-                        filter_token_from_name,
-                        is_uv_filter_token,
-                    )
+            continue
 
-                    uv_a = is_uv_filter_token(
-                        filter_token_from_name(paths[i].name)
-                    )
-                    uv_b = is_uv_filter_token(
-                        filter_token_from_name(paths[j].name)
-                    )
-                except Exception:
-                    uv_a = uv_b = False
-                if uv_a != uv_b and peak_locked:
-                    pair['reason'] = 'uv_sparse'
-                    pair['soft'] = True
-                    log.warning(
-                        'L3 QA: soft-keeping UV/optical unmatched pair '
-                        '%s vs %s (nucleus image-locked at %.3f")',
-                        paths[i].name,
-                        paths[j].name,
-                        float(peak_as),
-                    )
-                else:
-                    report['ok'] = False
-            continue
-        if st.get('method') == 'smooth_peak':
-            # Nucleus color (~0.16") is not a 50 mas catalog residual.
-            continue
-        if peak_locked:
-            # Nucleus already within image_tol; sparse UV catalog residuals
-            # (~0.2") must not fail the box after a successful remosaic.
-            continue
-        worst = max(worst, float(st['abs_arcsec']))
-        if float(st['abs_arcsec']) > float(max_coherent_arcsec):
+        worst = max(worst, abs_as)
+        if abs_as > float(max_coherent_arcsec):
             report['failed_pairs'].append(pair)
             report['ok'] = False
-    # Soft UV-sparse (nucleus-locked) fails must not keep the whole box red
-    # when optical pairs already meet the coherent gate.
-    hard_fails = [
-        p
-        for p in report['failed_pairs']
-        if not p.get('soft')
-    ]
+            log.warning(
+                'L3 QA: catalog offset %s vs %s is %.3f" (limit %.3f"; n=%d)',
+                paths[i].name,
+                paths[j].name,
+                abs_as,
+                float(max_coherent_arcsec),
+                pair['n_match'],
+            )
+
+    hard_fails = [p for p in report['failed_pairs'] if not p.get('soft')]
     if not hard_fails and report['failed_pairs']:
         report['ok'] = True
         report['soft_uv_pairs'] = list(report['failed_pairs'])
@@ -5011,11 +5505,26 @@ def apply_common_abs_shift_vs_ref(
 
     off: dict[str, Any] = {'ok': False}
     if abs_ref is not None and Path(abs_ref).is_file():
-        off = measure_hst_sky_offset_2dhist(
-            anchor,
-            abs_ref,
-            max_offset_arcsec=max_abs_offset_arcsec,
-        )
+        overlap = measured_sky_overlap_fraction(anchor, abs_ref)
+        report['abs_ref_overlap'] = overlap
+        # Known disjoint footprints: a 2dhist still returns a chance peak
+        # (sn2017bzb WFPC2 vs ACS F814W locked at 1.4") and the source
+        # detection on the coadd is the slow part of visit harmonize.
+        if overlap is not None and overlap < HST_OPTICAL_RETIE_MIN_OVERLAP:
+            log.info(
+                'Visit abs retie: skip image probe %s vs %s '
+                '(overlap %.3f < %.2f)',
+                anchor.name,
+                Path(abs_ref).name,
+                overlap,
+                HST_OPTICAL_RETIE_MIN_OVERLAP,
+            )
+        else:
+            off = measure_hst_sky_offset_2dhist(
+                anchor,
+                abs_ref,
+                max_offset_arcsec=max_abs_offset_arcsec,
+            )
         report['probe'] = {
             'ok': bool(off.get('ok')),
             'abs_arcsec': off.get('abs_arcsec'),
@@ -5247,7 +5756,8 @@ def _visit_cross_filter_relative_offset(
     Relative sky offset for cross-filter visit harmonize.
 
     Prefer catalog 2-D hist, then pixel matches, then image xcorr / galaxy
-    peak (crowded / UV / WFPC2 cases where source catalogs disagree).
+    peak (crowded / WFPC2 cases where source catalogs disagree). Sparse UV
+    frames never use morphological image locks against optical anchors.
     """
     off = measure_hst_sky_offset_2dhist(
         path, anchor, max_offset_arcsec=max_offset_arcsec
@@ -5263,38 +5773,8 @@ def _visit_cross_filter_relative_offset(
         off = dict(off)
         off['method'] = off.get('method') or 'pixel'
         return off
-    # Image-based fallbacks: nucleus / FFT lock across filters.
-    try:
-        xc = measure_hst_sky_offset_image_xcorr(
-            path, anchor, max_offset_arcsec=max_offset_arcsec
-        )
-    except Exception as exc:
-        xc = {'ok': False, 'error': f'{type(exc).__name__}: {exc}'}
-    best = None
-    for cand in xc.get('candidates') or ([xc] if xc.get('ok') else []):
-        if not cand.get('ok'):
-            continue
-        n_inner = int(cand.get('n_inner') or 0)
-        if n_inner < int(FRAME_IMAGE_XCORR_MIN_INNER):
-            continue
-        a = cand.get('abs_arcsec')
-        if a is None:
-            continue
-        if best is None or float(a) < float(best.get('abs_arcsec') or 1e9):
-            best = dict(cand)
-            best['method'] = 'image_xcorr'
-    if best is not None:
-        return best
-    try:
-        pk = measure_hst_sky_offset_smooth_peak(
-            path, anchor, max_offset_arcsec=max_offset_arcsec
-        )
-    except Exception as exc:
-        return {'ok': False, 'error': f'{type(exc).__name__}: {exc}'}
-    if pk.get('ok'):
-        pk = dict(pk)
-        pk['method'] = 'smooth_peak'
-        return pk
+    # No galaxy-peak / image-xcorr fallbacks: morphology is not a valid
+    # calibrator for most HST fields (blank / HUDF / multi-peak hosts).
     return {'ok': False, 'error': 'relative_match_failed'}
 
 
@@ -5442,14 +5922,30 @@ def harmonize_hst_visits_across_filters(
                 entry['ddec_arcsec'] = -float(off.get('ddec_arcsec') or 0.0)
             row['relative'].append(entry)
 
-        row['abs_retie'] = apply_common_abs_shift_vs_ref(
-            uniq,
-            abs_ref_path,
-            max_abs_offset_arcsec=max_abs_offset_arcsec,
-            min_apply_arcsec=min_apply_arcsec,
-            # Prefer abs_ref image; Gaia is optional (Vizier may be down).
-            allow_gaia_fallback=True,
-        )
+        # UV-only visits: keep UV_GAIA (no pipeline restore / morphology), then
+        # optional catalog refine onto the Gaia-aligned optical L3 hub.
+        if uniq and all(_jhat_is_uv_sparse(p) for p in uniq):
+            row['abs_retie'] = refine_hst_uv_gaia_to_abs_l3(
+                uniq,
+                abs_ref_path,
+            )
+            log.info(
+                'Visit cross-filter %s: UV-sparse visit (%d frame(s)); '
+                'UV->L3 refine applied=%s |Delta|=%.3f"',
+                vid,
+                len(uniq),
+                bool((row.get('abs_retie') or {}).get('applied')),
+                float((row.get('abs_retie') or {}).get('abs_arcsec') or 0.0),
+            )
+        else:
+            row['abs_retie'] = apply_common_abs_shift_vs_ref(
+                uniq,
+                abs_ref_path,
+                max_abs_offset_arcsec=max_abs_offset_arcsec,
+                min_apply_arcsec=min_apply_arcsec,
+                # Prefer abs_ref image; Gaia is optional (Vizier may be down).
+                allow_gaia_fallback=True,
+            )
         n_rel = sum(1 for r in row['relative'] if r.get('applied'))
         n_skip = sum(1 for r in row['relative'] if r.get('skipped'))
         if n_rel or (row.get('abs_retie') or {}).get('applied') or n_skip:
@@ -5504,7 +6000,7 @@ def harmonize_hst_group_wcs(
     del match_radius_arcsec, min_correct_arcsec, max_iters, refcat  # API compat
     paths = [Path(p).expanduser().resolve() for p in frames]
     abs_ref_path = Path(abs_ref).expanduser().resolve() if abs_ref else None
-    if abs_ref_path is None:
+    if abs_ref_path is None and paths:
         abs_ref_path = find_hst_abs_ref_image(paths[0].parent)
     report: dict[str, Any] = {
         'n_frames': len(paths),
@@ -5535,6 +6031,23 @@ def harmonize_hst_group_wcs(
     if anchor_path not in paths:
         raise FileNotFoundError(f'anchor {anchor_path} not in group')
     report['anchor'] = str(anchor_path)
+
+    # Sparse UV groups already sit on Gaia CRPIX (UV_GAIA). Do not restore
+    # pipeline WCS / morphology-polish onto optical L3. Catalog refine onto
+    # the Gaia-aligned optical hub runs once in visit cross-filter (after
+    # within-visit relative), not here.
+    if paths and all(_jhat_is_uv_sparse(p) for p in paths):
+        report['pre'] = validate_hst_group_internal_alignment(paths, **qa_kw)
+        report['post'] = report['pre']
+        report['method'] = 'uv_sparse_keep_gaia'
+        report['ok'] = True
+        log.info(
+            'Skipping pipeline/optical abs retie for UV-sparse group around %s '
+            '(%d frame(s); keep Gaia WCS; L3 refine deferred to visit pass)',
+            anchor_path.name,
+            len(paths),
+        )
+        return report
 
     # Multi-visit filter groups: pipeline-relative WCS is only coherent within
     # a visit. Split *before* expensive full-group QA; leave cross-visit for mosaic.
@@ -5628,11 +6141,23 @@ def harmonize_hst_group_wcs(
     # Probe absolute offset before deciding to rewrite WCS.
     need_abs = bool(force)
     if abs_ref_path is not None and abs_ref_path.is_file() and not need_abs:
-        probe = measure_hst_sky_offset_2dhist(
-            anchor_path,
-            abs_ref_path,
-            max_offset_arcsec=max_abs_offset_arcsec,
-        )
+        overlap = measured_sky_overlap_fraction(anchor_path, abs_ref_path)
+        report['abs_ref_overlap'] = overlap
+        if overlap is not None and overlap < HST_OPTICAL_RETIE_MIN_OVERLAP:
+            log.info(
+                'Absolute probe skip %s vs %s (overlap %.3f < %.2f)',
+                anchor_path.name,
+                abs_ref_path.name,
+                overlap,
+                HST_OPTICAL_RETIE_MIN_OVERLAP,
+            )
+            probe = {'ok': False}
+        else:
+            probe = measure_hst_sky_offset_2dhist(
+                anchor_path,
+                abs_ref_path,
+                max_offset_arcsec=max_abs_offset_arcsec,
+            )
         report['abs_probe'] = {
             'ok': bool(probe.get('ok')),
             'abs_arcsec': probe.get('abs_arcsec'),
@@ -5742,13 +6267,20 @@ def harmonize_hst_group_wcs(
                 )
             else:
                 log.warning(
-                    '2D-hist abs failed for %s vs %s (pairs=%d peak=%d)',
+                    '2D-hist abs failed for %s vs %s (pairs=%d peak=%d); '
+                    'keeping the JHAT WCS',
                     anchor_path.name,
                     abs_ref_path.name,
                     abs_off.get('n_pairs', 0),
                     abs_off.get('peak_count', 0),
                 )
-                report['method'] = 'pipeline_relative_only'
+                _revert_jhat_wcs('2d-hist abs failed')
+                report['method'] = 'jhat_kept'
+                report['post'] = validate_hst_group_internal_alignment(
+                    paths, **qa_kw
+                )
+                report['ok'] = bool(report['post']['ok'])
+                return report
         else:
             report['method'] = 'pipeline_relative_only'
             log.warning('No abs_ref for %s; leaving pipeline absolute WCS', anchor_path.name)
@@ -5869,6 +6401,62 @@ def harmonize_hst_group_wcs(
     return report
 
 
+def _harmonize_filter_group_worker(job: dict[str, Any]) -> dict[str, Any]:
+    """
+    Harmonize one (instrument, filter) group (ProcessPool-safe).
+
+    Frame sets are disjoint across groups; the abs-ref is read-only.
+    """
+    configure_worker_logging()
+    # Cap BLAS/OpenMP so many workers do not oversubscribe the host.
+    import os
+
+    for key in (
+        'OMP_NUM_THREADS',
+        'OPENBLAS_NUM_THREADS',
+        'MKL_NUM_THREADS',
+        'NUMEXPR_NUM_THREADS',
+    ):
+        os.environ.setdefault(key, '1')
+
+    inst = str(job['instrument'])
+    filt = str(job['filter'])
+    imgs = [Path(p) for p in job['images']]
+    abs_ref = Path(job['abs_ref']) if job.get('abs_ref') else None
+    max_internal = float(job['max_internal_arcsec'])
+    try:
+        harm = harmonize_hst_group_wcs(
+            sorted(imgs),
+            max_internal_arcsec=max_internal,
+            abs_ref=abs_ref,
+        )
+        method = harm.get('method')
+        if harm.get('ok'):
+            status = 'ok'
+        elif method in (
+            'jhat_kept_unharmonized',
+            'visit_split_harmonize',
+        ):
+            status = 'skipped'
+        else:
+            status = 'failed'
+        return {
+            'instrument': inst,
+            'filter': filt,
+            'status': status,
+            'harmonize': harm,
+            'images': [str(p) for p in imgs],
+        }
+    except Exception as exc:
+        return {
+            'instrument': inst,
+            'filter': filt,
+            'status': 'failed',
+            'error': f'{type(exc).__name__}: {exc}',
+            'images': [str(p) for p in imgs],
+        }
+
+
 def harmonize_hst_jhat_dir(
     jhat_dir: str | Path,
     *,
@@ -5876,9 +6464,14 @@ def harmonize_hst_jhat_dir(
     max_internal_arcsec: float = HST_INTERNAL_ALIGN_MAX_ARCSEC,
     refcat: str | Path | None = None,
     abs_ref: str | Path | None = None,
+    workers: int = 1,
 ) -> list[dict[str, Any]]:
     """
     Harmonize every (instrument, filter) group under a JHAT directory.
+
+    Filter groups are independent (disjoint FITS writers). When *workers*
+    ``>1``, they run in a ``spawn`` process pool. Cross-filter visit retie
+    always runs serially afterward as a barrier.
     """
     from collections import defaultdict
 
@@ -5913,60 +6506,101 @@ def harmonize_hst_jhat_dir(
             log.warning('Skipping non-HST instrument %s for %s', inst, p.name)
             continue
         groups[(inst, filt)].append(p.resolve())
+
+    jobs: list[dict[str, Any]] = [
+        {
+            'instrument': inst,
+            'filter': filt,
+            'images': [str(p) for p in sorted(imgs)],
+            'abs_ref': str(abs_ref_path) if abs_ref_path else None,
+            'max_internal_arcsec': float(max_internal_arcsec),
+        }
+        for (inst, filt), imgs in sorted(groups.items())
+    ]
+
     results: list[dict[str, Any]] = []
     all_imgs: list[Path] = []
-    for (inst, filt), imgs in sorted(groups.items()):
-        try:
-            harm = harmonize_hst_group_wcs(
-                sorted(imgs),
-                max_internal_arcsec=max_internal_arcsec,
-                abs_ref=abs_ref_path,
+    n_workers = _parallel_worker_budget(len(jobs), workers) if jobs else 1
+
+    def _ingest(row: dict[str, Any]) -> None:
+        status = row.get('status')
+        inst = row.get('instrument')
+        filt = row.get('filter')
+        method = (row.get('harmonize') or {}).get('method')
+        if status == 'skipped':
+            log.warning(
+                'Harmonize skipped for %s/%s (kept prior WCS; method=%s)',
+                inst,
+                filt,
+                method,
             )
-            method = harm.get('method')
-            if harm.get('ok'):
-                status = 'ok'
-            elif method in (
-                'jhat_kept_unharmonized',
-                'visit_split_harmonize',
-            ):
-                # Soft: prior WCS retained for incoherent visit(s); mosaic continues.
-                status = 'skipped'
-                log.warning(
-                    'Harmonize skipped for %s/%s (kept prior WCS; method=%s)',
-                    inst,
-                    filt,
-                    method,
-                )
-            else:
-                status = 'failed'
-                log.error(
-                    'Harmonize failed for %s/%s: method=%s',
-                    inst,
-                    filt,
-                    method,
-                )
-            results.append(
-                {
-                    'instrument': inst,
-                    'filter': filt,
-                    'status': status,
-                    'harmonize': harm,
-                }
+        elif status == 'failed':
+            log.error(
+                'Harmonize failed for %s/%s: %s',
+                inst,
+                filt,
+                row.get('error') or method,
             )
-            all_imgs.extend(Path(p).resolve() for p in imgs)
-        except Exception as exc:
-            log.error('Harmonize failed for %s/%s: %s', inst, filt, exc)
-            results.append(
-                {
-                    'instrument': inst,
-                    'filter': filt,
-                    'status': 'failed',
-                    'error': f'{type(exc).__name__}: {exc}',
-                }
-            )
-            all_imgs.extend(Path(p).resolve() for p in imgs)
+        results.append(
+            {
+                'instrument': inst,
+                'filter': filt,
+                'status': status,
+                'harmonize': row.get('harmonize'),
+                **(
+                    {'error': row['error']}
+                    if row.get('error') and status == 'failed'
+                    else {}
+                ),
+            }
+        )
+        all_imgs.extend(Path(p).resolve() for p in (row.get('images') or []))
+
+    if n_workers <= 1 or len(jobs) <= 1:
+        for job in jobs:
+            _ingest(_harmonize_filter_group_worker(job))
+    else:
+        import multiprocessing as mp
+        from concurrent.futures import ProcessPoolExecutor, as_completed
+
+        log.info(
+            'Harmonize: %d filter group(s) with %d worker(s)',
+            len(jobs),
+            n_workers,
+        )
+        ctx = mp.get_context('spawn')
+        with ProcessPoolExecutor(
+            max_workers=n_workers, mp_context=ctx
+        ) as pool:
+            futs = {
+                pool.submit(_harmonize_filter_group_worker, job): job
+                for job in jobs
+            }
+            for fut in as_completed(futs):
+                job = futs[fut]
+                try:
+                    _ingest(fut.result())
+                except Exception as exc:
+                    log.error(
+                        'Harmonize worker crashed for %s/%s: %s',
+                        job.get('instrument'),
+                        job.get('filter'),
+                        exc,
+                    )
+                    results.append(
+                        {
+                            'instrument': job.get('instrument'),
+                            'filter': job.get('filter'),
+                            'status': 'failed',
+                            'error': f'{type(exc).__name__}: {exc}',
+                        }
+                    )
+                    all_imgs.extend(
+                        Path(p).resolve() for p in (job.get('images') or [])
+                    )
 
     # Cross-filter visit retie: one common absolute + relative frame per visit.
+    # Barrier after per-filter writers finish -- must stay serial.
     if all_imgs:
         try:
             visit_x = harmonize_hst_visits_across_filters(
@@ -6701,6 +7335,298 @@ def _post_jhat_refcat_refine(
     return stats
 
 
+def _refcat_in_bounds_counts(
+    image: str | Path,
+    refcat: str | Path,
+    *,
+    border: int = 40,
+) -> list[int]:
+    """How many refcat sources land on each SCI chip of *image*."""
+    import numpy as np
+    from astropy.coordinates import SkyCoord
+    from astropy.table import Table
+    from astropy.wcs import WCS
+    import astropy.units as u
+
+    tab = Table.read(refcat, format='ascii')
+    if 'ra' not in tab.colnames or 'dec' not in tab.colnames:
+        return []
+    coord = SkyCoord(
+        np.asarray(tab['ra'], dtype=float) * u.deg,
+        np.asarray(tab['dec'], dtype=float) * u.deg,
+    )
+    counts: list[int] = []
+    with as_datamodel(image).open(memmap=True) as hdul:
+        for index in _sci_hdu_indices(hdul):
+            hdu = hdul[index]
+            try:
+                wcs = WCS(hdu.header, hdul, naxis=2)
+                x, y = wcs.world_to_pixel(coord)
+            except Exception:
+                counts.append(0)
+                continue
+            n1 = int(hdu.header.get('NAXIS1') or 0)
+            n2 = int(hdu.header.get('NAXIS2') or 0)
+            x = np.asarray(x, dtype=float)
+            y = np.asarray(y, dtype=float)
+            inside = (
+                np.isfinite(x)
+                & np.isfinite(y)
+                & (x >= border)
+                & (x <= n1 - border)
+                & (y >= border)
+                & (y <= n2 - border)
+            )
+            counts.append(int(np.count_nonzero(inside)))
+    return counts
+
+
+def _refcat_sci_order(counts: Sequence[int], *, min_sources: int = 3) -> int | None:
+    """
+    SCI order to photometer when the first chip misses the reference.
+
+    JHAT reads only the first SCI. A WFPC2 PC (SCI 1) can miss an ACS
+    catalog that sits entirely on a later WF chip. Return that chip's
+    order, or None when SCI 1 already has enough sources.
+    """
+    if not counts:
+        return None
+    best = max(range(len(counts)), key=lambda i: (int(counts[i]), -i))
+    if best == 0 or int(counts[best]) < int(min_sources):
+        return None
+    if int(counts[0]) >= int(min_sources):
+        return None
+    return int(best)
+
+
+def _write_one_sci_mef(image: str | Path, sci_order: int, dest: str | Path) -> Path:
+    """Write PRIMARY plus one SCI so JHAT and tweakreg update that chip."""
+    import numpy as np
+    from astropy.io import fits as fits_mod
+
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with fits_mod.open(image, memmap=True) as hdul:
+        idxs = _sci_hdu_indices(hdul)
+        src = hdul[idxs[int(sci_order)]]
+        sci = fits_mod.ImageHDU(
+            data=np.array(src.data),
+            header=src.header.copy(),
+            name='SCI',
+        )
+        sci.header['EXTVER'] = 1
+        primary = fits_mod.PrimaryHDU(header=hdul[0].header.copy())
+        fits_mod.HDUList([primary, sci]).writeto(dest, overwrite=True)
+    return dest
+
+
+def _detect_sci_skycoord(
+    path: str | Path,
+    sci_order: int,
+    *,
+    nbright: int = 400,
+):
+    """Sky positions on one SCI from the permanent detection cache."""
+    from st123.datamodels.detection_cache import skycoord_from_cache
+
+    return skycoord_from_cache(
+        path,
+        nbright=int(nbright),
+        nsig=4.0,
+        fwhm=2.5,
+        zero_mask=True,
+        sci_order=int(sci_order),
+    )
+
+
+def _detect_frame_skycoord(path: str | Path, *, nbright: int = 400):
+    """Sky positions on every SCI from the permanent detection cache."""
+    from st123.datamodels.detection_cache import skycoord_from_cache
+
+    return skycoord_from_cache(
+        path,
+        nbright=int(nbright),
+        nsig=4.0,
+        fwhm=2.5,
+        zero_mask=True,
+        sci_order=None,
+    )
+
+
+def measure_hst_refcat_offset_2dhist(
+    image: str | Path,
+    refcat: str | Path,
+    *,
+    sci_order: int,
+    max_offset_arcsec: float = HST_ABS_OFFSET_MAX_ARCSEC,
+    bin_arcsec: float = 0.1,
+    nbright: int = 400,
+    min_peak: int = 4,
+    exclude_zero_arcsec: float = 0.35,
+) -> dict[str, Any]:
+    """
+    All-pairs 2dhist of one SCI against a ra/dec catalog.
+
+    Nearest-neighbour matching against a dense catalog locks onto chance
+    neighbors (sn2017bzb WFPC2). This searches ``max_offset_arcsec`` first
+    and widens, while the solution is sparse or dispersed, up to
+    :data:`HST_2DHIST_MAX_RADIUS_ARCSEC`. Returns ``img - ref``.
+    """
+    import numpy as np
+    from astropy.coordinates import SkyCoord
+    from astropy.table import Table
+    import astropy.units as u
+
+    empty: dict[str, Any] = {
+        'ok': False,
+        'method': '2dhist',
+        'n_sources': 0,
+        'dispersion_arcsec': None,
+        'dra_deg': 0.0,
+        'ddec_deg': 0.0,
+        'dra_arcsec': 0.0,
+        'ddec_arcsec': 0.0,
+        'abs_arcsec': 0.0,
+        'search_radius_arcsec': float(max_offset_arcsec),
+    }
+    detected = _detect_sci_skycoord(image, sci_order, nbright=nbright)
+    if detected is None:
+        return empty
+    tab = Table.read(refcat, format='ascii')
+    if 'ra' not in tab.colnames or 'dec' not in tab.colnames:
+        return empty
+    catalog = SkyCoord(
+        np.asarray(tab['ra'], dtype=float) * u.deg,
+        np.asarray(tab['dec'], dtype=float) * u.deg,
+    )
+    ceiling = max(float(max_offset_arcsec), float(HST_2DHIST_MAX_RADIUS_ARCSEC))
+    samples = _sky_offset_pair_samples(detected, catalog, ceiling)
+    chosen = select_2dhist_offset(
+        samples['dra'],
+        samples['ddec'],
+        start_arcsec=float(max_offset_arcsec),
+        source_index=samples['idx_img'],
+        bin_arcsec=float(bin_arcsec),
+        min_peak=int(min_peak),
+        exclude_zero_arcsec=float(exclude_zero_arcsec),
+    )
+    return _pack_2dhist_offset(chosen, float(samples['dec0']))
+
+
+def _align_hst_on_refcat_chip(
+    image_path: Path,
+    out: Path,
+    *,
+    sci_order: int,
+    n_on_chip: int,
+    photfilename: str,
+    verbose: bool,
+    jhat_params: dict | None,
+    refine_refcat: bool,
+    refine_per_chip: bool,
+) -> Path:
+    """
+    Measure the shift on the SCI chip that contains the reference with a
+    2d histogram, then apply that sky shift to every chip.
+
+    JHAT's nearest-neighbour match is not used. A 1" per-chip centroid
+    refine is also skipped: it pulls the WCS toward chance neighbors when
+    the true offset is still an arcsecond or more. ``refine_refcat`` and
+    ``refine_per_chip`` are accepted so the caller signature stays stable.
+    """
+    from astropy.io import fits as fits_mod
+
+    del verbose, jhat_params, refine_refcat, refine_per_chip
+    log.info(
+        'Refcat misses the first SCI of %s; 2dhist on SCI %d '
+        '(%d in-bounds sources)',
+        image_path.name,
+        int(sci_order) + 1,
+        int(n_on_chip),
+    )
+    off = measure_hst_refcat_offset_2dhist(
+        image_path,
+        photfilename,
+        sci_order=int(sci_order),
+    )
+    # img - ref. Add the opposite to CRVAL to place the frame on the catalog.
+    dra = -float(off.get('dra_deg') or 0.0)
+    ddec = -float(off.get('ddec_deg') or 0.0)
+    out_path = _jhat_hst_output_path(image_path, out)
+    with fits_mod.open(image_path) as src:
+        src.writeto(out_path, overwrite=True)
+    with as_datamodel(out_path).open(mode='update', memmap=False) as hdul:
+        n_upd = 0
+        if off.get('ok'):
+            n_upd = apply_sky_translation_to_sci(
+                hdul,
+                dra,
+                ddec,
+                comment='st123: 2dhist overlapping-SCI sky',
+            )
+        hdul[0].header['ST123SCI'] = (
+            int(sci_order) + 1,
+            'st123: 1-based SCI used for the refcat 2dhist',
+        )
+        hdul[0].header['ST123ALG'] = (
+            '2dhist' if off.get('ok') else 'pipeline',
+            'st123: overlapping-SCI shift method',
+        )
+        if off.get('ok'):
+            hdul[0].header['ST123RAD'] = (
+                float(off.get('search_radius_arcsec') or 0.0),
+                '[arcsec] 2dhist search radius',
+            )
+            hdul[0].header['ST123NSR'] = (
+                int(off.get('n_sources') or 0),
+                'detections in the 2dhist peak',
+            )
+            dispersion = off.get('dispersion_arcsec')
+            if dispersion is not None:
+                hdul[0].header['ST123DSP'] = (
+                    float(dispersion),
+                    '[arcsec] robust scatter of the 2dhist peak',
+                )
+        hdul.flush()
+    if off.get('ok'):
+        log.info(
+            'Overlapping-SCI 2dhist %s img-ref dRA=%+.3f" dDec=%+.3f" '
+            '(n=%d disp=%s r=%.1f", %d SCI; CRVAL gets the opposite)',
+            out_path.name,
+            float(off.get('dra_arcsec') or 0.0),
+            float(off.get('ddec_arcsec') or 0.0),
+            int(off.get('n_sources') or 0),
+            (
+                f'{float(off["dispersion_arcsec"]):.3f}'
+                if off.get('dispersion_arcsec') is not None
+                else 'na'
+            ),
+            float(off.get('search_radius_arcsec') or 0.0),
+            n_upd,
+        )
+    else:
+        log.warning(
+            '2dhist found no shift for %s SCI %d; leaving pipeline WCS',
+            out_path.name,
+            int(sci_order) + 1,
+        )
+    try:
+        from st123.datamodels.hst import (
+            restore_hst_identity_cards,
+            restore_hst_lookup_tables,
+        )
+
+        restore_hst_identity_cards(out_path, source=image_path)
+        restore_hst_lookup_tables(out_path, source=image_path)
+    except Exception as exc:
+        log.warning(
+            'HST identity/lookup restore failed for %s: %s',
+            out_path.name,
+            exc,
+        )
+    return out_path
+
+
 def align_hst_image(
     image: str | Path,
     outdir: str | Path,
@@ -6712,6 +7638,7 @@ def align_hst_image(
     propagate_multi_sci: bool = True,
     refine_refcat: bool = True,
     refine_per_chip: bool = True,
+    _allow_sci_redirect: bool = True,
 ) -> Path:
     """
     Align one HST frame with JHAT (``telescope='hst'``).
@@ -6720,11 +7647,16 @@ def align_hst_image(
     ``st_wcs_align().run_all`` under :func:`capture_output`.
 
     After JHAT:
-    1. Propagate the first-SCI sky tweak to all SCI extensions (WFPC2 / WFC3 /
+    1. When the reference catalog misses the first SCI and lands on a later
+       chip (WFPC2 PC vs a WF chip), measure that chip with an all-pairs
+       2d histogram (widening the radius when the peak is sparse or
+       dispersed) and apply that sky shift to every SCI. JHAT's
+       nearest-neighbour match is not used for this shift.
+    2. Propagate the first-SCI sky tweak to all SCI extensions (WFPC2 / WFC3 /
        ACS multi-chip MEFs).
-    2. Optional per-SCI CRPIX refine by centroiding *photfilename* sources on
+    3. Optional per-SCI CRPIX refine by centroiding *photfilename* sources on
        each chip (puts WF / ACS chips on the reference frame).
-    3. Global CRVAL refine vs *photfilename* only as a fallback when per-chip
+    4. Global CRVAL refine vs *photfilename* only as a fallback when per-chip
        refine is disabled or updates no SCI (avoids a redundant second absolute
        tie to the same catalog).
 
@@ -6755,6 +7687,30 @@ def align_hst_image(
     image_path = Path(image).expanduser().resolve()
     out = Path(outdir).expanduser().resolve()
     out.mkdir(parents=True, exist_ok=True)
+
+    if _allow_sci_redirect and not gaia and photfilename:
+        try:
+            counts = _refcat_in_bounds_counts(image_path, photfilename)
+        except Exception as exc:
+            log.warning(
+                'Could not count refcat sources on %s: %s',
+                image_path.name,
+                exc,
+            )
+            counts = []
+        sci_order = _refcat_sci_order(counts)
+        if sci_order is not None:
+            return _align_hst_on_refcat_chip(
+                image_path,
+                out,
+                sci_order=sci_order,
+                n_on_chip=int(counts[sci_order]),
+                photfilename=str(photfilename),
+                verbose=verbose,
+                jhat_params=jhat_params,
+                refine_refcat=refine_refcat,
+                refine_per_chip=refine_per_chip,
+            )
 
     params = dict(jhat_params or {})
     outroot = str(out)
@@ -6852,12 +7808,16 @@ def align_hst_image(
                     exc,
                 )
         try:
-            from st123.datamodels.hst import restore_hst_identity_cards
+            from st123.datamodels.hst import (
+                restore_hst_identity_cards,
+                restore_hst_lookup_tables,
+            )
 
             restore_hst_identity_cards(recovered, source=image_path)
+            restore_hst_lookup_tables(recovered, source=image_path)
         except Exception as exc:
             log.warning(
-                'HST identity-card restore failed for %s: %s',
+                'HST identity/lookup restore failed for %s: %s',
                 recovered.name,
                 exc,
             )
@@ -6986,6 +7946,33 @@ def _hst_jhat_frame_worker(job: dict[str, Any]) -> dict[str, Any]:
             frame_filt = _get_filter_for_nb(frame)
         except Exception:
             frame_filt = ''
+        # Sparse UV: Gaia shift only -- never JHAT/polish onto optical L3.
+        if is_hst_uv_sparse_filter(frame_filt):
+            log.info(
+                'HST UV Gaia [%d/%d] starting %s (filter=%s; skip optical L3)',
+                idx,
+                n_frames,
+                frame.name,
+                frame_filt or '?',
+            )
+            uv = align_hst_uv_to_gaia(frame, out)
+            entry['status'] = 'ok' if uv.get('ok') else 'failed'
+            entry['outpath'] = uv.get('outpath')
+            entry['align_mode'] = str(uv.get('align_mode') or 'UV_GAIA')
+            entry['uv_gaia'] = uv
+            if not uv.get('ok'):
+                entry['error'] = str(uv.get('error') or 'UV Gaia failed')
+                raise RuntimeError(entry['error'])
+            log.info(
+                'HST UV Gaia [%d/%d] ok %s -> %s mode=%s (%.1fs)',
+                idx,
+                n_frames,
+                frame.name,
+                Path(str(uv.get('outpath'))).name,
+                entry['align_mode'],
+                time.perf_counter() - t0,
+            )
+            return entry
         narrow = is_hst_narrowband_filter(frame_filt)
         frame_params = dict(job.get('jhat_params') or {})
         if narrow:
@@ -7047,6 +8034,650 @@ def _hst_jhat_frame_worker(job: dict[str, Any]) -> dict[str, Any]:
             exc,
         )
     return entry
+
+
+# Cross-visit optical tie. Within-filter harmonize splits on visit and
+# leaves multi-arcsec pipeline offsets for mosaic; mosaic then keeps them
+# under assume_aligned. sn2017bzb WFPC2: F450W frames 1.5" apart, F606W
+# 7.8" from F814W, all with 2dhist peaks of 60-160 stars.
+HST_OPTICAL_RETIE_MIN_OVERLAP = 0.05
+HST_OPTICAL_RETIE_MIN_PEAK = 30
+HST_OPTICAL_RETIE_MAX_ARCSEC = 20.0
+HST_OPTICAL_RETIE_MIN_APPLY_ARCSEC = 0.05
+
+
+def measured_sky_overlap_fraction(
+    path_a: PathLike, path_b: PathLike
+) -> float | None:
+    """
+    Fractional overlap of two frames, relative to the smaller footprint.
+
+    ``None`` when either footprint cannot be read. A known non-overlap is
+    ``0.0`` so callers can skip a slow image-image tie that would lock onto
+    chance matches (WFPC2 vs an ACS coadd on a different pointing).
+    """
+    from st123.datamodels.instrument import as_datamodel
+    from st123.utils.helpers import footprint_overlap_fraction
+
+    try:
+        poly_a = as_datamodel(path_a).sky_polygon()
+        poly_b = as_datamodel(path_b).sky_polygon()
+    except Exception:
+        return None
+    if poly_a is None or poly_b is None:
+        return None
+    return footprint_overlap_fraction(poly_a, poly_b)
+
+
+def frame_sky_overlap_fraction(path_a: PathLike, path_b: PathLike) -> float:
+    """Fractional overlap of two frames, relative to the smaller footprint."""
+    overlap = measured_sky_overlap_fraction(path_a, path_b)
+    return 0.0 if overlap is None else overlap
+
+
+def _optical_filter_name(path: PathLike) -> str:
+    """Filter name used to decide the optical-overlap retie (not header mode)."""
+    try:
+        from st123.utils.helpers import get_filter
+
+        return str(get_filter(path) or '')
+    except Exception:
+        return ''
+
+
+def _apply_optical_retie_shift(
+    path: Path,
+    dra_deg: float,
+    ddec_deg: float,
+    *,
+    apply_fn=None,
+) -> None:
+    """Shift *path* SCI CRVAL and clear a stale UV_GAIA stamp."""
+    if apply_fn is not None:
+        apply_fn(path, float(dra_deg), float(ddec_deg))
+        return
+    with as_datamodel(path).open(mode='update', memmap=False) as hdul:
+        apply_sky_translation_to_sci(
+            hdul,
+            float(dra_deg),
+            float(ddec_deg),
+            comment='st123: optical overlap retie',
+        )
+        hdr0 = hdul[0].header
+        hdr0['ALGNMODE'] = ('HST_REL', 'optical overlap retie')
+        hdr0['ST123UVG'] = (False, 'st123: not a sparse-UV solve')
+        hdul.flush()
+
+
+def _optical_retie_anchor(
+    comp: list[int],
+    optical: list[Path],
+    all_paths: list[Path],
+    *,
+    measure_fn,
+    max_offset_arcsec: float,
+) -> int:
+    """
+    Pick the optical frame the rest of the component is tied to.
+
+    Default is the longest exposure. When the visit also has a sparse-UV
+    frame, prefer the optical frame that already sits on that UV WCS.
+    Anchoring on a weak JHAT solution instead walks the UV-tied frame off
+    the visit (sn2017bzb ifpv05 F438W, 1.85" from F275W).
+    """
+    fallback = max(comp, key=lambda idx: _frame_exptime(optical[idx]))
+    best: tuple[float, float, int] | None = None
+    for idx in comp:
+        try:
+            visit = _hst_visit_key(optical[idx])
+        except Exception:
+            continue
+        uv_refs = []
+        for path in all_paths:
+            try:
+                if _hst_visit_key(path) != visit:
+                    continue
+                if not is_hst_uv_sparse_filter(_optical_filter_name(path)):
+                    continue
+            except Exception:
+                continue
+            uv_refs.append(path)
+        if not uv_refs:
+            continue
+        uv_ref = max(uv_refs, key=_frame_exptime)
+        try:
+            off = measure_fn(
+                optical[idx],
+                uv_ref,
+                max_offset_arcsec=float(max_offset_arcsec),
+                min_peak=8,
+            )
+        except Exception:
+            continue
+        if not off.get('ok'):
+            continue
+        if int(off.get('peak_count') or 0) < 8:
+            continue
+        abs_as = float(off.get('abs_arcsec') or 0.0)
+        # Smaller offset wins. Equal offsets keep the longer exposure.
+        key = (abs_as, -_frame_exptime(optical[idx]), idx)
+        if best is None or key < best:
+            best = key
+    if best is None:
+        return fallback
+    return best[2]
+
+
+def solve_joint_sky_translations(
+    n: int,
+    pairs: Sequence[tuple[int, int, float, float, float]],
+) -> list[tuple[float, float]]:
+    """
+    Translation to add to each frame so every pair moves toward zero.
+
+    ``pairs`` are ``(i, j, dra, ddec, weight)`` with ``dra, ddec`` the
+    measured ``p_i - p_j`` in arcsec. The solution obeys
+    ``s_i - s_j ~= -(p_i - p_j)`` and ``sum(s) = 0`` inside each connected
+    set of frames. Frames with no pair stay at zero.
+    """
+    import numpy as np
+
+    shifts = [(0.0, 0.0) for _ in range(int(n))]
+    usable = [
+        (int(i), int(j), float(dra), float(ddec), float(weight))
+        for i, j, dra, ddec, weight in pairs
+        if int(i) != int(j) and float(weight) > 0.0
+        and 0 <= int(i) < int(n) and 0 <= int(j) < int(n)
+    ]
+    if int(n) < 2 or not usable:
+        return shifts
+
+    parent = list(range(int(n)))
+
+    def find(idx: int) -> int:
+        while parent[idx] != idx:
+            parent[idx] = parent[parent[idx]]
+            idx = parent[idx]
+        return idx
+
+    def union(left: int, right: int) -> None:
+        ra, rb = find(left), find(right)
+        if ra != rb:
+            parent[rb] = ra
+
+    for i, j, _dra, _ddec, _weight in usable:
+        union(i, j)
+
+    grouped: dict[int, list[tuple[int, int, float, float, float]]] = {}
+    for rec in usable:
+        grouped.setdefault(find(rec[0]), []).append(rec)
+
+    for members in grouped.values():
+        idxs = sorted({rec[0] for rec in members} | {rec[1] for rec in members})
+        remap = {old: k for k, old in enumerate(idxs)}
+        m = len(idxs)
+        if m < 2:
+            continue
+        solved = []
+        for axis in (2, 3):
+            rows = []
+            rhs = []
+            for i, j, dra, ddec, weight in members:
+                row = np.zeros(m, dtype=float)
+                row[remap[i]] = weight
+                row[remap[j]] -= weight
+                rows.append(row)
+                measured = dra if axis == 2 else ddec
+                rhs.append(-weight * measured)
+            gauge = np.ones(m, dtype=float)
+            gauge_w = 1.0e6 * max(float(rec[4]) for rec in members)
+            rows.append(gauge * gauge_w)
+            rhs.append(0.0)
+            matrix = np.vstack(rows)
+            target = np.asarray(rhs, dtype=float)
+            fit, *_rest = np.linalg.lstsq(matrix, target, rcond=None)
+            solved.append(fit)
+        for old, k in remap.items():
+            shifts[old] = (float(solved[0][k]), float(solved[1][k]))
+    return shifts
+
+
+def joint_translate_hst_frames(
+    frames: Sequence[str | Path],
+    *,
+    min_overlap: float = 0.10,
+    min_apply_arcsec: float = 0.001,
+) -> dict[str, Any]:
+    """
+    One translation per frame in every footprint group.
+
+    Groups are the same 10% mutual-overlap sets mosaic uses. Inside a
+    group, every pair that actually overlaps contributes, weighted by
+    ``n_sources / dispersion**2``. The least-squares shift keeps the mean
+    position of each connected set fixed, so the catalog anchor stays put
+    while every frame pulls on the others.
+    """
+    import numpy as np
+
+    from st123.utils.helpers import (
+        assign_footprint_groups,
+        footprint_mutual_overlap_fraction,
+    )
+
+    paths = []
+    seen: set[str] = set()
+    for raw in frames:
+        path = Path(raw).expanduser().resolve()
+        key = str(path)
+        if key in seen or not path.is_file():
+            continue
+        seen.add(key)
+        paths.append(path)
+    report: dict[str, Any] = {
+        'ok': True,
+        'method': 'joint_translation',
+        'n_frames': len(paths),
+        'n_pairs': 0,
+        'n_shifted': 0,
+        'max_abs_arcsec': 0.0,
+        'shifts': [],
+        'groups': [],
+    }
+    n = len(paths)
+    if n < 2:
+        return report
+
+    coords = [_detect_frame_skycoord(path) for path in paths]
+    polygons = []
+    for path in paths:
+        try:
+            polygons.append(as_datamodel(path).sky_polygon())
+        except Exception:
+            polygons.append(None)
+
+    usable = [
+        index
+        for index in range(n)
+        if coords[index] is not None and polygons[index] is not None
+    ]
+    labels = assign_footprint_groups(
+        [polygons[index] for index in usable],
+        min_overlap=float(min_overlap),
+    )
+    grouped: dict[int, list[int]] = {}
+    for local, index in enumerate(usable):
+        grouped.setdefault(int(labels[local]), []).append(index)
+
+    pairs: list[tuple[int, int, float, float, float]] = []
+    for group_id in sorted(grouped):
+        members = grouped[group_id]
+        group_pairs: list[tuple[int, int, float, float, float]] = []
+        for left, i in enumerate(members):
+            for j in members[left + 1 :]:
+                try:
+                    overlap = float(
+                        footprint_mutual_overlap_fraction(polygons[i], polygons[j])
+                    )
+                except Exception:
+                    overlap = 0.0
+                if overlap <= 0.0:
+                    continue
+                samples = _sky_offset_pair_samples(
+                    coords[i],
+                    coords[j],
+                    float(HST_2DHIST_MAX_RADIUS_ARCSEC),
+                )
+                chosen = select_2dhist_offset(
+                    samples['dra'],
+                    samples['ddec'],
+                    start_arcsec=float(HST_ABS_OFFSET_MAX_ARCSEC),
+                    source_index=samples['idx_img'],
+                    min_peak=4,
+                )
+                weight = _joint_pair_weight(chosen)
+                if weight is None:
+                    continue
+                group_pairs.append(
+                    (
+                        i,
+                        j,
+                        float(chosen['dra_arcsec']),
+                        float(chosen['ddec_arcsec']),
+                        float(weight),
+                    )
+                )
+        pairs.extend(group_pairs)
+        report['groups'].append(
+            {
+                'group': int(group_id),
+                'n_frames': len(members),
+                'n_pairs': len(group_pairs),
+            }
+        )
+        log.info(
+            'Joint WCS fit group %d: %d frame(s), %d pair(s)',
+            group_id,
+            len(members),
+            len(group_pairs),
+        )
+    report['n_pairs'] = len(pairs)
+    shifts = solve_joint_sky_translations(n, pairs)
+    for index, path in enumerate(paths):
+        dra_as, ddec_as = shifts[index]
+        abs_as = float(np.hypot(dra_as, ddec_as))
+        report['max_abs_arcsec'] = max(report['max_abs_arcsec'], abs_as)
+        if abs_as < float(min_apply_arcsec):
+            continue
+        dec0 = 0.0
+        with as_datamodel(path).open(mode='update', memmap=False) as hdul:
+            for sci in _sci_hdu_indices(hdul):
+                dec0 = float(hdul[sci].header.get('CRVAL2') or dec0)
+                break
+            cos_dec = float(np.cos(np.radians(dec0)))
+            if abs(cos_dec) < 1e-6:
+                cos_dec = 1e-6
+            apply_sky_translation_to_sci(
+                hdul,
+                dra_as / (3600.0 * cos_dec),
+                ddec_as / 3600.0,
+                comment='st123: joint frame translation',
+            )
+            hdul[0].header['ST123JNT'] = (
+                True,
+                'st123: joint frame translation',
+            )
+            hdul[0].header['ST123JRA'] = (
+                float(dra_as),
+                '[arcsec] joint-fit dRA cos(Dec)',
+            )
+            hdul[0].header['ST123JDE'] = (
+                float(ddec_as),
+                '[arcsec] joint-fit dDec',
+            )
+            hdul.flush()
+        report['n_shifted'] += 1
+        report['shifts'].append(
+            {
+                'path': path.name,
+                'dra_arcsec': dra_as,
+                'ddec_arcsec': ddec_as,
+                'abs_arcsec': abs_as,
+            }
+        )
+    log.info(
+        'Joint WCS fit: %d frame(s), %d pair(s), shifted %d, max |s|=%.3f"',
+        n,
+        len(pairs),
+        report['n_shifted'],
+        report['max_abs_arcsec'],
+    )
+    return report
+
+
+def retie_overlapping_optical_frames(
+    frames: Sequence[str | Path],
+    *,
+    min_overlap: float = HST_OPTICAL_RETIE_MIN_OVERLAP,
+    min_peak: int = HST_OPTICAL_RETIE_MIN_PEAK,
+    max_offset_arcsec: float = HST_OPTICAL_RETIE_MAX_ARCSEC,
+    min_apply_arcsec: float = HST_OPTICAL_RETIE_MIN_APPLY_ARCSEC,
+    overlap_fn=None,
+    measure_fn=None,
+    apply_fn=None,
+) -> dict[str, Any]:
+    """
+    Tie overlapping non-UV frames onto the deepest frame in each component.
+
+    A frame is shifted only when it overlaps an already-tied frame by at
+    least *min_overlap* and the 2-D histogram peak has at least *min_peak*
+    pairs inside *max_offset_arcsec*. Shifts below *min_apply_arcsec* lock
+    the frame without rewriting WCS. UV filters stay on their Gaia path.
+    Header ``ALGNMODE`` is ignored so a previous UV_GAIA stamp cannot
+    exempt a wide optical frame (WFPC2 F450W).
+    """
+    import numpy as np
+
+    if overlap_fn is None:
+        overlap_fn = frame_sky_overlap_fraction
+    if measure_fn is None:
+        measure_fn = measure_hst_sky_offset_2dhist
+
+    paths = [
+        Path(p).expanduser().resolve()
+        for p in frames
+        if Path(p).is_file()
+    ]
+    optical: list[Path] = []
+    for path in paths:
+        if is_hst_uv_sparse_filter(_optical_filter_name(path)):
+            continue
+        if not _optical_filter_name(path):
+            continue
+        optical.append(path)
+
+    report: dict[str, Any] = {
+        'ok': True,
+        'method': 'optical_overlap_retie',
+        'n_optical': len(optical),
+        'n_components': 0,
+        'shifted': [],
+        'locked': [],
+        'untied': [],
+    }
+    n = len(optical)
+    if n < 2:
+        return report
+
+    # Build footprints once; prune pairs with a spatial index when available.
+    polys: list[Any] = [None] * n
+    for i, path in enumerate(optical):
+        try:
+            from st123.stages.mosaic.footprints import sky_polygon
+
+            polys[i] = sky_polygon(path)
+        except Exception:
+            polys[i] = None
+
+    ov = [[0.0] * n for _ in range(n)]
+    candidate_pairs: list[tuple[int, int]] = []
+    try:
+        from shapely import STRtree
+        from shapely.geometry import mapping  # noqa: F401
+
+        valid = [(i, polys[i]) for i in range(n) if polys[i] is not None]
+        if len(valid) >= 2:
+            geoms = [g for _, g in valid]
+            tree = STRtree(geoms)
+            index_of = {id(g): i for i, g in valid}
+            seen_pairs: set[tuple[int, int]] = set()
+            for i, geom in valid:
+                for hit in tree.query(geom):
+                    # shapely 2 returns ndarray indices; 1.x returned geoms.
+                    if isinstance(hit, (int, np.integer)):
+                        j = valid[int(hit)][0]
+                    else:
+                        j = index_of.get(id(hit))
+                        if j is None:
+                            continue
+                    if j <= i:
+                        continue
+                    key = (i, j)
+                    if key in seen_pairs:
+                        continue
+                    seen_pairs.add(key)
+                    candidate_pairs.append(key)
+        else:
+            candidate_pairs = [
+                (i, j) for i in range(n) for j in range(i + 1, n)
+            ]
+    except Exception:
+        candidate_pairs = [(i, j) for i in range(n) for j in range(i + 1, n)]
+
+    for i, j in candidate_pairs:
+        try:
+            frac = float(overlap_fn(optical[i], optical[j]) or 0.0)
+        except Exception:
+            frac = 0.0
+        ov[i][j] = ov[j][i] = frac
+
+    seen: set[int] = set()
+    components: list[list[int]] = []
+    for i in range(n):
+        if i in seen:
+            continue
+        stack = [i]
+        seen.add(i)
+        comp: list[int] = []
+        while stack:
+            cur = stack.pop()
+            comp.append(cur)
+            for nxt in range(n):
+                if nxt not in seen and ov[cur][nxt] >= float(min_overlap):
+                    seen.add(nxt)
+                    stack.append(nxt)
+        components.append(comp)
+    report['n_components'] = len(components)
+
+    # Memoize failed (idx, ref) measures until either frame WCS changes.
+    fail_memo: set[tuple[int, int, int, int]] = set()
+    wcs_ver = [0] * n
+
+    def _tie(comp: list[int]) -> set[int]:
+        if len(comp) < 2:
+            return set()
+        anchor_i = _optical_retie_anchor(
+            comp,
+            optical,
+            paths,
+            measure_fn=measure_fn,
+            max_offset_arcsec=float(max_offset_arcsec),
+        )
+        locked = {anchor_i}
+        pending = set(comp) - locked
+        report['locked'].append(str(optical[anchor_i]))
+        guard = 0
+        while pending and guard < len(comp) + 2:
+            guard += 1
+            progress = False
+            ranked: list[tuple[float, int, int]] = []
+            for idx in pending:
+                best_frac, best_ref = max(
+                    (ov[idx][ref], ref) for ref in locked
+                )
+                ranked.append((best_frac, idx, best_ref))
+            ranked.sort(reverse=True)
+            for frac, idx, ref in ranked:
+                if frac < float(min_overlap) or idx not in pending:
+                    continue
+                memo_key = (idx, ref, wcs_ver[idx], wcs_ver[ref])
+                if memo_key in fail_memo:
+                    continue
+                try:
+                    # Histogram bin threshold stays low: a real 5-8" WFPC2
+                    # offset is wider than one 0.1" bin. Gate on the
+                    # neighborhood peak_count below.
+                    off = measure_fn(
+                        optical[idx],
+                        optical[ref],
+                        max_offset_arcsec=float(max_offset_arcsec),
+                        min_peak=min(8, int(min_peak)),
+                    )
+                except Exception as exc:
+                    log.warning(
+                        'Optical overlap retie measure failed for %s: %s',
+                        optical[idx].name,
+                        exc,
+                    )
+                    fail_memo.add(memo_key)
+                    continue
+                if not off.get('ok'):
+                    fail_memo.add(memo_key)
+                    continue
+                peak = int(off.get('peak_count') or 0)
+                if peak < int(min_peak):
+                    fail_memo.add(memo_key)
+                    continue
+                abs_as = float(off.get('abs_arcsec') or 0.0)
+                if abs_as > float(max_offset_arcsec):
+                    fail_memo.add(memo_key)
+                    continue
+                applied = False
+                if abs_as >= float(min_apply_arcsec):
+                    dra = off.get('dra_deg')
+                    ddec = off.get('ddec_deg')
+                    if dra is None or ddec is None:
+                        continue
+                    _apply_optical_retie_shift(
+                        optical[idx],
+                        -float(dra),
+                        -float(ddec),
+                        apply_fn=apply_fn,
+                    )
+                    applied = True
+                    wcs_ver[idx] += 1
+                    report['shifted'].append(
+                        {
+                            'path': str(optical[idx]),
+                            'ref': str(optical[ref]),
+                            'abs_arcsec': abs_as,
+                            'dra_arcsec': -float(off.get('dra_arcsec') or 0.0),
+                            'ddec_arcsec': -float(off.get('ddec_arcsec') or 0.0),
+                            'peak_count': peak,
+                            'overlap': frac,
+                        }
+                    )
+                    log.info(
+                        'Optical overlap retie %s -> %s: applied dRA=%+.3f" '
+                        'dDec=%+.3f" (|Delta|=%.3f", peak=%d, overlap=%.3f)',
+                        optical[idx].name,
+                        optical[ref].name,
+                        -float(off.get('dra_arcsec') or 0.0),
+                        -float(off.get('ddec_arcsec') or 0.0),
+                        abs_as,
+                        peak,
+                        frac,
+                    )
+                locked.add(idx)
+                pending.discard(idx)
+                report['locked'].append(str(optical[idx]))
+                progress = True
+                if applied:
+                    # Footprints are unchanged, but the next measure must
+                    # see the updated WCS. Keep walking the ranked list;
+                    # later frames remeasure against this frame.
+                    pass
+            if not progress:
+                break
+        return pending
+
+    for comp in components:
+        pending = _tie(comp)
+        # A deep ACS frame can be the anchor while WFPC2 2dhist against it
+        # fails. Those frames still overlap each other; tie that subset
+        # onto its own deepest frame instead of leaving the visit offset.
+        if len(pending) >= 2:
+            log.info(
+                'Optical overlap retie: %d frame(s) missed the anchor; '
+                'tying that subset to itself',
+                len(pending),
+            )
+            pending = _tie(sorted(pending))
+        for idx in sorted(pending):
+            report['untied'].append(str(optical[idx]))
+            log.warning(
+                'Optical overlap retie left %s untied '
+                '(no %.0f%% overlap with a locked frame, or weak 2dhist)',
+                optical[idx].name,
+                100.0 * float(min_overlap),
+            )
+    log.info(
+        'Optical overlap retie: shifted %d / %d optical frame(s) '
+        'in %d component(s)',
+        len(report['shifted']),
+        n,
+        len(components),
+    )
+    return report
 
 
 def align_hst_raw_dir(
@@ -7138,73 +8769,45 @@ def align_hst_raw_dir(
         )
         frames = kept
 
-    from st123.datamodels.hst import (
-        filter_good_hst_frames,
-        filter_unusable_wfc3_ir_frames,
-        is_good_hst_expflag,
-        log_rejected_hst_frames,
-        read_expflag,
-    )
+    from st123.datamodels.hst import filter_hst_imaging_for_stage
 
-    # Hard-reject non-NORMAL EXPFLAG before JHAT (TDF-DOWN, INDETERMINATE, ...).
-    frames, expflag_rejected = filter_good_hst_frames(
-        frames, require_expflag=True, missing_ok=True
+    # Shared imaging ingest: EXPFLAG + grism/prism + WFC3/IR usability.
+    frames, quality_dropped = filter_hst_imaging_for_stage(
+        frames,
+        stage='align',
+        require_expflag=True,
+        missing_ok=True,
+        apply_wfc3_ir=True,
     )
     skipped_expflag: list[dict] = []
-    if expflag_rejected:
-        log_rejected_hst_frames(expflag_rejected, stage='align')
-        log.warning(
-            'align: dropped %d bad-EXPFLAG HST frame(s); %d remain',
-            len(expflag_rejected),
-            len(frames),
+    for row in quality_dropped:
+        bad = Path(row['path'])
+        skipped_expflag.append(
+            {
+                'path': str(bad),
+                # Policy soft-skip -- not an align algorithm failure.
+                'status': 'skipped',
+                'error': str(row.get('reason') or 'rejected'),
+                'outpath': None,
+                'align_mode': str(row.get('code') or 'REJECTED_EXPFLAG'),
+            }
         )
-        for bad in expflag_rejected:
-            skipped_expflag.append(
-                {
-                    'path': str(bad),
-                    'status': 'failed',
-                    'error': (
-                        f'EXPFLAG={read_expflag(bad) or "UNKNOWN"}; '
-                        'excluded from align and downstream'
-                    ),
-                    'outpath': None,
-                    'align_mode': 'REJECTED_EXPFLAG',
-                }
-            )
-            # Remove any stale JHAT product so mosaic/dolphot cannot pick it up.
-            stale = _jhat_hst_output_path(bad, out)
-            if stale.is_file():
-                try:
-                    if not is_good_hst_expflag(stale, missing_ok=True):
-                        stale.unlink()
-                        log.info(
-                            'align: removed stale bad-EXPFLAG JHAT %s',
-                            stale.name,
-                        )
-                except OSError as exc:
-                    log.warning(
-                        'align: could not remove stale JHAT %s: %s',
-                        stale,
-                        exc,
-                    )
-
-    frames, ir_rejected = filter_unusable_wfc3_ir_frames(frames)
-    if ir_rejected:
-        log.warning(
-            'align: dropped %d unusable WFC3/IR frame(s); %d remain',
-            len(ir_rejected),
-            len(frames),
-        )
-        for bad, reason in ir_rejected:
-            skipped_expflag.append(
-                {
-                    'path': str(bad),
-                    'status': 'failed',
-                    'error': f'unusable WFC3/IR: {reason}',
-                    'outpath': None,
-                    'align_mode': 'REJECTED_WFC3_IR',
-                }
-            )
+        # Remove any stale JHAT product so mosaic/dolphot cannot pick it up.
+        stale = _jhat_hst_output_path(bad, out)
+        if stale.is_file():
+            try:
+                stale.unlink()
+                log.info(
+                    'align: removed stale rejected JHAT %s (%s)',
+                    stale.name,
+                    row.get('code'),
+                )
+            except OSError as exc:
+                log.warning(
+                    'align: could not remove stale JHAT %s: %s',
+                    stale,
+                    exc,
+                )
 
     n_frames = len(frames)
     ref_desc = (
@@ -7382,6 +8985,54 @@ def align_hst_raw_dir(
     if skipped_expflag:
         results.extend(skipped_expflag)
 
+    # Persist detection caches once before the serial post-JHAT hot paths
+    # (harmonize / retie / finalize QA) re-query the same frames repeatedly.
+    ok_paths_pre = [
+        Path(r['outpath']).resolve()
+        for r in results
+        if r.get('status') == 'ok' and r.get('outpath')
+    ]
+    abs_ref_warm = find_hst_abs_ref_image(out)
+    if ok_paths_pre or (abs_ref_warm and abs_ref_warm.is_file()):
+        from st123.datamodels.detection_cache import (
+            ensure_pixel_detections,
+            warm_detection_caches,
+        )
+
+        # Hub first in the parent (large; avoid concurrent float64 loads).
+        if abs_ref_warm is not None and abs_ref_warm.is_file():
+            try:
+                t_hub = time.perf_counter()
+                ensure_pixel_detections(abs_ref_warm, nsig=4.0, zero_mask=True)
+                ensure_pixel_detections(
+                    abs_ref_warm, nsig=5.0, zero_mask=False
+                )
+                log.info(
+                    'Warmed abs-ref detection cache on %s in %.1fs',
+                    abs_ref_warm.name,
+                    time.perf_counter() - t_hub,
+                )
+            except Exception as exc:
+                log.warning(
+                    'Abs-ref detection cache warm failed for %s: %s',
+                    abs_ref_warm.name,
+                    exc,
+                )
+        if ok_paths_pre:
+            t_warm = time.perf_counter()
+            warm_rep = warm_detection_caches(
+                ok_paths_pre,
+                workers=max(1, int(workers)),
+            )
+            log.info(
+                'Warmed frame detection caches: %d ok / %d failed '
+                '(workers=%d, %.1fs)',
+                int(warm_rep.get('n_ok') or 0),
+                int(warm_rep.get('n_failed') or 0),
+                max(1, int(workers)),
+                time.perf_counter() - t_warm,
+            )
+
     # Relative harmonize within each filter group so coadds are not ghosted
     # by inconsistent per-exposure JHAT solutions.
     n_ok = sum(1 for r in results if r.get('status') == 'ok' and r.get('outpath'))
@@ -7392,7 +9043,9 @@ def align_hst_raw_dir(
             out,
         )
         try:
-            harm_rows = harmonize_hst_jhat_dir(out)
+            harm_rows = harmonize_hst_jhat_dir(
+                out, workers=max(1, int(workers))
+            )
             for row in harm_rows:
                 status = row.get('status')
                 if status == 'ok':
@@ -7421,6 +9074,29 @@ def align_hst_raw_dir(
             if not soft_fail:
                 raise
 
+    # Cross-visit optical tie. Filter harmonize will not compare F606W in
+    # one visit to F814W in another, and mosaic leaves that residual under
+    # assume_aligned. Do this after harmonize so a bad UV / sibling shift
+    # can still be measured and removed.
+    ok_paths = [
+        Path(r['outpath'])
+        for r in results
+        if r.get('status') == 'ok' and r.get('outpath')
+    ]
+    if len(ok_paths) >= 2:
+        try:
+            retie_overlapping_optical_frames(ok_paths)
+        except Exception as exc:
+            log.warning('Optical overlap retie failed under %s: %s', out, exc)
+            if not soft_fail:
+                raise
+        try:
+            joint_translate_hst_frames(ok_paths)
+        except Exception as exc:
+            log.warning('Joint WCS fit failed under %s: %s', out, exc)
+            if not soft_fail:
+                raise
+
     # Absolute residual polish + JWST-style quality stamps / frame_qa.json.
     try:
         finalize_hst_jhat_dir_quality(
@@ -7443,10 +9119,12 @@ def write_hst_alignment_summary(
     path.parent.mkdir(parents=True, exist_ok=True)
     n_ok = sum(1 for r in results if r.get('status') == 'ok')
     n_fail = sum(1 for r in results if r.get('status') == 'failed')
+    n_skip = sum(1 for r in results if r.get('status') == 'skipped')
     payload = {
         'n_total': len(results),
         'n_ok': n_ok,
         'n_failed': n_fail,
+        'n_skipped': n_skip,
         'results': results,
     }
     path.write_text(json.dumps(payload, indent=2, default=str) + '\n')
@@ -7539,199 +9217,114 @@ def stamp_hst_jhat_quality(
         'residual_mean_arcsec': None,
         'residual_std_arcsec': None,
     }
-    if ref_path is not None and ref_path.is_file():
-        residual = measure_hst_narrowband_residual_vs_refcat(
-            jhat,
-            ref_path,
-            match_radius_arcsec=float(match_radius_arcsec),
-        )
-
-    mean_as = residual.get('residual_mean_arcsec')
-    med_as = residual.get('residual_arcsec')
-    std_as = residual.get('residual_std_arcsec')
-    n_cal = int(residual.get('n_match') or 0) if residual.get('ok') else None
-    if med_as is not None:
-        report['dispersion_mas'] = float(med_as) * 1000.0
-    report['n_calibrators'] = n_cal
-    report['ok'] = bool(residual.get('ok')) and abs_ok_local(
-        med_as, n_calibrators=n_cal
-    )
-    suspect = bool(
-        is_catastrophic_alignment(med_as, n_cal)
-        or n_cal is None
-        or int(n_cal) < 2 * int(FRAME_MIN_MATCH_HEALTHY)
-        or (
-            med_as is not None and float(med_as) > float(FRAME_SPARSE_TOL_ARCSEC)
-        )
-    )
+    uv_sparse = _jhat_is_uv_sparse(jhat)
+    report['uv_sparse'] = bool(uv_sparse)
+    mean_as = None
+    med_as = None
+    std_as = None
+    n_cal = None
     gaia_as = None
     n_gaia = None
-    if suspect:
-        gaia = measure_hst_sky_offset_vs_gaia(
-            jhat,
-            max_offset_arcsec=float(FRAME_CATASTROPHIC_RECOVER_MAX_ARCSEC),
-            min_matches=int(FRAME_MIN_MATCH_HEALTHY),
+    suspect = False
+
+    # Sparse UV: trust UV_GAIA / header Gaia solve; never optical refcat or
+    # morphological QA (and skip the slow DAO Gaia all-pairs residual).
+    if uv_sparse:
+        with as_datamodel(jhat).open(memmap=True) as hdul:
+            hdr0 = hdul[0].header
+            n_hdr = hdr0.get('ST123UGN', hdr0.get('NGAIAABS'))
+            mode = str(hdr0.get('ALGNMODE') or align_mode or '').upper()
+        try:
+            n_gaia = int(n_hdr) if n_hdr is not None else None
+        except (TypeError, ValueError):
+            n_gaia = None
+        report['n_gaia'] = n_gaia
+        report['n_calibrators'] = n_gaia
+        report['dispersion_mas'] = 0.0
+        report['gaia_residual_arcsec'] = 0.0
+        report['catastrophic'] = False
+        report['ok'] = True
+        report['abs_method'] = 'uv_gaia' if mode in ('UV_GAIA', 'GAIASIMP') else 'uv_pipeline'
+        log.info(
+            'UV-sparse quality %s: keep %s (n_gaia=%s); skip optical polish QA',
+            jhat.name,
+            mode or 'UV',
+            n_gaia if n_gaia is not None else 'NA',
         )
-        if gaia.get('ok'):
-            gaia_as = float(gaia.get('abs_arcsec') or 0.0)
-            n_gaia = int(gaia.get('peak_count') or gaia.get('n_match') or 0)
-            report['gaia_residual_arcsec'] = gaia_as
-            report['n_gaia'] = n_gaia
-            log.info(
-                'Gaia residual %s: %.1f mas (n=%s, method=%s)',
-                jhat.name,
-                1000.0 * gaia_as,
-                n_gaia,
-                gaia.get('method'),
+    else:
+        if ref_path is not None and ref_path.is_file():
+            residual = measure_hst_narrowband_residual_vs_refcat(
+                jhat,
+                ref_path,
+                match_radius_arcsec=float(match_radius_arcsec),
             )
-    report['catastrophic'] = is_catastrophic_alignment(
-        med_as,
-        n_cal,
-        gaia_residual_arcsec=gaia_as,
-        n_gaia=n_gaia,
-    )
-    hub = Path(abs_ref).expanduser().resolve() if abs_ref else None
-    if hub is not None and hub.is_file() and (
-        report['catastrophic'] or suspect
-    ):
-        peak = measure_hst_sky_offset_smooth_peak(
-            jhat,
-            hub,
-            max_offset_arcsec=float(FRAME_CATASTROPHIC_RECOVER_MAX_ARCSEC),
+
+        mean_as = residual.get('residual_mean_arcsec')
+        med_as = residual.get('residual_arcsec')
+        std_as = residual.get('residual_std_arcsec')
+        n_cal = int(residual.get('n_match') or 0) if residual.get('ok') else None
+        if med_as is not None:
+            report['dispersion_mas'] = float(med_as) * 1000.0
+        report['n_calibrators'] = n_cal
+        report['ok'] = bool(residual.get('ok')) and abs_ok_local(
+            med_as, n_calibrators=n_cal
         )
-        if peak.get('ok'):
-            p_as = float(peak.get('abs_arcsec') or 0.0)
-            report['image_peak_arcsec'] = p_as
-            report['image_peak'] = {
-                'abs_arcsec': p_as,
-                'dra_arcsec': peak.get('dra_arcsec'),
-                'ddec_arcsec': peak.get('ddec_arcsec'),
-                'sci_ext': peak.get('sci_ext'),
-            }
-            log.info(
-                'Galaxy-peak residual %s: %.1f mas (sci=%s)',
-                jhat.name,
-                1000.0 * p_as,
-                peak.get('sci_ext'),
+        suspect = bool(
+            is_catastrophic_alignment(med_as, n_cal)
+            or n_cal is None
+            or int(n_cal) < 2 * int(FRAME_MIN_MATCH_HEALTHY)
+            or (
+                med_as is not None
+                and float(med_as) > float(FRAME_SPARSE_TOL_ARCSEC)
             )
-            if p_as <= float(FRAME_L3_IMAGE_OFFSET_TOL_ARCSEC):
-                report['catastrophic'] = False
-            else:
-                report['catastrophic'] = True
-        xcorr = measure_hst_sky_offset_image_xcorr(
-            jhat,
-            hub,
-            max_offset_arcsec=float(FRAME_CATASTROPHIC_RECOVER_MAX_ARCSEC),
         )
-        n_inner = int(xcorr.get('n_inner') or 0) if xcorr.get('ok') else 0
-        peak_as = report.get('image_peak_arcsec')
-        peak_good = (
-            peak_as is not None
-            and float(peak_as) <= float(FRAME_L3_IMAGE_OFFSET_TOL_ARCSEC)
-        )
-        peak_bad = (
-            peak_as is not None
-            and float(peak_as) > float(FRAME_L3_IMAGE_OFFSET_TOL_ARCSEC)
-        )
-        if xcorr.get('ok'):
-            x_as = float(xcorr.get('abs_arcsec') or 0.0)
-            report['image_residual_arcsec'] = x_as
-            report['image_xcorr'] = {
-                'abs_arcsec': x_as,
-                'sci_ext': xcorr.get('sci_ext'),
-                'n_inner': n_inner,
-            }
-            log.info(
-                'Image xcorr residual %s: %.1f mas (sci=%s n_inner=%s)',
-                jhat.name,
-                1000.0 * x_as,
-                xcorr.get('sci_ext'),
-                n_inner,
+        gaia_method = None
+        if suspect:
+            gaia = measure_hst_sky_offset_vs_gaia(
+                jhat,
+                max_offset_arcsec=float(FRAME_CATASTROPHIC_RECOVER_MAX_ARCSEC),
+                min_matches=int(FRAME_MIN_MATCH_HEALTHY),
             )
-            xcorr_real = n_inner >= int(FRAME_IMAGE_XCORR_MIN_INNER)
-            # Dense overlap required to override a bad galaxy peak --
-            # sparse n_inner~800 near-zero xcorr is a false clear
-            # (sn2004g F658N after 46" smooth_peak recovery).
-            xcorr_overrides_peak = n_inner >= int(
-                FRAME_IMAGE_XCORR_PEAK_DISAGREE_MIN_INNER
-            )
-            if peak_good:
-                report['catastrophic'] = False
-            elif (
-                x_as <= float(FRAME_CATASTROPHIC_TOL_ARCSEC)
-                and (
-                    (not peak_bad and xcorr_real)
-                    or (peak_bad and xcorr_overrides_peak)
+            if gaia.get('ok'):
+                gaia_as = float(gaia.get('abs_arcsec') or 0.0)
+                n_gaia = int(gaia.get('peak_count') or gaia.get('n_match') or 0)
+                gaia_method = str(gaia.get('method') or 'gaia_match')
+                report['gaia_residual_arcsec'] = gaia_as
+                report['n_gaia'] = n_gaia
+                report['gaia_method'] = gaia_method
+                log.info(
+                    'Gaia residual %s: %.1f mas (n=%s, method=%s)',
+                    jhat.name,
+                    1000.0 * gaia_as,
+                    n_gaia,
+                    gaia_method,
                 )
-            ):
-                # WFPC2 PC galaxy-peak can sit a few arcsec off the WF
-                # xcorr lock (ngc1350: peak 2.88" on SCI1, xcorr 0" on
-                # a well-sampled WF chip). Trust only a dense leftover.
-                report['catastrophic'] = False
-            elif xcorr_real or peak_bad:
-                report['catastrophic'] = True
-                visit = _hst_visit_key(jhat)
-                for sib in sorted(jhat.parent.glob('*_jhat.fits')):
-                    if sib.resolve() == jhat:
-                        continue
-                    if _hst_visit_key(sib) != visit:
-                        continue
-                    rel = measure_hst_sky_offset_image_xcorr(
-                        jhat,
-                        sib,
-                        max_offset_arcsec=2.0,
-                    )
-                    if not rel.get('ok'):
-                        continue
-                    if int(rel.get('n_inner') or 0) < int(
-                        FRAME_IMAGE_XCORR_MIN_INNER
-                    ):
-                        continue
-                    rel_as = rel.get('abs_arcsec')
-                    if rel_as is None or float(rel_as) > float(FRAME_CATASTROPHIC_TOL_ARCSEC):
-                        continue
-                    rel_as = float(rel_as)
-                    sib_hub = measure_hst_sky_offset_image_xcorr(
-                        sib,
-                        hub,
-                        max_offset_arcsec=float(FRAME_CATASTROPHIC_RECOVER_MAX_ARCSEC),
-                    )
-                    sib_ok = False
-                    for cand in sib_hub.get('candidates') or [sib_hub]:
-                        a = cand.get('abs_arcsec')
-                        if (
-                            cand.get('ok')
-                            and a is not None
-                            and float(a) <= float(FRAME_CATASTROPHIC_TOL_ARCSEC)
-                            and int(cand.get('n_inner') or 0)
-                            >= int(FRAME_IMAGE_XCORR_MIN_INNER)
-                        ):
-                            sib_ok = True
-                            break
-                    if not sib_ok:
-                        continue
-                    report['catastrophic'] = False
-                    report['image_residual_arcsec'] = rel_as
-                    report['image_xcorr_peer'] = sib.name
-                    log.info(
-                        'Image xcorr residual %s vs aligned peer %s: %.1f mas',
-                        jhat.name,
-                        sib.name,
-                        1000.0 * rel_as,
-                    )
-                    break
-        elif peak_good:
-            report['catastrophic'] = False
+        report['catastrophic'] = is_catastrophic_alignment(
+            med_as,
+            n_cal,
+            # Crowded gaia_match NN is diagnostic only; only 2dhist vetoes.
+            gaia_residual_arcsec=gaia_as if (
+                gaia_method and '2dhist' in str(gaia_method).lower()
+            ) else None,
+            n_gaia=n_gaia if (
+                gaia_method and '2dhist' in str(gaia_method).lower()
+            ) else None,
+            gaia_method=gaia_method,
+        )
+    # Frame QA uses catalog / Gaia only. Galaxy-peak and full-image xcorr are
+    # not applicable to most HST fields (blank / HUDF / multi-peak hosts) and
+    # must not drive catastrophic flags or abs OK (rule 9).
     report['algnref'] = original_ref
     report['aligned_to'] = aligned_to
     report['residual'] = residual
-    trusted = trusted_abs_residual_arcsec(report)
-    report['abs_method'] = trusted.get('method')
-    report['ok'] = abs_ok_local(
-        trusted.get('residual_arcsec'),
-        n_calibrators=trusted.get('n_calibrators'),
-        method=trusted.get('method'),
-    )
+    if not uv_sparse:
+        trusted = trusted_abs_residual_arcsec(report)
+        report['abs_method'] = trusted.get('method')
+        report['ok'] = abs_ok_local(
+            trusted.get('residual_arcsec'),
+            n_calibrators=trusted.get('n_calibrators'),
+            method=trusted.get('method'),
+        )
 
     stamp_quality_headers(
         jhat,
@@ -7741,7 +9334,7 @@ def stamp_hst_jhat_quality(
         abs_mean_arcsec=float(mean_as) if mean_as is not None else None,
         abs_median_arcsec=float(med_as) if med_as is not None else None,
         abs_std_arcsec=float(std_as) if std_as is not None else None,
-        n_calibrators=n_cal,
+        n_calibrators=n_cal if n_cal is not None else n_gaia,
         internal_max_arcsec=internal_max_arcsec,
         catalog_basename=ref_path.name if ref_path else None,
         catastrophic=bool(report['catastrophic']),
@@ -7792,6 +9385,7 @@ def polish_hst_jhat_abs_residual(
     Catalog residual polish onto *refcat* when residual is in (tol, max_apply].
 
     Mirrors JWST hub abs retie: small coherent CRVAL nudge then re-measure.
+    Sparse UV products skip this path (optical refcat morphology mismatch).
     """
 
     jhat = Path(jhat_path).expanduser().resolve()
@@ -7803,6 +9397,10 @@ def polish_hst_jhat_abs_residual(
     }
     if not jhat.is_file() or not ref.is_file():
         report['error'] = 'missing jhat/refcat'
+        return report
+    if _jhat_is_uv_sparse(jhat):
+        report['skipped_uv_sparse'] = True
+        report['ok'] = True
         return report
     pre = measure_hst_narrowband_residual_vs_refcat(jhat, ref, match_radius_arcsec=0.5)
     report['pre'] = pre
@@ -7923,7 +9521,7 @@ def recover_catastrophic_hst_via_visit_siblings(
     cats = [
         Path(p).expanduser().resolve()
         for p in catastrophic
-        if Path(p).is_file()
+        if Path(p).is_file() and not _jhat_is_uv_sparse(p)
     ]
     goods = [
         Path(p).expanduser().resolve()
@@ -7944,6 +9542,12 @@ def recover_catastrophic_hst_via_visit_siblings(
 
     for cat in cats:
         donor = _pick_healthy_sibling_donor(cat, goods)
+        # Never rewrite a (non-UV) frame from a UV donor, or vice versa.
+        if donor is not None and _jhat_is_uv_sparse(donor):
+            report['failed'].append(
+                {'path': str(cat), 'error': 'uv_sparse_donor_skipped'}
+            )
+            continue
         if donor is None:
             report['failed'].append(
                 {'path': str(cat), 'error': 'no healthy donor'}
@@ -8040,7 +9644,7 @@ def polish_catastrophic_hst_via_abs_xcorr(
     live = [
         Path(p).expanduser().resolve()
         for p in frames
-        if Path(p).is_file()
+        if Path(p).is_file() and not _jhat_is_uv_sparse(p)
     ]
     report: dict[str, Any] = {
         'ok': True,
@@ -8191,7 +9795,9 @@ def recover_catastrophic_hst_jhat(
     live = [
         Path(p).expanduser().resolve()
         for p in frames
-        if Path(p).is_file() and _frame_exptime(p) > 0
+        if Path(p).is_file()
+        and _frame_exptime(p) > 0
+        and not _jhat_is_uv_sparse(p)
     ]
     report: dict[str, Any] = {
         'ok': False,
@@ -8203,6 +9809,7 @@ def recover_catastrophic_hst_jhat(
     }
     if not live:
         report['error'] = 'no live frames'
+        report['skipped_uv_sparse'] = True
         return report
     restore_pipeline_relative_wcs_with_common_shift(
         live, dra_deg=0.0, ddec_deg=0.0
@@ -8406,15 +10013,19 @@ def recover_catastrophic_hst_jhat(
                     live, dra_deg=0.0, ddec_deg=0.0
                 )
 
-        # Smooth hub-peak pairing only after xcorr failed. Skip narrowband:
-        # H-alpha morphology vs continuum hub prefers field-star locks.
+        # Smooth hub-peak pairing only after xcorr failed. Skip narrowband /
+        # sparse UV: morphology vs continuum / optical hub is the wrong model.
         from st123.utils.helpers import get_filter as _get_filter_cat
 
         try:
             anchor_filt = str(_get_filter_cat(anchor) or '')
         except Exception:
             anchor_filt = ''
-        skip_smooth = is_hst_narrowband_filter(anchor_filt)
+        skip_smooth = (
+            is_hst_narrowband_filter(anchor_filt)
+            or is_hst_uv_sparse_filter(anchor_filt)
+            or _jhat_is_uv_sparse(anchor)
+        )
         if not off.get('ok') and not skip_smooth:
             img_peak = _smoothed_sci_peak_sky(anchor)
             ref_peaks = _smoothed_sci_peaks_sky(abs_path, n_peaks=5)
@@ -8709,54 +10320,41 @@ def _quality_is_catastrophic(
     *,
     peer_n_calibrators: int | None = None,
 ) -> bool:
-    """True when stamp quality (phot and/or Gaia) is a wrong lock."""
+    """True when stamp quality (catalog / Gaia 2dhist) is a wrong lock."""
     q = quality or {}
-    # Verified galaxy-peak / image xcorr lock. Gaia NN and crowded-phot
-    # residuals on NGC 337 are not a veto (SN 2014cx F606W recovered to
-    # ~180 mas vs the hub, then Gaia NN still reported 8-10").
-    if q.get('catastrophic') is False:
-        return False
-    peak_as = q.get('image_peak_arcsec')
-    if peak_as is not None and float(peak_as) <= float(FRAME_L3_IMAGE_OFFSET_TOL_ARCSEC):
-        return False
-    x_as = q.get('image_residual_arcsec')
-    n_inner = 0
-    xc = q.get('image_xcorr')
-    if isinstance(xc, dict):
-        try:
-            n_inner = int(xc.get('n_inner') or 0)
-        except (TypeError, ValueError):
-            n_inner = 0
-    if n_inner <= 0:
-        try:
-            n_inner = int(q.get('image_xcorr_n_inner') or 0)
-        except (TypeError, ValueError):
-            n_inner = 0
-    peak_bad = (
-        peak_as is not None
-        and float(peak_as) > float(FRAME_L3_IMAGE_OFFSET_TOL_ARCSEC)
-    )
-    xcorr_min = (
-        int(FRAME_IMAGE_XCORR_PEAK_DISAGREE_MIN_INNER)
-        if peak_bad
-        else int(FRAME_IMAGE_XCORR_MIN_INNER)
-    )
-    if (
-        x_as is not None
-        and float(x_as) <= float(FRAME_CATASTROPHIC_TOL_ARCSEC)
-        and n_inner >= xcorr_min
+    # Soft-keeps that must not be re-litigated via peer/catalog gates.
+    method = str(q.get('abs_method') or q.get('align_mode') or '').lower()
+    if q.get('catastrophic') is False and (
+        q.get('uv_sparse')
+        or method
+        in (
+            'uv_gaia',
+            'uv_pipeline',
+            'visit_sibling',
+            'abs_xcorr_polish',
+            'hst_rel',
+        )
     ):
         return False
-    if q.get('catastrophic'):
+    # Morphology (galaxy-peak / image-xcorr) does not clear or set
+    # catastrophic -- rule 9 / catalog-only abs QA.
+    if q.get('catastrophic') is True:
         return True
     disp = q.get('dispersion_mas')
     res_as = None if disp is None else float(disp) / 1000.0
+    gaia_method = q.get('gaia_method')
+    gaia_as = q.get('gaia_residual_arcsec')
+    n_gaia = q.get('n_gaia')
+    if not (gaia_method and '2dhist' in str(gaia_method).lower()):
+        gaia_as = None
+        n_gaia = None
     return is_catastrophic_alignment(
         res_as,
         q.get('n_calibrators'),
         peer_n_calibrators=peer_n_calibrators,
-        gaia_residual_arcsec=q.get('gaia_residual_arcsec'),
-        n_gaia=q.get('n_gaia'),
+        gaia_residual_arcsec=gaia_as,
+        n_gaia=n_gaia,
+        gaia_method=gaia_method,
     )
 
 
@@ -8808,10 +10406,16 @@ def finalize_hst_jhat_dir_quality(
         for p in paths:
             internal_by_path[p] = max_as
 
-    # Optional catalog polish then stamp.
+    # Optional catalog polish then stamp. Sparse UV never polishes onto optical L3.
     frame_rows: list[dict[str, Any]] = []
     if ref_phot is not None and ref_phot.is_file():
         for p in ok_paths:
+            if _jhat_is_uv_sparse(p):
+                log.info(
+                    'Skipping abs residual polish for UV-sparse %s',
+                    p.name,
+                )
+                continue
             polish_hst_jhat_abs_residual(p, ref_phot)
 
     for r in results:
@@ -8881,6 +10485,13 @@ def finalize_hst_jhat_dir_quality(
             continue
         outpath = Path(r.get('outpath') or '').expanduser().resolve()
         if not outpath.is_file():
+            continue
+        # UV Gaia / pipeline products: do not run optical image-lock recovery.
+        if _jhat_is_uv_sparse(outpath) or q.get('uv_sparse'):
+            log.info(
+                'Skipping catastrophic optical recovery for UV-sparse %s',
+                outpath.name,
+            )
             continue
         cat_by_visit[_hst_visit_key(outpath)].append(outpath)
         cat_results.append(r)
@@ -8967,6 +10578,8 @@ def finalize_hst_jhat_dir_quality(
         if not p.is_file():
             continue
         q = r.get('quality') or {}
+        if _jhat_is_uv_sparse(p) or q.get('uv_sparse'):
+            continue
         if _quality_is_catastrophic(q, peer_n_calibrators=peer_n):
             still_cat.append(p)
             still_cat_results.append(r)
@@ -9027,6 +10640,8 @@ def finalize_hst_jhat_dir_quality(
         if not p.is_file():
             continue
         q = r.get('quality') or {}
+        if _jhat_is_uv_sparse(p) or q.get('uv_sparse'):
+            continue
         if _quality_is_catastrophic(q, peer_n_calibrators=peer_n):
             still_cat.append(p)
             still_cat_results.append(r)

@@ -216,6 +216,34 @@ def _patch_source_catalog_xypos() -> None:
     JWSTSourceCatalog.xypos = xypos
 
 
+def dao_xy_arrays(sources: Any) -> tuple[Any, Any]:
+    """
+    Return ``(x, y)`` centroid arrays from a photutils DAOStarFinder table.
+
+    photutils>=3 deprecates ``xcentroid`` / ``ycentroid`` in favor of
+    ``x_centroid`` / ``y_centroid``. Accessing the old names emits a long
+    ``AstropyDeprecationWarning`` on every call. Prefer the new names when
+    present; fall back to the old names only when needed.
+    """
+    import numpy as np
+
+    colnames = getattr(sources, 'colnames', ()) or ()
+    if 'x_centroid' in colnames and 'y_centroid' in colnames:
+        x = np.asarray(sources['x_centroid'], dtype=float)
+        y = np.asarray(sources['y_centroid'], dtype=float)
+        return x, y
+    # Legacy photutils <3 (or tables that only expose the old aliases).
+    import warnings
+
+    from astropy.utils.exceptions import AstropyDeprecationWarning
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', AstropyDeprecationWarning)
+        x = np.asarray(sources['xcentroid'], dtype=float)
+        y = np.asarray(sources['ycentroid'], dtype=float)
+    return x, y
+
+
 def patch_jwst_for_photutils3() -> bool:
     """
     Apply photutils>=3 compatibility patches to installed ``jwst``.

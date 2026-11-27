@@ -24,8 +24,18 @@ from st123.stages.alignment.gaia_catalog import (
     jhat_get_gaia_sources,
     load_gaia_cache,
     query_gaia,
+    set_field_gaia_cache_dir,
     write_gaia_refcat,
 )
+
+
+@pytest.fixture(autouse=True)
+def _clear_field_gaia_cache():
+    """Isolate process-level JHAT Gaia cache between tests."""
+    set_field_gaia_cache_dir(None)
+    yield
+    set_field_gaia_cache_dir(None)
+
 
 
 def _toy_sci(path, *, ra=150.0, dec=2.0):
@@ -131,7 +141,7 @@ def test_default_gaia_cache_dir_under_reduction(tmp_path):
     reduction = tmp_path / 'reduction'
     (reduction / 'raw').mkdir(parents=True)
     img = _toy_sci(reduction / 'reference_prelim' / 'coadd.fits')
-    assert default_gaia_cache_dir(img) == reduction / 'gaia'
+    assert default_gaia_cache_dir(img) == reduction / 'catalogs'
 
 
 def test_query_gaia_uses_vizier_backend(tmp_path):

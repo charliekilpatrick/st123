@@ -18,7 +18,6 @@ import shapely
 from st123.datamodels import as_datamodel
 from astropy.wcs import WCS
 
-from st123.stages.download import parse_s_region
 from st123.utils.helpers import get_instrument
 
 logger = logging.getLogger(__name__)
@@ -44,40 +43,20 @@ def _candidate_jhat_dirs(work: Path, *, telescope: str) -> list[Path]:
 
 def sky_polygons_from_fits(path: PathLike) -> list[shapely.Polygon]:
     """
-    Return sky (RA, Dec) polygons for every SCI extension with ``S_REGION``.
+    Sky polygon of every readout chip in *path*.
 
-    Falls back to a single primary/SCI ``S_REGION`` when per-chip regions are
-    absent. Returns an empty list when no usable region is found.
+    Same inventory as :meth:`InstrumentDataModel.readout_chips`: the
+    celestial WCS of each science image (WFPC2's four chips, ACS/WFC's
+    two, a WFC3/UVIS subarray window, Euclid ``DET*.SCI``). ``S_REGION``
+    is used only for an extension that has no celestial WCS.
     """
     path = Path(path)
-    pgons: list[shapely.Polygon] = []
     try:
-        with as_datamodel(path).open(memmap=True) as hdul:
-            for hdu in hdul:
-                if getattr(hdu, 'name', '') != 'SCI':
-                    continue
-                region = hdu.header.get('S_REGION')
-                if not region:
-                    continue
-                try:
-                    pgons.append(parse_s_region(region))
-                except Exception as exc:
-                    logger.debug(
-                        'Skip S_REGION on %s[%s]: %s', path.name, hdu.name, exc
-                    )
-            if not pgons:
-                for hdu in hdul:
-                    region = hdu.header.get('S_REGION')
-                    if not region:
-                        continue
-                    try:
-                        pgons.append(parse_s_region(region))
-                        break
-                    except Exception:
-                        continue
+        chips = as_datamodel(path).readout_chips()
     except Exception as exc:
         logger.warning('Could not read footprints from %s: %s', path, exc)
-    return pgons
+        return []
+    return [chip['polygon'] for chip in chips if chip.get('polygon') is not None]
 
 
 def project_sky_polygons_to_wcs(

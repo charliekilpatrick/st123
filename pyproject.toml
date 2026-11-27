@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "st123"
 description = "Space-telescope imaging toolkit for HST, JWST, and Roman: MAST download, JHAT alignment, mosaicking, and DOLPHOT helpers."
 readme = "README.md"
-requires-python = ">=3.11,<3.13"
+requires-python = ">=3.12,<3.13"
 license = { text = "MIT" }
 authors = [
     { name = "Charlie Kilpatrick" },
@@ -32,7 +32,6 @@ classifiers = [
     "Intended Audience :: Science/Research",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Topic :: Scientific/Engineering :: Astronomy",
 ]
@@ -70,6 +69,7 @@ Documentation = "https://charliekilpatrick.github.io/st123/"
 download = "st123.scripts.download:main"
 align = "st123.scripts.align:main"
 align-clinic = "st123.scripts.align_clinic:main"
+align-graph = "st123.scripts.align_graph:main"
 mosaic = "st123.scripts.mosaic:main"
 link-raw = "st123.scripts.link_raw:main"
 image-overlap = "st123.scripts.image_overlap:main"

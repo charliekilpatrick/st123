@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Prepare JWST/HST frames for DOLPHOT (stage, mask, calcsky, dolphot.param).
 
-Default with ``--base-dir``: discover mosaic coadds / ``dolphot_frames.txt``
+Default with ``--base-dir``: discover mosaic coadds / ``box.json`` (legacy
+``dolphot_frames.txt`` still accepted)
 under ``reference/group_*/ref_*/``. Pass ``--files`` and/or ``--refimage`` to
 use an explicit frame list instead.
 
@@ -39,7 +40,10 @@ logger = logging.getLogger(__name__)
 _HST_INSTRUMENTS = frozenset({'acs', 'wfc3', 'wfpc2'})
 _HST_MIXED = 'hst'
 _HST_CLI_INSTRUMENTS = frozenset({*_HST_INSTRUMENTS, _HST_MIXED})
-_CLI_INSTRUMENTS = ('nircam', 'miri', 'acs', 'wfc3', 'wfpc2', 'hst')
+_EUCLID_CLI_INSTRUMENTS = frozenset({'euclid', 'vis', 'nisp'})
+_CLI_INSTRUMENTS = (
+    'nircam', 'miri', 'acs', 'wfc3', 'wfpc2', 'hst', 'euclid', 'vis', 'nisp',
+)
 
 
 def create_parser():
@@ -48,8 +52,8 @@ def create_parser():
             'Stage JHAT frames for DOLPHOT: write dolphot.param, run '
             'instrument mask + calcsky (and HST splitgroups). Default with '
             '--base-dir: discover mosaic coadds under '
-            'reference/group_*/ref_*/ (and dolphot_frames.txt) and prep every '
-            'mosaic box for the requested instrument. Override with '
+            'reference/group_*/ref_*/ (box.json, legacy dolphot_frames.txt) '
+            'and prep every mosaic box for the requested instrument. Override with '
             '--files and/or --refimage for an explicit frame list. '
             'HST: --instruments wfc3|wfpc2|acs --base-dir ... stages under '
             '<project>/dolphot/<instrument>_0_0/. '
@@ -63,7 +67,8 @@ def create_parser():
         help=(
             'Instrument / mission for DOLPHOT prep (case-insensitive). '
             'Aliases: hst (mixed ACS+WFC3+WFPC2), jwst (-> nircam), or '
-            'explicit nircam|miri|acs|wfc3|wfpc2. Selects mask binary, '
+            'explicit nircam|miri|acs|wfc3|wfpc2|euclid (vis/nisp -> euclid '
+            'prep of VIS + NISP). Selects mask binary, '
             'calcsky defaults, and frame filtering. Alias: --instrument.'
         ),
     )
@@ -165,7 +170,14 @@ def create_parser():
         action='store_true',
         help='Skip HST splitgroups (multi-extension -> per-chip).',
     )
-    add_common_runtime(parser, ncores=True, ncores_default=1, plot=False, verbose=True)
+    add_common_runtime(
+        parser,
+        ncores=True,
+        ncores_default=1,
+        plot=False,
+        verbose=True,
+        dry_run=True,
+    )
     return parser
 
 
@@ -378,6 +390,40 @@ def _run_hst(args) -> int:
         ncores=args.ncores,
     )
     return 0
+
+
+def _run_euclid(args) -> int:
+    from st123.stages.photometry.dolphot import prepare_euclid_frames
+
+    if args.base_dir is None:
+        logger.error('Euclid dolphot-prep requires --base-dir')
+        return 1
+    project = Path(resolve_project_root(args.base_dir))
+    outdir = (
+        Path(args.outdir) if args.outdir else project / 'dolphot' / 'euclid_0_0'
+    )
+    if args.verbose:
+        logger.info('Dataset: %s', dataset_label(args.base_dir))
+    rc = prepare_euclid_frames(
+        args.base_dir,
+        outdir,
+        ncores=args.ncores,
+        dry_run=bool(getattr(args, 'dry_run', False)),
+        ra=args.ra,
+        dec=args.dec,
+        dolphot_bin=args.dolphot_bin,
+        skip_mask=args.skip_mask,
+        skip_sky=args.skip_sky,
+    )
+    if rc == 0 and not getattr(args, 'dry_run', False):
+        _log_run_commands(
+            outdir,
+            phot_out=f'{outdir.name}.phot',
+            param_file='dolphot.param',
+            dolphot_bin=args.dolphot_bin,
+            ncores=args.ncores,
+        )
+    return rc
 
 
 def _run_from_mosaic(args) -> int:
@@ -618,6 +664,8 @@ def main(argv=None) -> int:
             logger.error('%s', exc)
             return 2
         try:
+            if args.instrument in _EUCLID_CLI_INSTRUMENTS:
+                return _run_euclid(args)
             if use_mosaic_discovery(args):
                 return _run_from_mosaic(args)
             return _run_explicit(args)

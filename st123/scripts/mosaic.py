@@ -46,12 +46,15 @@ def create_parser():
     )
     parser.add_argument(
         '--telescope',
-        choices=('jwst', 'hst'),
+        choices=('jwst', 'hst', 'euclid'),
         default=None,
         help=(
             'Mission shorthand, equivalent to the default --instruments set: '
             'hst -> ACS WFC3 WFPC2; jwst -> NIRCAM MIRI. When omitted, mosaics '
-            'JWST JHAT frames onto shared stamps (or use --instruments).'
+            'JWST JHAT frames onto shared stamps (or use --instruments). '
+            'euclid -> native-scale VIS/NIR_Y/NIR_J/NIR_H coadds from '
+            'reduction/jhat_euclid (needs --ra/--dec; --stamp-size, default '
+            '12 arcmin).'
         ),
     )
     add_base_dir(
@@ -473,7 +476,11 @@ def _collect_mission_jhat(
                 len(extra),
             )
             paths.extend(str(path) for path in extra)
-    return [str(Path(p).resolve()) for p in paths]
+    from st123.datamodels.instrument import filter_paths_for_stage
+
+    # Shared ingest: EXPFLAG + grism/prism / is_imaging for all missions.
+    kept = filter_paths_for_stage(paths, stage=f'mosaic-collect-{mission}')
+    return [str(p.resolve()) for p in kept]
 
 
 def _run_hst_mosaic(
@@ -566,7 +573,10 @@ def _run_hst_mosaic(
     if not results:
         return 1
     n_ok = sum(1 for r in results if r['status'] == 'ok')
-    n_fail = sum(1 for r in results if r['status'] != 'ok')
+    n_skip = sum(1 for r in results if r['status'] == 'skipped')
+    n_fail = sum(
+        1 for r in results if r['status'] not in ('ok', 'skipped')
+    )
 
     def _quality_skip_error(err: object) -> bool:
         text = str(err or '').lower()
@@ -577,8 +587,10 @@ def _run_hst_mosaic(
             or 'no frames remain' in text
         )
 
-    all_quality_skip = n_ok == 0 and n_fail > 0 and all(
-        _quality_skip_error(r.get('error')) for r in results if r['status'] != 'ok'
+    all_quality_skip = n_ok == 0 and (n_fail + n_skip) > 0 and all(
+        r.get('status') == 'skipped' or _quality_skip_error(r.get('error'))
+        for r in results
+        if r['status'] != 'ok'
     )
     for r in results:
         if r['status'] == 'ok':
@@ -595,15 +607,26 @@ def _run_hst_mosaic(
                 len(r['frames']),
                 extra,
             )
+        elif r['status'] == 'skipped' or _quality_skip_error(r.get('error')):
+            logger.warning(
+                'SKIP %s/%s: %s',
+                r['instrument'],
+                r['filter'],
+                r.get('error'),
+            )
         else:
-            log_fn = logger.warning if all_quality_skip else logger.error
-            log_fn(
+            logger.error(
                 'FAIL %s/%s: %s',
                 r['instrument'],
                 r['filter'],
                 r.get('error'),
             )
-    logger.info('HST drizzle done: %d ok, %d failed', n_ok, n_fail)
+    logger.info(
+        'HST drizzle done: %d ok, %d failed, %d skipped',
+        n_ok,
+        n_fail,
+        n_skip,
+    )
     if all_quality_skip:
         logger.warning(
             'HST mosaic: no usable frames after EXPFLAG / WFC3-IR filtering; '
@@ -767,16 +790,42 @@ def _run_forced_filter_coadds(
     wcs_header['NAXIS1'] = int(naxis1)
     wcs_header['NAXIS2'] = int(naxis2)
 
+    from st123.stages.mosaic.l3_final import should_skip_mosaic_filter
+
     jobs: list[dict] = []
+    written: list[str] = []
+    reduction_root = Path(box_outdir).resolve()
+    # box_outdir is .../reference/group_G/ref_B -- reduction is two parents up.
+    if reduction_root.name.startswith('ref_') and reduction_root.parent.name.startswith(
+        'group_'
+    ):
+        reduction_root = reduction_root.parent.parent
     for filter_name in sorted(local_tables.keys()):
         ftable = local_tables[filter_name]
         inst = str(ftable['instrument'][0])
+        images = [str(p) for p in ftable['image']]
+        skip, reason, existing = should_skip_mosaic_filter(
+            reduction_root,
+            group_id,
+            box_index,
+            filter_name,
+            images,
+            instrument=inst,
+        )
+        if skip and existing is not None:
+            logger.info(
+                'MOSAIC skip filter %s (final L3 already present: %s)',
+                filter_name,
+                reason,
+            )
+            written.append(str(existing))
+            continue
         pixscale = mosaic_pixel_scale_arcsec(filter_name, inst)
         jobs.append(
             {
                 'filter_name': filter_name,
                 'instrument': inst,
-                'images': [str(p) for p in ftable['image']],
+                'images': images,
                 'box_outdir': box_outdir,
                 'group_id': int(group_id),
                 'box_index': box_index,
@@ -787,10 +836,13 @@ def _run_forced_filter_coadds(
             }
         )
 
-    results = run_jwst_filter_image3_jobs(
-        jobs, ncores=max(1, int(ncores or 1)), parallel=True
+    results = (
+        run_jwst_filter_image3_jobs(
+            jobs, ncores=max(1, int(ncores or 1)), parallel=True
+        )
+        if jobs
+        else []
     )
-    written: list[str] = []
     n_fail = 0
     for rec in results:
         if rec.get('status') == 'ok' and rec.get('coadd'):
@@ -893,7 +945,7 @@ def _run_jwst_mosaic(
             logger.error(
                 'no *jhat.fits under %s. '
                 'Pass --base-dir to the dataset root (.../<object>) or the '
-                'reduction workdir that contains jhat_jwst/ or jhat/.',
+                'reduction workdir that contains jhat/ (or legacy jhat_jwst/).',
                 jhat_dir,
             )
             return 1
@@ -1222,11 +1274,34 @@ def run_orchestrated_mosaic(
     return 0 if all(int(rc) == 0 for rc in jobs.values()) else 1
 
 
+def _run_euclid_mosaic(args) -> int:
+    """Dispatch ``--telescope euclid`` to the Euclid reproject mosaic."""
+    from st123.scripts.utils.options import euclid_stamp_from_args
+    from st123.stages.mosaic.euclid_coadd import run_euclid_mosaic
+
+    try:
+        ra, dec, stamp_arcmin = euclid_stamp_from_args(args)
+    except ValueError as exc:
+        logger.error('%s', exc)
+        return 2
+    return run_euclid_mosaic(
+        args.base_dir if args.base_dir is not None else '.',
+        ra=ra,
+        dec=dec,
+        stamp_arcmin=stamp_arcmin,
+        ncores=int(getattr(args, 'ncores', 1) or 1),
+        dry_run=bool(getattr(args, 'dry_run', False)),
+    )
+
+
 def main(argv=None) -> int:
     parser = create_parser()
     args = parser.parse_args(argv)
     configure_logging_from_args(args, 'mosaic')
     try:
+        if str(getattr(args, 'telescope', None) or '').lower() == 'euclid':
+            return _run_euclid_mosaic(args)
+
         # --telescope hst|jwst == default --instruments for that mission.
         multi = resolve_instruments_with_telescope(
             getattr(args, 'instruments', None),

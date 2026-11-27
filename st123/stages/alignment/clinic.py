@@ -920,10 +920,11 @@ _UV_FILTER_TOKENS: frozenset[str] = frozenset(
         'F255W',
         'F218W',
         'F280N',
-        'F450W',
-        'F439W',
     }
 )
+# F450W / F439W are wide WFPC2 optical bands. They are not sparse-UV:
+# a 1-star Gaia shift on sn2017bzb F450W split a 3 mas pipeline pair
+# by 1.5" and doubled stars in the coadd.
 # 1-D bin width when clustering L3 peak offsets into absolute WCS families.
 L3_OFFSET_CLUSTER_WIDTH_ARCSEC = 5.0
 # UV-vs-optical peak above this means do not use UV as the L3 hub.

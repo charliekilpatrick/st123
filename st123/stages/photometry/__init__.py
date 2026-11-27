@@ -61,6 +61,7 @@ _DOLPHOT_EXPORTS = frozenset(
         'dolphot_command',
         'nearest_phot_source',
         'phot_to_xyt',
+        'prepare_euclid_frames',
         'prepare_frames',
         'prepare_hst_frames',
         'prepare_mosaic_phot_job',

@@ -26,13 +26,14 @@ from st123.utils.settings import DOWNLOAD_DIR_NAME
 
 logger = logging.getLogger(__name__)
 
-_VALID_TELESCOPES = frozenset({'hst', 'jwst'})
+_VALID_TELESCOPES = frozenset({'hst', 'jwst', 'euclid'})
 _JWST_INSTRUMENT_NAMES = frozenset(
     {'nircam', 'miri', 'niriss', 'nirspec', 'fgs'}
 )
 _HST_INSTRUMENT_NAMES = frozenset(
     {'acs', 'wfc3', 'wfpc2', 'wfc', 'nicmos', 'stis', 'cos', 'foc', 'hsp'}
 )
+_EUCLID_INSTRUMENT_NAMES = frozenset({'vis', 'nisp', 'euclid'})
 
 
 def parse_telescopes(raw: Sequence[str] | str | None) -> list[str]:
@@ -55,7 +56,8 @@ def parse_telescopes(raw: Sequence[str] | str | None) -> list[str]:
                 continue
             if name not in _VALID_TELESCOPES:
                 raise ValueError(
-                    f'Unsupported telescope {part!r}; choose from hst, jwst'
+                    f'Unsupported telescope {part!r}; '
+                    'choose from hst, jwst, euclid'
                 )
             if name not in out:
                 out.append(name)
@@ -77,11 +79,14 @@ def infer_telescopes_from_instruments(
             out.append('jwst')
         elif key in _HST_INSTRUMENT_NAMES and 'hst' not in out:
             out.append('hst')
+        elif key in _EUCLID_INSTRUMENT_NAMES and 'euclid' not in out:
+            out.append('euclid')
     if not out:
         raise ValueError(
             'Cannot infer --telescope from instruments '
-            f'{list(instruments)}; use known HST (ACS, WFC3, ...) or '
-            'JWST (NIRCAM, MIRI, ...) names, or pass --telescope explicitly'
+            f'{list(instruments)}; use known HST (ACS, WFC3, ...), '
+            'JWST (NIRCAM, MIRI, ...), or Euclid (VIS, NISP) names, '
+            'or pass --telescope explicitly'
         )
     return out
 
@@ -116,11 +121,14 @@ def partition_instruments_by_telescope(
     """
     tels = [str(t).lower() for t in telescopes]
     if instruments is None:
+        from st123.datamodels import EuclidDataModel
+
         mapping = {
             'hst': list(HSTDataModel.INSTRUMENTS),
             'jwst': list(JWSTDataModel.INSTRUMENTS),
+            'euclid': list(EuclidDataModel.INSTRUMENTS),
         }
-        return {tel: list(mapping[tel]) for tel in tels}
+        return {tel: list(mapping.get(tel, [])) for tel in tels}
 
     by_tel: dict[str, list[str]] = {tel: [] for tel in tels}
     unknown: list[str] = []
@@ -132,6 +140,14 @@ def partition_instruments_by_telescope(
             by_tel['jwst'].append(str(inst))
         elif key in _HST_INSTRUMENT_NAMES and 'hst' in by_tel:
             by_tel['hst'].append(str(inst))
+        elif key in _EUCLID_INSTRUMENT_NAMES and 'euclid' in by_tel:
+            # Expand mission alias to VIS+NISP; keep explicit VIS/NISP.
+            if key == 'euclid':
+                for name in ('VIS', 'NISP'):
+                    if name not in by_tel['euclid']:
+                        by_tel['euclid'].append(name)
+            else:
+                by_tel['euclid'].append(str(inst).upper())
         else:
             unknown.append(str(inst))
 
@@ -147,8 +163,8 @@ def partition_instruments_by_telescope(
             raise ValueError(
                 'Cannot assign instrument(s) '
                 f'{unknown} with multiple --telescope values; '
-                'use known HST (ACS, WFC3, WFPC2, ...) or JWST '
-                '(NIRCAM, MIRI, ...) names'
+                'use known HST (ACS, WFC3, WFPC2, ...), JWST '
+                '(NIRCAM, MIRI, ...), or Euclid (VIS, NISP) names'
             )
     return by_tel
 
@@ -156,14 +172,14 @@ def partition_instruments_by_telescope(
 def create_parser():
     parser = build_parser(
         description=(
-            'Download imaging from MAST (HST and/or JWST). Pass --token (or set '
-            'MAST_API_TOKEN) to authenticate and include proprietary data. '
+            'Download imaging from MAST (HST/JWST) or the ESA Euclid archive. '
+            'Pass --token (or set MAST_API_TOKEN) for proprietary MAST data. '
             'Canonical layout is '
             '<base-dir>/download/<telescope>/<instrument>/<filter>/<obsid>/'
             '<filename> (e.g. .../download/HST/ACS/F814W/<obsid>/'
-            'jey335ehq_flc.fits). Nested mastDownload/ trees are flattened. '
+            'jey335ehq_flc.fits or .../download/Euclid/NISP/NIR_Y/<obsid>/...). '
             'After a successful download, symlinks products into '
-            '<base-dir>/reduction/raw (same as link-raw). '
+            '<base-dir>/reduction/raw (or reduction/raw_euclid for Euclid). '
             'The object name is the basename of --base-dir.'
         ),
     )
@@ -190,9 +206,10 @@ def create_parser():
         default=None,
         metavar='TEL',
         help=(
-            'Optional mission filter: hst and/or jwst. Omit when '
+            'Optional mission filter: hst, jwst, and/or euclid. Omit when '
             '--instruments already imply the mission(s) '
-            '(hst / ACS/WFC3/WFPC2 -> HST; jwst / NIRCAM/MIRI -> JWST). '
+            '(hst / ACS/WFC3/WFPC2 -> HST; jwst / NIRCAM/MIRI -> JWST; '
+            'euclid / VIS/NISP -> Euclid). '
             'With neither --telescope nor --instruments, defaults to jwst.'
         ),
     )
@@ -255,23 +272,34 @@ def _download_one_telescope(
     allowed_filters,
     query_mast_hst,
     query_mast_jwst,
+    query_esa_euclid,
     u,
 ):
     """
-    Run MAST query/download for one mission.
+    Run archive query/download for one mission (MAST or ESA Euclid).
 
     Returns
     -------
     MastDownloadResult
-        Observation count / skip / failure flags from the MAST helpers.
+        Observation count / skip / failure flags from the download helpers.
     """
+    # Shared CLI --radius is arcminutes for all missions (MAST convention).
     radius = float(args.radius) * u.arcmin
     logger.info(
-        '%s MAST cone search: center=%s radius=%s',
+        '%s archive cone search: center=%s radius=%s',
         telescope.upper(),
         coord.to_string('decimal'),
         radius,
     )
+    if telescope == 'euclid':
+        return query_esa_euclid(
+            coord,
+            outdir=outdir,
+            radius=radius,
+            instruments=list(instruments),
+            dry_run=args.dry_run,
+            allowed_filters=allowed_filters,
+        )
     if telescope == 'hst':
         return query_mast_hst(
             coord,
@@ -311,6 +339,7 @@ def main(argv=None) -> int:
             query_mast_jwst,
             resolve_outdir,
         )
+        from st123.stages.download.euclid import query_esa_euclid
         from st123.stages.download.mast import (
             configure_mast_timeout,
             normalize_filter_name,
@@ -379,6 +408,7 @@ def main(argv=None) -> int:
                     allowed_filters=allowed,
                     query_mast_hst=query_mast_hst,
                     query_mast_jwst=query_mast_jwst,
+                    query_esa_euclid=query_esa_euclid,
                     u=u,
                 )
                 counts[telescope] = result
@@ -438,10 +468,14 @@ def main(argv=None) -> int:
                     continue
                 if _count_n(counts.get(telescope, 0)) == 0:
                     continue
+                raw_name = (
+                    'raw_euclid' if telescope == 'euclid' else 'raw'
+                )
                 for link_inst in tel_instruments:
                     logger.info(
-                        'Linking downloaded FITS into reduction/raw '
+                        'Linking downloaded FITS into reduction/%s '
                         '(telescope=%s instrument=%s)',
+                        raw_name,
                         telescope.upper(),
                         link_inst,
                     )
@@ -451,11 +485,13 @@ def main(argv=None) -> int:
                             telescope=telescope.upper(),
                             instrument=link_inst,
                             verbose=args.verbose,
+                            raw_dirname=raw_name,
                         )
                         logger.info(
-                            'Linked %d FITS file(s) under reduction/raw '
+                            'Linked %d FITS file(s) under reduction/%s '
                             '(%s/%s)',
                             n_links,
+                            raw_name,
                             telescope.upper(),
                             link_inst,
                         )

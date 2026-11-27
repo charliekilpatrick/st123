@@ -105,6 +105,8 @@ def test_mosaic_resolve_instruments_all():
         'ACS',
         'WFC3',
         'WFPC2',
+        'VIS',
+        'NISP',
     ]
     assert mosaic_script.resolve_mosaic_instruments(['hst']) == [
         'ACS',

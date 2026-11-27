@@ -24,9 +24,10 @@ from st123.scripts import align as align_script
 def test_create_dirs(tmp_path: Path):
     out = create_dirs(str(tmp_path))
     assert Path(out).is_dir()
-    assert (tmp_path / 'align').is_dir()
     assert (tmp_path / 'reference').is_dir()
     assert (tmp_path / 'jhat').is_dir()
+    assert (tmp_path / 'catalogs').is_dir()
+    assert not (tmp_path / 'align').exists()
     # No extra object subdirectory under the reduction root
     assert not (tmp_path / 'm92').exists()
 
@@ -207,6 +208,8 @@ def test_resolve_align_instruments_all_and_nircam():
         'ACS',
         'WFC3',
         'WFPC2',
+        'VIS',
+        'NISP',
     ]
     assert align_script.resolve_align_instruments(['hst']) == [
         'ACS',

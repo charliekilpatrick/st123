@@ -428,6 +428,60 @@ def classify_image_kind(image: InstrumentDataModel | PathLike) -> str:
     raise ValueError(f'Cannot classify DOLPHOT image kind for {path}')
 
 
+def _is_readout_science_hdu(hdu) -> bool:
+    """True for a science image chip, not ERR/DQ/RMS or a Euclid ``*.DQ``."""
+    name = str(getattr(hdu, 'name', '') or '').upper()
+    if not (name == 'SCI' or name.endswith('.SCI') or name.endswith('_SCI')):
+        return False
+    data = getattr(hdu, 'data', None)
+    if data is not None and getattr(data, 'ndim', 0) >= 2:
+        shape = data.shape[-2:]
+        return int(shape[0]) > 1 and int(shape[1]) > 1
+    header = getattr(hdu, 'header', None)
+    if header is None:
+        return False
+    try:
+        naxis = int(header.get('NAXIS') or 0)
+        n1 = int(header.get('NAXIS1') or 0)
+        n2 = int(header.get('NAXIS2') or 0)
+    except (TypeError, ValueError):
+        return False
+    return naxis >= 2 and n1 > 1 and n2 > 1
+
+
+def _chip_wcs_polygon(hdu, hdul):
+    """Celestial footprint of one readout, or None when the WCS is not sky."""
+    import warnings
+
+    from astropy.wcs import FITSFixedWarning, WCS
+    from shapely.geometry import Polygon
+
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', FITSFixedWarning)
+            try:
+                wcs = WCS(hdu.header, fobj=hdul, naxis=2, relax=True)
+            except Exception:
+                wcs = WCS(hdu.header, naxis=2, relax=True)
+    except Exception:
+        return None
+    if not bool(getattr(wcs, 'has_celestial', False)):
+        return None
+    try:
+        corners = np.asarray(wcs.calc_footprint(center=False), dtype=float)
+    except Exception:
+        return None
+    if corners.shape[0] < 3 or not np.all(np.isfinite(corners)):
+        return None
+    try:
+        polygon = Polygon(corners)
+    except Exception:
+        return None
+    if polygon.is_empty or float(polygon.area) <= 0.0:
+        return None
+    return polygon
+
+
 class InstrumentDataModel:
     """
     Path-centric science FITS handle.
@@ -699,6 +753,10 @@ class InstrumentDataModel:
             '.sky.fits'
         )
 
+    def is_imaging(self) -> bool:
+        """True for imaging products (False for grism / prism spectroscopy)."""
+        return True
+
     def is_good_exposure(self, *, missing_ok: bool = True) -> bool:
         """Exposure-quality gate. Default: accept (JWST has no ``EXPFLAG``)."""
         return True
@@ -755,6 +813,60 @@ class InstrumentDataModel:
         if sanitize:
             self.sanitize()
         return fits.open(self.path, mode=mode, memmap=memmap)
+
+    def ensure_pixel_detections(
+        self,
+        *,
+        nsig: float = 4.0,
+        fwhm: float = 2.5,
+        zero_mask: bool = True,
+    ) -> dict[str, Any]:
+        """
+        Permanent DAOStarFinder pixel cache on this FITS product.
+
+        Writes a param-keyed ``ST123D*`` BinTable once; later calls only
+        read. Shared by HST / JWST / Euclid align paths.
+        """
+        from st123.datamodels.detection_cache import ensure_pixel_detections
+
+        return ensure_pixel_detections(
+            self.path, nsig=nsig, fwhm=fwhm, zero_mask=zero_mask
+        )
+
+    def sky_detections(
+        self,
+        *,
+        nbright: int = 400,
+        nsig: float = 4.0,
+        fwhm: float = 2.5,
+        zero_mask: bool = True,
+        sci_order: int | None = None,
+    ):
+        """SkyCoord from the permanent detection cache (current SCI WCS)."""
+        from st123.datamodels.detection_cache import skycoord_from_cache
+
+        return skycoord_from_cache(
+            self.path,
+            nbright=nbright,
+            nsig=nsig,
+            fwhm=fwhm,
+            zero_mask=zero_mask,
+            sci_order=sci_order,
+        )
+
+    def has_pixel_detections(
+        self,
+        *,
+        nsig: float = 4.0,
+        fwhm: float = 2.5,
+        zero_mask: bool = True,
+    ) -> bool:
+        """True when a matching permanent detection extension exists."""
+        from st123.datamodels.detection_cache import has_pixel_detections
+
+        return has_pixel_detections(
+            self.path, nsig=nsig, fwhm=fwhm, zero_mask=zero_mask
+        )
 
     def header(self, ext: int | str = 0) -> fits.Header:
         """Copy of the header at *ext* (sanitize runs on open)."""
@@ -1145,20 +1257,70 @@ class InstrumentDataModel:
         with self.open() as hdul:
             return self._sci_hdu(hdul).header.copy()
 
-    def sky_polygon(self):
-        """Shapely sky polygon from ``S_REGION``, else the SCI WCS footprint."""
-        from shapely.geometry import Polygon
+    def readout_chips(self) -> list[dict[str, Any]]:
+        """
+        One record per science chip that was actually read out.
+
+        HST/JWST/Euclid overlap uses these footprints, not ``S_REGION``.
+        A MEF contributes every science image: four WFPC2 chips, both
+        ACS/WFC chips, each Euclid ``DET*.SCI`` quadrant. A WFC3/UVIS
+        subarray is only the window in that SCI array. The polygon is the
+        celestial WCS of that array. ``S_REGION`` is used only when the
+        extension has no celestial WCS.
+        """
         from st123.stages.download.mast import parse_s_region
 
-        region = self.s_region
-        if region:
-            return parse_s_region(region)
-        try:
-            wcs = self.sci_wcs()
-            corners = np.asarray(wcs.calc_footprint(center=False), dtype=float)
-        except Exception as exc:
-            raise KeyError(f'No SCI / S_REGION in {self.path}') from exc
-        return Polygon(corners)
+        chips: list[dict[str, Any]] = []
+        with self.open() as hdul:
+            for index, hdu in enumerate(hdul):
+                if not _is_readout_science_hdu(hdu):
+                    continue
+                header = hdu.header
+                polygon = _chip_wcs_polygon(hdu, hdul)
+                if polygon is None:
+                    region = header.get('S_REGION')
+                    if region:
+                        try:
+                            polygon = parse_s_region(str(region))
+                        except Exception:
+                            polygon = None
+                if polygon is None:
+                    continue
+                data = getattr(hdu, 'data', None)
+                if data is not None and getattr(data, 'ndim', 0) >= 2:
+                    shape = tuple(int(n) for n in data.shape[-2:])
+                else:
+                    shape = (
+                        int(header.get('NAXIS2') or 0),
+                        int(header.get('NAXIS1') or 0),
+                    )
+                chips.append(
+                    {
+                        'index': index,
+                        'extname': str(getattr(hdu, 'name', '') or ''),
+                        'extver': header.get('EXTVER'),
+                        'ccdchip': header.get('CCDCHIP'),
+                        'detector': header.get('DETECTOR'),
+                        'shape': shape,
+                        'polygon': polygon,
+                    }
+                )
+        return chips
+
+    def sky_polygon(self):
+        """
+        Sky coverage of every readout chip.
+
+        The union of :meth:`readout_chips` polygons. Disjoint chips (WFPC2,
+        ACS/WFC) stay a MultiPolygon so the gaps between chips are not
+        treated as detector area.
+        """
+        from shapely.ops import unary_union
+
+        polys = [chip['polygon'] for chip in self.readout_chips()]
+        if not polys:
+            raise KeyError(f'No readout chip footprint in {self.path}')
+        return unary_union(polys)
 
     def distortion_keywords(self) -> dict[str, Any]:
         """SIP orders and HST lookup-table filenames from science / primary headers."""
@@ -1409,22 +1571,59 @@ def filter_paths_for_stage(
     require_expflag: bool = True,
     max_internal_arcsec: float | None = None,
     max_abs_arcsec: float | None = None,
+    apply_wfc3_ir: bool = True,
 ) -> list[Path]:
-    """Filter HST EXPFLAG / residual rejects; JWST and non-science names stay kept."""
-    from st123.datamodels.hst.hst import filter_good_hst_frames, log_rejected_hst_frames
+    """
+    Shared imaging ingest gate used by link/align/mosaic/dolphot.
 
-    kept, rejected = filter_good_hst_frames(
-        list(paths),
+    HST paths go through :func:`st123.datamodels.hst.filter_hst_imaging_for_stage`
+    (EXPFLAG + grism/prism + WFC3/IR). Non-HST paths are kept when
+    :meth:`InstrumentDataModel.is_imaging` is True.
+    """
+    from st123.datamodels.hst.hst import (
+        filter_hst_imaging_for_stage,
+        is_hst_science_path,
+    )
+
+    resolved = [path_of(p) for p in paths]
+    hst_paths = [p for p in resolved if is_hst_science_path(p)]
+    other_paths = [p for p in resolved if not is_hst_science_path(p)]
+
+    kept_hst, _dropped = filter_hst_imaging_for_stage(
+        hst_paths,
+        stage=stage,
         require_expflag=require_expflag,
         max_internal_arcsec=max_internal_arcsec,
         max_abs_arcsec=max_abs_arcsec,
+        apply_wfc3_ir=apply_wfc3_ir,
+        log=True,
     )
-    if rejected:
-        log_rejected_hst_frames(rejected, stage=stage)
+
+    kept_other: list[Path] = []
+    n_non_imaging = 0
+    for path in other_paths:
+        model = as_datamodel(path)
+        try:
+            imaging = bool(model.is_imaging())
+        except Exception:
+            imaging = True
+        if imaging:
+            kept_other.append(path)
+        else:
+            n_non_imaging += 1
+            logger.warning(
+                '%s: skip non-imaging %s',
+                stage,
+                path.name,
+            )
+    if n_non_imaging:
         logger.warning(
-            '%s: dropped %d bad HST frame(s); %d remain',
+            '%s: dropped %d non-imaging non-HST frame(s); %d remain',
             stage,
-            len(rejected),
-            len(kept),
+            n_non_imaging,
+            len(kept_hst) + len(kept_other),
         )
-    return kept
+    # Preserve input order.
+    keep_set = {str(p.resolve()) for p in kept_hst}
+    keep_set.update(str(p.resolve()) for p in kept_other)
+    return [p for p in resolved if str(p.resolve()) in keep_set]

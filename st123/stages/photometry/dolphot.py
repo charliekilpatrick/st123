@@ -20,6 +20,9 @@ from typing import Callable, Iterable, Mapping, MutableMapping, Optional, Sequen
 from astropy.io import fits
 from st123.datamodels import (
     ACSDataModel,
+    EuclidDataModel,
+    EuclidNIRDataModel,
+    EuclidVISDataModel,
     HSTDataModel,
     JWSTDataModel,
     MIRIDataModel,
@@ -1074,10 +1077,11 @@ def discover_mosaic_phot_jobs(
     """
     Find mosaic boxes under ``<reduction>/reference/`` for DOLPHOT prep.
 
-    Prefers ``dolphot_frames.txt`` manifests. If a coadd exists without a
-    manifest, pairs it with JHAT frames under ``jhat_jwst/``, ``jhat_hst/``,
-    or legacy ``jhat/``. Discovers JWST ``*_i2d.fits`` and HST ``*_drc.fits`` /
-    ``*_drz.fits`` coadds under the shared ``group_*/ref_*`` layout.
+    Prefers ``box.json`` ledgers (then legacy ``dolphot_frames.txt``). If a
+    coadd exists without either, pairs it with JHAT frames under
+    ``jhat_jwst/``, ``jhat_hst/``, or legacy ``jhat/``. Discovers JWST
+    ``*_i2d.fits`` and HST ``*_drc.fits`` / ``*_drz.fits`` coadds under the
+    shared ``group_*/ref_*`` layout.
 
     Parameters
     ----------
@@ -1112,12 +1116,12 @@ def discover_mosaic_phot_jobs(
     inst = (instrument or '').lower() or None
 
     def _collect_jhat(inst_name: str | None) -> list[Path]:
-        # Prefer jhat_hst / jhat_jwst; legacy ``jhat`` is often a symlink to
-        # one of those and must not double-count the same MEFs.
+        # Prefer jhat_hst / jhat; legacy jhat_jwst still accepted. Dedupes
+        # symlink twins so the same MEF is not counted twice.
         jhat_dirs = [
-            root / 'jhat_jwst',
-            root / 'jhat_hst',
             root / 'jhat',
+            root / 'jhat_hst',
+            root / 'jhat_jwst',
         ]
         found: list[Path] = []
         for jd in jhat_dirs:
@@ -1133,6 +1137,99 @@ def discover_mosaic_phot_jobs(
         if inst_name is not None:
             found = filter_frames_for_instrument(found, inst_name)
         return found
+
+    from st123.stages.mosaic.box_ledger import (
+        discover_box_ledger_paths,
+        parse_dolphot_from_ledger,
+        read_box_ledger,
+    )
+
+    def _recover_nircam_frames(box_dir: Path, ledger: dict | None) -> list[Path]:
+        seen: set[Path] = set()
+        recovered: list[Path] = []
+        if ledger:
+            dolphot = ledger.get('dolphot') or {}
+            by_filter = dolphot.get('by_filter') or {}
+            for entry in by_filter.values():
+                if not isinstance(entry, dict):
+                    continue
+                for p in filter_frames_for_instrument(
+                    entry.get('frames') or [], 'nircam'
+                ):
+                    key = p.resolve()
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    recovered.append(p)
+            if recovered:
+                return recovered
+        for tagged in sorted(box_dir.glob('dolphot_frames*.txt')):
+            try:
+                _r, tagged_frames, _g, _b = parse_dolphot_frame_list(tagged)
+            except Exception:
+                continue
+            for p in filter_frames_for_instrument(tagged_frames, 'nircam'):
+                key = p.resolve()
+                if key in seen:
+                    continue
+                seen.add(key)
+                recovered.append(p)
+        return recovered
+
+    ledger_paths = discover_box_ledger_paths(ref_root)
+    if ledger_paths:
+        for ledger_path in ledger_paths:
+            box_dir = ledger_path.parent
+            ledger = read_box_ledger(box_dir)
+            if not ledger:
+                continue
+            try:
+                refimage, frames, group, box = parse_dolphot_from_ledger(
+                    ledger, outdir=box_dir
+                )
+            except ValueError as exc:
+                logger.warning('Skipping box %s: %s', box_dir, exc)
+                continue
+            if inst == 'nircam':
+                try:
+                    refimage = resolve_nircam_coadd_ref(
+                        box_dir, ref_filter, fallback=None
+                    )
+                except FileNotFoundError as exc:
+                    logger.warning('Skipping box %s: %s', box_dir, exc)
+                    continue
+            else:
+                try:
+                    refimage = resolve_coadd_ref(
+                        box_dir,
+                        ref_filter,
+                        fallback=refimage,
+                    )
+                except FileNotFoundError as exc:
+                    logger.warning('Skipping box %s: %s', box_dir, exc)
+                    continue
+            if inst is not None:
+                frames = filter_frames_for_instrument(frames, inst)
+            if not frames and inst == 'nircam':
+                frames = _recover_nircam_frames(box_dir, ledger)
+            if not frames:
+                logger.warning(
+                    'No %s frames in %s; skipping box',
+                    instrument or 'science',
+                    ledger_path,
+                )
+                continue
+            jobs.append(
+                MosaicPhotJob(
+                    group=group,
+                    box=box,
+                    refimage=refimage,
+                    frames=tuple(frames),
+                    phot_outdir=out_root / f'{outdir_prefix}_{group}_{box}',
+                    frame_list=ledger_path,
+                )
+            )
+        return jobs
 
     manifests = sorted(ref_root.glob('group_*/ref_*/' + _FRAME_LIST_NAME))
     if manifests:
@@ -1162,22 +1259,7 @@ def discover_mosaic_phot_jobs(
             if not frames and inst == 'nircam':
                 # Shared dolphot_frames.txt may be HST-only after remosaic;
                 # recover NIRCam paths from any tagged lists in this box.
-                seen: set[Path] = set()
-                recovered: list[Path] = []
-                for tagged in sorted(box_dir.glob('dolphot_frames*.txt')):
-                    try:
-                        _r, tagged_frames, _g, _b = parse_dolphot_frame_list(
-                            tagged
-                        )
-                    except Exception:
-                        continue
-                    for p in filter_frames_for_instrument(tagged_frames, 'nircam'):
-                        key = p.resolve()
-                        if key in seen:
-                            continue
-                        seen.add(key)
-                        recovered.append(p)
-                frames = recovered
+                frames = _recover_nircam_frames(box_dir, None)
             if not frames:
                 logger.warning(
                     'No %s frames in %s; skipping box',
@@ -1284,22 +1366,32 @@ def prepare_mosaic_phot_job(
     pathlib.Path
         Path to the written ``dolphot.param`` file.
     """
+    from st123.datamodels.instrument import filter_paths_for_stage
+
     inst = instrument.lower()
+    frames = filter_paths_for_stage(
+        list(job.frames), stage=f'mosaic-phot:{inst}'
+    )
+    if not frames:
+        raise ValueError(
+            f'prepare_mosaic_phot_job: no imaging frames remain after ingest '
+            f'gate for {job.phot_outdir}'
+        )
     global_params = MIRIDataModel.DOLPHOT_BASE_PARAMS if inst == 'miri' else None
     phot_out = f'{job.phot_outdir.name}.phot'
     param = setup_paramfile(
         job.phot_outdir,
         job.refimage,
-        list(job.frames),
+        frames,
         copy_files=copy_files,
         global_params=global_params,
         phot_out=phot_out,
     )
     if copy_files:
         work = [job.phot_outdir / Path(job.refimage).name]
-        work.extend(job.phot_outdir / Path(p).name for p in job.frames)
+        work.extend(job.phot_outdir / Path(p).name for p in frames)
     else:
-        work = [Path(job.refimage), *[Path(p) for p in job.frames]]
+        work = [Path(job.refimage), *[Path(p) for p in frames]]
     prepare_frames(
         work,
         instrument=inst,
@@ -1380,6 +1472,10 @@ def per_image_params(kind: str) -> Mapping[str, str]:
         return WFC3IRDataModel.DOLPHOT_IMAGE_PARAMS
     if kind == 'wfpc2':
         return WFPC2DataModel.DOLPHOT_IMAGE_PARAMS
+    if kind == 'vis':
+        return EuclidVISDataModel.DOLPHOT_IMAGE_PARAMS
+    if kind == 'nisp':
+        return EuclidNIRDataModel.DOLPHOT_IMAGE_PARAMS
     raise ValueError(f'Unknown image kind: {kind}')
 
 
@@ -1603,6 +1699,8 @@ def calc_sky(
         defaults = WFC3UVISDataModel.CALCSKY_PARAMS
     elif inst == 'wfpc2':
         defaults = WFPC2DataModel.CALCSKY_PARAMS
+    elif inst in ('euclid', 'vis', 'nisp'):
+        defaults = EuclidDataModel.CALCSKY_PARAMS
     else:
         defaults = NIRCamDataModel.CALCSKY_PARAMS
     rin = defaults['rin'] if rin is None else rin
@@ -1963,6 +2061,20 @@ def prepare_frames(
     """
     inst = instrument.lower()
     workers = max(1, int(ncores or 1))
+    # JWST: shared ingest drops grism/prism via is_imaging. HST chips are
+    # already gated in prepare_hst_frames (MEF-level WFC3/IR); do not re-run
+    # that floor on split .chipN products here.
+    if inst in _JWST_INSTRUMENTS:
+        from st123.datamodels.instrument import filter_paths_for_stage
+
+        files = filter_paths_for_stage(
+            files, stage=f'prepare-frames:{inst}'
+        )
+        if not files:
+            logger.warning(
+                'prepare_frames: no imaging frames remain after ingest gate'
+            )
+            return
     if not skip_mask:
         if inst == 'miri':
             apply_mirimask(files, dolphot_bin=dolphot_bin, ncores=workers)
@@ -2049,28 +2161,19 @@ def prepare_hst_frames(
 
     out = Path(outdir)
     out.mkdir(parents=True, exist_ok=True)
-    from st123.datamodels.hst import (
-        filter_paths_for_stage,
-        filter_unusable_wfc3_ir_frames,
-    )
+    from st123.datamodels.hst import filter_paths_for_stage
 
+    # Shared ingest: EXPFLAG + grism/prism + WFC3/IR.
     src_files = filter_paths_for_stage(
         [Path(p) for p in files],
         stage='dolphot-prep',
     )
     src_files = _dedupe_paths_by_resolve(src_files)
     src_files = _drop_tiny_hst_subarrays(src_files)
-    src_files, ir_dropped = filter_unusable_wfc3_ir_frames(src_files)
-    if ir_dropped:
-        logger.warning(
-            'dolphot-prep: dropped %d unusable WFC3/IR frame(s); %d remain',
-            len(ir_dropped),
-            len(src_files),
-        )
     if not src_files:
         raise ValueError(
             'prepare_hst_frames: no science frames remain after '
-            'EXPFLAG / WFC3-IR quality filtering'
+            'imaging quality filtering'
         )
     if refimage is None:
         raise ValueError(
@@ -2949,3 +3052,7 @@ def dolphot_command(
             f'nohup {run} > dolphot.out 2> dolphot.err < /dev/null &'
         )
     return f'cd {out} && {run}'
+
+
+# Public Euclid entry point lives in euclid_dolphot (lazy helper imports).
+from st123.stages.photometry.euclid_dolphot import prepare_euclid_frames  # noqa: E402,F401

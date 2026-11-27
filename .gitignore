@@ -98,6 +98,9 @@ Thumbs.db
 # Local analysis / scratch scripts (not part of the package).
 examples/
 
+# Local agent planning notes (keep on disk only; never push).
+agentic_planning/
+
 
 # -----------------------------------------------------------------------------
 # Secrets / local env (never commit credentials)

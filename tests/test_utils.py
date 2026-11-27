@@ -301,6 +301,7 @@ def test_input_list_builds_obstable(tmp_path: Path):
     assert len(obstable) == 2
     assert 'visit' in obstable.colnames
     assert 'group' in obstable.colnames
+    assert set(obstable['group']) == {0}
     assert set(obstable['filter']) == {'f150w', 'f200w'}
 
     from st123.datamodels import as_datamodel
@@ -308,6 +309,44 @@ def test_input_list_builds_obstable(tmp_path: Path):
     again = helpers.input_list([as_datamodel(a), as_datamodel(b)])
     assert len(again) == 2
     assert set(again['filter']) == {'f150w', 'f200w'}
+
+
+def test_assign_footprint_groups_requires_ten_percent():
+    """Join clusters only when the smaller footprint overlaps by >= 10%."""
+    from shapely.geometry import box
+
+    same = box(0, 0, 10, 10)
+    assert helpers.assign_footprint_groups([same, same]) == [0, 0]
+
+    # 1.9% of the smaller footprint (sn2017bzb ACS vs WFC3) stays split.
+    low = box(9.81, 0, 19.81, 10)
+    assert helpers.footprint_overlap_fraction(same, low) == pytest.approx(0.019)
+    assert helpers.assign_footprint_groups([same, low]) == [0, 1]
+
+    # 9% stays split (sn2017bzb WFPC2 u6eaa3 vs u29r31 is 9.1%).
+    nine = box(9.1, 0, 19.1, 10)
+    assert helpers.footprint_overlap_fraction(same, nine) == pytest.approx(0.09)
+    assert helpers.assign_footprint_groups([same, nine]) == [0, 1]
+
+    half = box(5, 0, 15, 10)
+    assert helpers.assign_footprint_groups([same, half]) == [0, 0]
+
+    # 16% of the smaller frame but only 7% of the larger one stays split.
+    # sn2017bzb: a WFPC2 corner covers ~7% of the ACS frame.
+    corner = box(9.3, 0, 11.3, 10)
+    assert helpers.footprint_overlap_fraction(same, corner) == pytest.approx(0.35)
+    assert helpers.footprint_mutual_overlap_fraction(same, corner) == pytest.approx(0.07)
+    assert helpers.assign_footprint_groups([same, corner]) == [0, 1]
+
+    # Chain: the third frame misses the seed but overlaps the bridge by 30%.
+    bridge = box(12, 0, 22, 10)
+    assert helpers.footprint_overlap_fraction(same, bridge) == 0.0
+    assert helpers.footprint_overlap_fraction(half, bridge) == pytest.approx(0.30)
+    assert helpers.assign_footprint_groups([same, half, bridge]) == [0, 0, 0]
+
+    far = box(100, 100, 110, 110)
+    groups = helpers.assign_footprint_groups([same, far, low])
+    assert len(set(groups)) == 3
 
 
 def test_package_reexports():

@@ -50,6 +50,19 @@ WFC3_IR_MIN_NEXTEND = 5
 WFC3_IR_MIN_EXPTIME_SEC = 10.0
 WFC3_IR_MIN_EXPTIME_FRAC = 0.05
 
+# Slitless spectroscopy: skip for imaging-only align / mosaic / dolphot.
+# Aperture tokens (GRISM1024, IR-GRISM512, UVIS-GRISM, PRISM, ...).
+# Optical-element names for ACS G800L, WFC3/UVIS G280, WFC3/IR G102/G141.
+HST_SPECTROSCOPIC_FILTERS = frozenset(
+    {
+        'G102',
+        'G141',
+        'G280',
+        'G800L',
+        'PRISM',
+    }
+)
+
 __all__ = [
     'DEFAULT_MAX_ABS_ARCSEC',
     'DEFAULT_MAX_INTERNAL_ARCSEC',
@@ -57,14 +70,21 @@ __all__ = [
     'HSTDataModel',
     'HST_SCIENCE_SUFFIXES',
     'HST_CALIBRATION_NAME_MARKERS',
+    'HST_SPECTROSCOPIC_FILTERS',
     'WFC3_IR_MIN_EXPTIME_FRAC',
     'WFC3_IR_MIN_EXPTIME_SEC',
     'WFC3_IR_MIN_NEXTEND',
     'filter_good_hst_frames',
+    'filter_hst_imaging_for_stage',
+    'filter_non_imaging_hst_frames',
     'filter_unusable_wfc3_ir_frames',
+    'hst_non_imaging_reason',
     'is_good_hst_alignment',
     'is_good_hst_expflag',
+    'is_hst_imaging_frame',
     'is_hst_science_path',
+    'is_hst_spectroscopic_aperture',
+    'is_hst_spectroscopic_filter',
     'is_rejected_coadd',
     'is_usable_hst_coadd',
     'is_usable_wfc3_ir_flt',
@@ -73,9 +93,13 @@ __all__ = [
     'prune_bad_hst_expflag',
     'rank_hst_coadd',
     'read_expflag',
+    'hst_lookup_tables_resolvable',
     'restore_hst_identity_cards',
+    'restore_hst_lookup_tables',
     'wfc3_ir_unusable_reason',
 ]
+
+_LOOKUP_TABLE_NAMES = frozenset({'D2IMARR', 'WCSDVARR'})
 
 
 # Cards DOLPHOT mask tools and drizzle need on the primary header after JHAT.
@@ -208,6 +232,139 @@ def restore_hst_identity_cards(
     if applied:
         logger.info('Restored HST identity cards on %s: %s', dest.name, applied)
     return applied
+
+
+def _required_lookup_extvers(hdul) -> dict[str, set[int]]:
+    """EXTVERs referenced by SCI ``D2IM*.EXTVER`` / ``DP*.EXTVER`` cards."""
+    req: dict[str, set[int]] = {'D2IMARR': set(), 'WCSDVARR': set()}
+    for hdu in hdul:
+        if getattr(hdu, 'name', None) != 'SCI':
+            continue
+        hdr = hdu.header
+        for key in hdr:
+            if not key.endswith('.EXTVER'):
+                continue
+            try:
+                ver = int(float(hdr[key]))
+            except (TypeError, ValueError):
+                continue
+            if key.startswith('D2IM'):
+                req['D2IMARR'].add(ver)
+            elif key.startswith('DP'):
+                req['WCSDVARR'].add(ver)
+    return req
+
+
+def _present_lookup_extvers(hdul) -> dict[str, set[int]]:
+    """Integer EXTVERs present for ``D2IMARR`` / ``WCSDVARR`` (skip missing)."""
+    out: dict[str, set[int]] = {'D2IMARR': set(), 'WCSDVARR': set()}
+    for hdu in hdul:
+        name = getattr(hdu, 'name', None)
+        if name not in _LOOKUP_TABLE_NAMES:
+            continue
+        ver = hdu.header.get('EXTVER')
+        if ver is None:
+            continue
+        try:
+            out[name].add(int(float(ver)))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def hst_lookup_tables_resolvable(hdul) -> bool:
+    """True when every SCI-referenced D2IM/WCSDVARR EXTVER exists on *hdul*."""
+    present = _present_lookup_extvers(hdul)
+    for name, vers in _required_lookup_extvers(hdul).items():
+        if vers - present.get(name, set()):
+            return False
+    return True
+
+
+def restore_hst_lookup_tables(
+    path: PathLike,
+    source: PathLike,
+) -> int:
+    """
+    Restore ``D2IMARR`` / ``WCSDVARR`` HDUs from *source* when *path* is broken.
+
+    Some JHAT writes collapse distortion lookup tables into a single EXTVER-less
+    HDU while SCI headers still point at EXTVER 1..4. ``astropy.wcs.WCS(...,
+    fobj=hdul)`` then raises ``KeyError: Extension ('D2IMARR', 3.0) not found``
+    and visit harmonize fails. Copying the calibrated raw's lookup tables
+    restores a resolvable MEF without changing SCI CRVAL/CD.
+    """
+    import numpy as np
+    from astropy.io import fits
+
+    dest = Path(path).expanduser().resolve()
+    src = Path(source).expanduser().resolve()
+    if not dest.is_file() or not src.is_file():
+        return 0
+
+    with as_datamodel(dest).open(memmap=True) as dest_hdul:
+        if hst_lookup_tables_resolvable(dest_hdul):
+            return 0
+        needed = _required_lookup_extvers(dest_hdul)
+
+    with as_datamodel(src).open(memmap=True) as src_hdul:
+        snaps: list = []
+        for hdu in src_hdul:
+            name = getattr(hdu, 'name', None)
+            if name not in _LOOKUP_TABLE_NAMES:
+                continue
+            snaps.append(
+                fits.ImageHDU(
+                    data=(
+                        None
+                        if hdu.data is None
+                        else np.array(hdu.data, copy=True)
+                    ),
+                    header=hdu.header.copy(),
+                    name=name,
+                )
+            )
+        if not snaps:
+            # Dest references tables but source has none -- cannot repair.
+            if any(needed.values()):
+                logger.warning(
+                    'Cannot restore lookup tables for %s: source %s has none',
+                    dest.name,
+                    src.name,
+                )
+            return 0
+
+    with as_datamodel(dest).open(mode='update', memmap=False, sanitize=False) as hdul:
+        idxs = [
+            i
+            for i, hdu in enumerate(hdul)
+            if getattr(hdu, 'name', None) in _LOOKUP_TABLE_NAMES
+        ]
+        for i in reversed(idxs):
+            del hdul[i]
+        for snap in snaps:
+            hdul.append(snap.copy())
+        hdul[0].header['ST123D2I'] = (
+            True,
+            'st123: restored D2IMARR/WCSDVARR from raw source',
+        )
+        hdul.flush()
+        ok = hst_lookup_tables_resolvable(hdul)
+
+    if ok:
+        logger.info(
+            'Restored %d lookup-table HDU(s) on %s from %s',
+            len(snaps),
+            dest.name,
+            src.name,
+        )
+        return len(snaps)
+    logger.warning(
+        'Lookup-table restore on %s from %s still unresolved',
+        dest.name,
+        src.name,
+    )
+    return 0
 
 
 def _float_keyword_arcsec(model: InstrumentDataModel, key: str) -> float | None:
@@ -419,6 +576,12 @@ class HSTDataModel(InstrumentDataModel):
             return bool(missing_ok)
         return flag in GOOD_HST_EXPFLAGS
 
+    def is_imaging(self) -> bool:
+        """False for grism / prism apertures or spectroscopic optical elements."""
+        if not self.matches_science_filename(self.path):
+            return True
+        return hst_non_imaging_reason(self.path) is None
+
     def is_good_alignment(
         self,
         *,
@@ -525,6 +688,215 @@ def filter_good_hst_frames(
             continue
         kept.append(p)
     return kept, rejected
+
+
+def is_hst_spectroscopic_aperture(aperture: object) -> bool:
+    """True when *aperture* names a grism / prism (any HST instrument)."""
+    text = str(aperture or '').strip().upper()
+    if not text:
+        return False
+    # Tokens: GRISM1024, IR-GRISM512, UVIS-GRISM, WFCENTER-PRISM, PRISM, ...
+    for token in re.split(r'[^A-Z0-9]+', text):
+        if not token:
+            continue
+        if token.startswith('GRISM') or token.startswith('PRISM'):
+            return True
+    return False
+
+
+def is_hst_spectroscopic_filter(name: object) -> bool:
+    """True for ACS/WFC3 slitless-spectroscopy optical elements."""
+    text = str(name or '').strip().upper()
+    if not text:
+        return False
+    if text in HST_SPECTROSCOPIC_FILTERS:
+        return True
+    # Defensive: G### / G###L style grism names not in the frozenset yet.
+    if re.fullmatch(r'G\d{2,4}[A-Z]?', text):
+        return True
+    return False
+
+
+def _hst_header_filter_tokens(hdr) -> list[str]:
+    """Collect optical-element name tokens from a primary / SCI header."""
+    out: list[str] = []
+    for key in (
+        'FILTER',
+        'FILTER1',
+        'FILTER2',
+        'FILTNAM1',
+        'FILTNAM2',
+        'OPT_ELEM',
+    ):
+        raw = hdr.get(key)
+        if raw is None:
+            continue
+        text = str(raw).strip().upper()
+        if not text or text in {'CLEAR', 'CLEAR1', 'CLEAR2', 'NONE', 'N/A'}:
+            continue
+        # Numeric WFPC2 FILTER1 codes are not element names.
+        try:
+            float(text)
+            continue
+        except ValueError:
+            pass
+        out.append(text)
+    phot = str(hdr.get('PHOTMODE') or '').upper()
+    if phot:
+        for match in re.finditer(r'\b(G\d{2,4}[A-Z]?|PRISM)\b', phot):
+            out.append(match.group(1))
+    return out
+
+
+def hst_non_imaging_reason(path: PathLike) -> str | None:
+    """
+    Return a reason when *path* is slitless spectroscopy, else ``None``.
+
+    Imaging-only stages skip:
+    - any ``APERTURE`` containing a ``GRISM*`` / ``PRISM*`` token (including
+      short direct companions taken through ``GRISM1024``), and
+    - frames whose optical element is a grism / prism (``G102``, ``G141``,
+      ``G280``, ``G800L``, ...), even on an imaging aperture.
+
+    Non-HST science products always return ``None``.
+    """
+    p = path_of(path)
+    if not is_hst_science_path(p):
+        return None
+    try:
+        with as_datamodel(p).open(memmap=True, sanitize=False) as hdul:
+            hdr0 = hdul[0].header
+            aper = str(hdr0.get('APERTURE') or '').strip()
+            if is_hst_spectroscopic_aperture(aper):
+                return f'APERTURE={aper or "UNKNOWN"} (grism/prism)'
+            obstype = str(hdr0.get('OBSTYPE') or '').strip().upper()
+            if obstype in {'SPECTROSCOPIC', 'SPECTRUM', 'GRISM', 'PRISM'}:
+                return f'OBSTYPE={obstype}'
+            tokens = _hst_header_filter_tokens(hdr0)
+            if 'SCI' in hdul:
+                tokens.extend(_hst_header_filter_tokens(hdul['SCI'].header))
+            for tok in tokens:
+                if is_hst_spectroscopic_filter(tok):
+                    return f'FILTER={tok} (spectroscopic)'
+    except Exception as exc:
+        # Unreadable products are not treated as spectroscopy here.
+        logger.debug('hst_non_imaging_reason(%s): %s', p.name, exc)
+        return None
+    return None
+
+
+def is_hst_imaging_frame(path: PathLike) -> bool:
+    """True when *path* is acceptable imaging (or not an HST science product)."""
+    return hst_non_imaging_reason(path) is None
+
+
+def filter_non_imaging_hst_frames(
+    paths: Sequence[PathLike],
+) -> tuple[list[Path], list[tuple[Path, str]]]:
+    """
+    Drop HST grism / prism frames from *paths*.
+
+    Returns ``(kept, dropped)`` where *dropped* is ``(path, reason)`` pairs.
+    Non-HST paths are always kept.
+    """
+    kept: list[Path] = []
+    dropped: list[tuple[Path, str]] = []
+    for raw in paths:
+        p = path_of(raw)
+        reason = hst_non_imaging_reason(p)
+        if reason is None:
+            kept.append(p)
+        else:
+            dropped.append((p, reason))
+    return kept, dropped
+
+
+def filter_hst_imaging_for_stage(
+    paths: Sequence[PathLike],
+    *,
+    stage: str,
+    require_expflag: bool = True,
+    missing_ok: bool = True,
+    max_internal_arcsec: float | None = None,
+    max_abs_arcsec: float | None = None,
+    apply_wfc3_ir: bool = True,
+    log: bool = True,
+) -> tuple[list[Path], list[dict]]:
+    """
+    Shared HST imaging ingest gate for download/link/align/mosaic/dolphot.
+
+    Applies, in order:
+    1. EXPFLAG / optional residual stamps
+    2. grism / prism apertures and spectroscopic filters
+    3. WFC3/IR MEF / EXPTIME usability (when *apply_wfc3_ir*)
+
+    Returns ``(kept, dropped)`` where each *dropped* record has ``path``,
+    ``reason``, and ``code`` (``REJECTED_EXPFLAG``, ``REJECTED_SPECTROSCOPY``,
+    or ``REJECTED_WFC3_IR``). Non-HST paths are always kept.
+    """
+    kept, exp_rejected = filter_good_hst_frames(
+        paths,
+        require_expflag=require_expflag,
+        missing_ok=missing_ok,
+        max_internal_arcsec=max_internal_arcsec,
+        max_abs_arcsec=max_abs_arcsec,
+    )
+    dropped: list[dict] = []
+    for bad in exp_rejected:
+        flag = read_expflag(bad) or 'UNKNOWN'
+        dropped.append(
+            {
+                'path': path_of(bad),
+                'reason': (
+                    f'EXPFLAG={flag}; excluded from imaging stages'
+                ),
+                'code': 'REJECTED_EXPFLAG',
+            }
+        )
+    if log and exp_rejected:
+        log_rejected_hst_frames(exp_rejected, stage=stage)
+        logger.warning(
+            '%s: dropped %d bad-EXPFLAG HST frame(s); %d remain',
+            stage,
+            len(exp_rejected),
+            len(kept),
+        )
+
+    kept, spec_dropped = filter_non_imaging_hst_frames(kept)
+    for bad, reason in spec_dropped:
+        dropped.append(
+            {
+                'path': path_of(bad),
+                'reason': f'non-imaging HST: {reason}',
+                'code': 'REJECTED_SPECTROSCOPY',
+            }
+        )
+    if log and spec_dropped:
+        logger.warning(
+            '%s: dropped %d HST spectroscopy frame(s); %d remain',
+            stage,
+            len(spec_dropped),
+            len(kept),
+        )
+
+    if apply_wfc3_ir:
+        kept, ir_dropped = filter_unusable_wfc3_ir_frames(kept)
+        for bad, reason in ir_dropped:
+            dropped.append(
+                {
+                    'path': path_of(bad),
+                    'reason': f'unusable WFC3/IR: {reason}',
+                    'code': 'REJECTED_WFC3_IR',
+                }
+            )
+        if log and ir_dropped:
+            logger.warning(
+                '%s: dropped %d unusable WFC3/IR frame(s); %d remain',
+                stage,
+                len(ir_dropped),
+                len(kept),
+            )
+    return kept, dropped
 
 
 def _looks_like_wfc3_ir_flt(path: Path) -> bool:

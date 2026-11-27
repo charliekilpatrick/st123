@@ -125,11 +125,14 @@ def test_promote_drizzle_products_leaves_static_mask(tmp_path: Path):
     (scratch / 'coadd_0_0_wfpc2_f336w_drz.fits').write_bytes(b'SCI')
     (scratch / 'coadd_0_0_wfpc2_800x800_1_staticMask.fits').write_bytes(b'MASK')
     (scratch / 'coadd_0_0_wfpc2_f336w_astrodrizzle.log').write_text('log')
+    (scratch / 'iep31hj0q_flc.driz_in.fits').write_bytes(b'IN')
     _promote_drizzle_products(scratch, dest)
     assert (dest / 'coadd_0_0_wfpc2_f336w_drz.fits').is_file()
-    assert (dest / 'coadd_0_0_wfpc2_f336w_astrodrizzle.log').is_file()
+    assert not (dest / 'coadd_0_0_wfpc2_f336w_astrodrizzle.log').exists()
+    assert not (dest / 'iep31hj0q_flc.driz_in.fits').exists()
     assert not (dest / 'coadd_0_0_wfpc2_800x800_1_staticMask.fits').exists()
     assert (scratch / 'coadd_0_0_wfpc2_800x800_1_staticMask.fits').is_file()
+    assert (scratch / 'coadd_0_0_wfpc2_f336w_astrodrizzle.log').is_file()
 
 
 def test_get_filter_prefers_filtnam1_over_numeric_filter1(tmp_path: Path):
@@ -925,6 +928,40 @@ def test_apply_sky_shift_preserves_d2imarr_extvers(tmp_path: Path):
         assert float(hdul['SCI', 1].header['CRVAL1']) == pytest.approx(
             150.0 + 1.0 / 3600.0
         )
+
+
+
+def test_restore_hst_lookup_tables_repairs_collapsed_d2im(tmp_path: Path):
+    from astropy.wcs import WCS
+
+    from st123.datamodels.hst import (
+        hst_lookup_tables_resolvable,
+        restore_hst_lookup_tables,
+    )
+
+    raw = _write_multi_ext_with_d2im(tmp_path / 'raw_flc.fits')
+    jhat = tmp_path / 'frame_jhat.fits'
+    import shutil
+    shutil.copy2(raw, jhat)
+    with fits.open(jhat, mode='update') as hdul:
+        idxs = [i for i, h in enumerate(hdul) if h.name == 'D2IMARR']
+        for i in reversed(idxs):
+            del hdul[i]
+        collapsed = fits.ImageHDU(
+            np.zeros((4, 4), dtype=np.float32),
+            name='D2IMARR',
+        )
+        hdul.append(collapsed)
+        hdul.flush()
+        assert hst_lookup_tables_resolvable(hdul) is False
+    n = restore_hst_lookup_tables(jhat, source=raw)
+    assert n == 4
+    with fits.open(jhat) as hdul:
+        assert hst_lookup_tables_resolvable(hdul) is True
+        vers = sorted(
+            int(h.header['EXTVER']) for h in hdul if h.name == 'D2IMARR'
+        )
+        assert vers == [1, 2, 3, 4]
 
 
 def test_apply_sky_shift_refuses_broken_d2imarr(tmp_path: Path):

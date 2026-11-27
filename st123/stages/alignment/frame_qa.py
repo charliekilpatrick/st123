@@ -25,10 +25,11 @@ FRAME_INTERNAL_TOL_ARCSEC = 0.050
 FRAME_SPARSE_TOL_ARCSEC = 0.080
 # Legacy L3 pairwise soft ceiling (warn, do not hard-fail mosaic).
 FRAME_L3_SOFT_TOL_ARCSEC = 0.120
-# Hard fail: residual this large is a wrong solution, not a 50-80 mas miss.
-# Crowded-galaxy catalog NN (NGC 337 F606W ~316 mas) is not this residual;
-# use trusted_abs_residual_arcsec (galaxy peak / xcorr) first.
-FRAME_CATASTROPHIC_TOL_ARCSEC = 0.200
+# Hard fail / reject: residual this large is a wrong lock, not phot-NN noise.
+# Crowded ACS vs L3 phot NN often lands ~150-350 mas with healthy n_cal
+# (NGC 337 / sn2020mmz); that is not catastrophic. Galaxy-peak / xcorr are
+# not trusted calibrators (rule 9) -- catalog (+ Gaia 2dhist) only.
+FRAME_CATASTROPHIC_TOL_ARCSEC = 0.500
 # Upper residual cap (arcsec) for mosaic "keep least-bad" rescue when every
 # frame in an (inst, filt) group would otherwise be dropped.
 FRAME_CATASTROPHIC_KEEP_CAP_ARCSEC = 0.500
@@ -150,51 +151,19 @@ def trusted_abs_residual_arcsec(
     quality: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
     """
-    Absolute residual to gate on, preferring a verified image lock.
+    Absolute residual to gate on -- catalog / dispersion only.
 
-    Crowded fields (NGC 337) yield catalog / Gaia NN residuals of several
-    arcseconds even after the galaxy nucleus is locked to the hub at
-    ~60-80 mas. A peak within ``FRAME_L3_IMAGE_OFFSET_TOL_ARCSEC`` or an
-    xcorr leftover within ``FRAME_CATASTROPHIC_TOL_ARCSEC`` with enough
-    inner pixels is the WCS quality, not the photometry NN.
+    Galaxy-peak and image-xcorr are not trusted (rule 9): blank / HUDF /
+    multi-peak hosts make morphology a false calibrator. Crowded phot NN
+    can still be noisy; catastrophic uses a 500 mas hard gate, not 50 mas.
     """
     q = quality or {}
-    peak = q.get('image_peak_arcsec')
-    if peak is not None and float(peak) <= float(FRAME_L3_IMAGE_OFFSET_TOL_ARCSEC):
-        return {
-            'residual_arcsec': float(peak),
-            'method': 'image_peak',
-            'n_calibrators': 1,
-        }
-    x_as = q.get('image_residual_arcsec')
-    n_inner = 0
-    xc = q.get('image_xcorr')
-    if isinstance(xc, Mapping):
-        try:
-            n_inner = int(xc.get('n_inner') or 0)
-        except (TypeError, ValueError):
-            n_inner = 0
-    if n_inner <= 0:
-        try:
-            n_inner = int(q.get('image_xcorr_n_inner') or 0)
-        except (TypeError, ValueError):
-            n_inner = 0
-    if (
-        x_as is not None
-        and n_inner >= int(FRAME_IMAGE_XCORR_MIN_INNER)
-        and float(x_as) <= float(FRAME_CATASTROPHIC_TOL_ARCSEC)
-    ):
-        return {
-            'residual_arcsec': float(x_as),
-            'method': 'image_xcorr',
-            'n_calibrators': 1,
-        }
-    disp = q.get('dispersion_mas')
     n_cal = q.get('n_calibrators')
     try:
         n_cal_i = int(n_cal) if n_cal is not None else None
     except (TypeError, ValueError):
         n_cal_i = None
+    disp = q.get('dispersion_mas')
     if disp is not None:
         try:
             return {
@@ -239,17 +208,19 @@ def is_catastrophic_alignment(
     peer_n_calibrators: int | None = None,
     gaia_residual_arcsec: float | None = None,
     n_gaia: int | None = None,
+    gaia_method: str | None = None,
     tol_arcsec: float | None = None,
 ) -> bool:
     """
     True when the solution is a wrong lock that must not be mosaicked.
 
     Catastrophic if the residual exceeds
-    :data:`FRAME_CATASTROPHIC_TOL_ARCSEC` (200 mas, overridable via
+    :data:`FRAME_CATASTROPHIC_TOL_ARCSEC` (500 mas, overridable via
     *tol_arcsec*), if the match count is a small fraction of healthy peers
     **and** the residual still exceeds the sparse 80 mas gate, or if a
-    healthy Gaia 2-D histogram residual exceeds the same hard gate
-    (pipeline WCS ~arcseconds off).
+    Gaia **2-D histogram** residual exceeds the same hard gate (pipeline
+    WCS ~arcseconds off). Crowded ``gaia_match`` NN residuals are ignored
+    -- they are not a coherent lock proof.
     """
     tol = (
         float(FRAME_CATASTROPHIC_TOL_ARCSEC)
@@ -263,8 +234,11 @@ def is_catastrophic_alignment(
         None if gaia_residual_arcsec is None else float(gaia_residual_arcsec)
     )
     n_g = int(n_gaia or 0)
+    method = str(gaia_method or '').lower()
+    gaia_is_2dhist = '2dhist' in method
     if (
-        gaia_res is not None
+        gaia_is_2dhist
+        and gaia_res is not None
         and gaia_res > tol
         and n_g >= int(FRAME_MIN_MATCH_HEALTHY)
     ):
@@ -372,11 +346,10 @@ def filter_catastrophic_jhat_frames(
         if flagged is False:
             kept.append(path)
             continue
-        trusted = trusted_abs_residual_arcsec(qual)
-        if str(trusted.get('method') or '') in ('image_peak', 'image_xcorr'):
-            kept.append(path)
-            continue
+        # Catalog residual only (rule 9). ST123CAT=True is an explicit reject;
+        # otherwise recompute from JWDISPD vs the catastrophic gate / peers.
         if flagged is not True:
+            trusted = trusted_abs_residual_arcsec(qual)
             res = trusted.get('residual_arcsec')
             n_use = trusted.get('n_calibrators')
             flagged = is_catastrophic_alignment(
@@ -678,36 +651,11 @@ def build_frame_qa(
     residual_as = (
         float(residual_mas) / 1000.0 if residual_mas is not None else None
     )
-    method = abs_method
-    trusted_rows: list[dict[str, Any]] = []
-    for fr in frames or []:
-        if not isinstance(fr, Mapping):
-            continue
-        if fr.get('image_peak_arcsec') is None and fr.get(
-            'image_residual_arcsec'
-        ) is None:
-            continue
-        t = trusted_abs_residual_arcsec(fr)
-        if t.get('residual_arcsec') is not None:
-            trusted_rows.append(t)
-    if trusted_rows:
-        worst = max(trusted_rows, key=lambda t: float(t['residual_arcsec']))
-        residual_as = float(worst['residual_arcsec'])
-        residual_mas = 1000.0 * residual_as
-        method = str(worst.get('method') or method)
-        n_cal = worst.get('n_calibrators')
-        try:
-            n_cal = int(n_cal) if n_cal is not None else None
-        except (TypeError, ValueError):
-            n_cal = None
+    method = abs_method or 'catalog_residual'
     max_delta_as = (
         float(max_delta_mas) / 1000.0 if max_delta_mas is not None else None
     )
-    abs_tol = (
-        float(FRAME_L3_SOFT_TOL_ARCSEC)
-        if str(method or '') in ('image_peak', 'image_xcorr')
-        else coherent_tol_arcsec(n_cal)
-    )
+    abs_tol = coherent_tol_arcsec(n_cal)
     report: dict[str, Any] = {
         'mission': str(mission).lower(),
         'hub_id': hub_id,
@@ -752,14 +700,9 @@ def build_frame_qa(
         for fr in (frames or [])
         if isinstance(fr, Mapping)
     )
-    if str(method or '') in ('image_peak', 'image_xcorr'):
-        cat_ok = residual_as is None or residual_as <= float(
-            FRAME_CATASTROPHIC_TOL_ARCSEC
-        )
-    else:
-        cat_ok = not is_catastrophic_alignment(
-            residual_as, n_cal, peer_n_calibrators=peer
-        )
+    cat_ok = not is_catastrophic_alignment(
+        residual_as, n_cal, peer_n_calibrators=peer
+    )
     extra_qa = extra or {}
     mosaic_qa = extra_qa.get('mosaic_coadd_qa') if isinstance(extra_qa, Mapping) else None
     if mosaic_qa and isolated_unmatched_coadds(mosaic_qa):
@@ -877,10 +820,12 @@ def warn_if_frame_qa_soft(
     int_mas = (report.get('internal') or {}).get('max_delta_mas')
     ctx = f' [{context}]' if context else ''
     if frame_qa_is_catastrophic(report):
-        lg.error(
+        # Warning (not error): mosaic may still keep the least-bad frame via
+        # catastrophic_kept when a filter group would otherwise empty.
+        lg.warning(
             'Alignment QA catastrophic-fail%s: abs=%.1f mas (ok=%s) '
-            'internal=%.1f mas (ok=%s); do not mosaic these frames -- '
-            'see frame_qa.json',
+            'internal=%.1f mas (ok=%s); mosaic may drop or keep least-bad '
+            'via catastrophic_kept -- see frame_qa.json',
             ctx,
             float(abs_mas) if abs_mas is not None else float('nan'),
             abs_ok_flag,

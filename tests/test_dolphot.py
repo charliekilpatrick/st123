@@ -557,11 +557,13 @@ def test_apply_nircammask_default_flags(mock_run, tmp_path: Path):
 
 
 def test_parse_and_discover_mosaic_phot_jobs(tmp_path: Path):
-    from st123.stages.photometry.dolphot import (
-        discover_mosaic_phot_jobs,
-        parse_dolphot_frame_list,
+    from st123.stages.mosaic.box_ledger import (
+        BOX_LEDGER_NAME,
+        parse_dolphot_from_ledger,
+        read_box_ledger,
     )
     from st123.stages.mosaic.mosaic import write_dolphot_frame_list
+    from st123.stages.photometry.dolphot import discover_mosaic_phot_jobs
 
     reduction = tmp_path / 'reduction'
     box = reduction / 'reference' / 'group_0' / 'ref_0'
@@ -573,16 +575,19 @@ def test_parse_and_discover_mosaic_phot_jobs(tmp_path: Path):
     frames = [jhat / 'a_jhat.fits', jhat / 'b_jhat.fits']
     for path in frames:
         path.write_text('f')
-    write_dolphot_frame_list(
-        str(box),
-        refimage=str(ref),
-        frames=[str(p) for p in frames],
-        group=0,
-        box=0,
+    ledger_path = Path(
+        write_dolphot_frame_list(
+            str(box),
+            refimage=str(ref),
+            frames=[str(p) for p in frames],
+            group=0,
+            box=0,
+        )
     )
-    parsed_ref, parsed_frames, group, box_i = parse_dolphot_frame_list(
-        box / 'dolphot_frames.txt'
-    )
+    assert ledger_path.name == BOX_LEDGER_NAME
+    ledger = read_box_ledger(box)
+    assert ledger is not None
+    parsed_ref, parsed_frames, group, box_i = parse_dolphot_from_ledger(ledger)
     assert group == 0 and box_i == 0
     assert parsed_ref == ref.resolve()
     assert [p.resolve() for p in parsed_frames] == [p.resolve() for p in frames]
@@ -591,14 +596,13 @@ def test_parse_and_discover_mosaic_phot_jobs(tmp_path: Path):
     assert len(jobs) == 1
     assert jobs[0].phot_outdir == reduction / 'phot_0_0'
     assert len(jobs[0].frames) == 2
+    assert jobs[0].frame_list.name == BOX_LEDGER_NAME
 
 
 def test_discover_mosaic_phot_jobs_ref_full(tmp_path: Path):
+    from st123.stages.mosaic.box_ledger import parse_dolphot_from_ledger, read_box_ledger
     from st123.stages.mosaic.mosaic import FULL_GROUP_LABEL, write_dolphot_frame_list
-    from st123.stages.photometry.dolphot import (
-        discover_mosaic_phot_jobs,
-        parse_dolphot_frame_list,
-    )
+    from st123.stages.photometry.dolphot import discover_mosaic_phot_jobs
 
     reduction = tmp_path / 'reduction'
     box = reduction / 'reference' / 'group_0' / 'ref_full'
@@ -617,7 +621,9 @@ def test_discover_mosaic_phot_jobs_ref_full(tmp_path: Path):
         group=0,
         box=FULL_GROUP_LABEL,
     )
-    _, _, group, box_id = parse_dolphot_frame_list(box / 'dolphot_frames.txt')
+    ledger = read_box_ledger(box)
+    assert ledger is not None
+    _, _, group, box_id = parse_dolphot_from_ledger(ledger)
     assert group == 0 and box_id == 'full'
 
     jobs = discover_mosaic_phot_jobs(reduction)

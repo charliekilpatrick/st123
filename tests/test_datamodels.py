@@ -461,3 +461,117 @@ def test_l3_coadd_basename_is_datamodel_driven():
     with pytest.raises(ValueError):
         InstrumentDataModel.class_for_l3()
 
+
+def _tan_sci(shape, crval):
+    ny, nx = shape
+    hdr = fits.Header(
+        {
+            'CRPIX1': (nx + 1) / 2.0,
+            'CRPIX2': (ny + 1) / 2.0,
+            'CRVAL1': crval[0],
+            'CRVAL2': crval[1],
+            'CD1_1': -0.1 / 3600.0,
+            'CD1_2': 0.0,
+            'CD2_1': 0.0,
+            'CD2_2': 0.1 / 3600.0,
+            'CTYPE1': 'RA---TAN',
+            'CTYPE2': 'DEC--TAN',
+        }
+    )
+    return fits.ImageHDU(np.ones(shape, dtype=np.float32), header=hdr, name='SCI')
+
+
+def test_sky_polygon_covers_every_wfpc2_chip(tmp_path: Path):
+    """The footprint is the whole detector, not the first SCI chip."""
+    path = tmp_path / 'u6eaa301r_c0m.fits'
+    pri = fits.PrimaryHDU(
+        header=fits.Header(
+            {
+                'TELESCOP': 'HST',
+                'INSTRUME': 'WFPC2',
+                'FILTNAM1': 'F814W',
+            }
+        )
+    )
+    # PC-sized chip and a WF chip offset by 100 arcsec. First-chip-only
+    # area misses the second chip.
+    fits.HDUList(
+        [pri, _tan_sci((800, 800), (150.0, 2.0)), _tan_sci((800, 800), (150.03, 2.0))]
+    ).writeto(path)
+    poly = open_datamodel(path).sky_polygon()
+    assert poly.geom_type == 'MultiPolygon'
+    assert poly.area > 0
+    one_path = tmp_path / 'one_c0m.fits'
+    fits.HDUList(
+        [pri, _tan_sci((800, 800), (150.0, 2.0))]
+    ).writeto(one_path)
+    assert poly.area > open_datamodel(one_path).sky_polygon().area * 1.5
+    assert len(open_datamodel(path).readout_chips()) == 2
+
+
+def test_readout_chips_acs_wfc_and_wfc3_subarray(tmp_path: Path):
+    """Two ACS/WFC chips count. A UVIS subarray ignores a full-frame S_REGION."""
+    pri = fits.PrimaryHDU(
+        header=fits.Header({'TELESCOP': 'HST', 'INSTRUME': 'ACS', 'FILTER1': 'F814W'})
+    )
+    chip1 = _tan_sci((2048, 4096), (344.30, -41.03))
+    # Second chip is offset by more than its width so the union is both
+    # detectors, not a single overlapping footprint.
+    chip2 = _tan_sci((2048, 4096), (344.55, -41.03))
+    chip1.header['CCDCHIP'] = 1
+    chip2.header['CCDCHIP'] = 2
+    chip1.header['EXTVER'] = 1
+    chip2.header['EXTVER'] = 2
+    acs = tmp_path / 'jey348lpq_flc.fits'
+    fits.HDUList([pri, chip1, chip2]).writeto(acs)
+    chips = open_datamodel(acs).readout_chips()
+    assert len(chips) == 2
+    assert {c['ccdchip'] for c in chips} == {1, 2}
+    one = open_datamodel(acs).readout_chips()[0]['polygon'].area
+    # Both chips enter the epoch footprint. Adjacent chips union to one
+    # polygon; a gap leaves a MultiPolygon. Either way the area is both.
+    assert open_datamodel(acs).sky_polygon().area > one * 1.5
+
+    # 512x512 UVIS window. The header S_REGION claims the full chip.
+    sub_pri = fits.PrimaryHDU(
+        header=fits.Header(
+            {
+                'TELESCOP': 'HST',
+                'INSTRUME': 'WFC3',
+                'FILTER': 'F438W',
+                'DETECTOR': 'UVIS',
+                'SUBARRAY': True,
+                'APERTURE': 'UVIS2-C512C-SUB',
+            }
+        )
+    )
+    window = _tan_sci((512, 512), (344.37, -40.99))
+    window.header['S_REGION'] = (
+        'POLYGON ICRS 344.0 -41.2 344.8 -41.2 344.8 -40.6 344.0 -40.6'
+    )
+    sub = tmp_path / 'ifpv04q3q_flc.fits'
+    fits.HDUList([sub_pri, window]).writeto(sub)
+    model = open_datamodel(sub)
+    got = model.readout_chips()
+    assert len(got) == 1
+    assert got[0]['shape'] == (512, 512)
+    # Window is 512 * 0.1 arcsec on a side (~0.014 deg). The bogus
+    # S_REGION is 0.8 x 0.6 deg, so a WCS footprint is far smaller.
+    assert model.sky_polygon().area < 0.01
+
+
+def test_readout_chips_skip_euclid_dq_layers(tmp_path: Path):
+    """NISP ``DET*.SCI`` is a chip. The matching ``*.DQ`` layer is not."""
+    pri = fits.PrimaryHDU(
+        header=fits.Header({'TELESCOP': 'EUCLID', 'INSTRUME': 'NISP', 'FILTER': 'Y'})
+    )
+    sci = _tan_sci((2040, 2040), (150.0, 2.0))
+    sci.header['EXTNAME'] = 'DET11.SCI'
+    sci.header['EXTVER'] = 1
+    dq = fits.ImageHDU(np.zeros((2040, 2040), dtype=np.int16), name='DET11.DQ')
+    path = tmp_path / 'nisp_y.fits'
+    fits.HDUList([pri, sci, dq]).writeto(path)
+    chips = open_datamodel(path).readout_chips()
+    assert len(chips) == 1
+    assert chips[0]['extname'] == 'DET11.SCI'
+

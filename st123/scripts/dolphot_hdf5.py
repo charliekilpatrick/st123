@@ -25,7 +25,7 @@ from st123.utils.logging import shutdown_logging
 logger = logging.getLogger(__name__)
 
 _PHOT_DIR_RE = re.compile(
-    r'^(?:phot|nircam|miri|acs|wfc3|wfpc2|hst|nircam_miri|nircam_hst)_(\d+)_(.+)$',
+    r'^(?:phot|nircam|miri|acs|wfc3|wfpc2|hst|euclid|nircam_miri|nircam_hst)_(\d+)_(.+)$',
     re.IGNORECASE,
 )
 
@@ -69,6 +69,8 @@ def _instrument_matches(dirname: str, instrument: str | None) -> bool:
         )
     if inst in ('acs', 'wfc3', 'wfpc2'):
         return name.startswith(f'{inst}_') or name.startswith('nircam_hst')
+    if inst in ('euclid', 'vis', 'nisp'):
+        return name.startswith('euclid_')
     return name.startswith(f'{inst}_')
 
 

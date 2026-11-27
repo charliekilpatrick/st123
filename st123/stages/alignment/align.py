@@ -1100,7 +1100,13 @@ def get_input_images(
         workdir = '.'
     if pattern is None:
         pattern = ['*nrca*_cal.fits', '*nrcb*_cal.fits']
-    return [s for p in pattern for s in glob.glob(os.path.join(workdir, 'raw', p))]
+    found = [s for p in pattern for s in glob.glob(os.path.join(workdir, 'raw', p))]
+    from st123.datamodels.instrument import filter_paths_for_stage
+
+    return [
+        str(p)
+        for p in filter_paths_for_stage(found, stage='align-collect')
+    ]
 
 
 def pick_deepest_image(table: Table) -> Row:
@@ -1934,16 +1940,28 @@ def create_alignment_mosaic(
     align_to: str = 'gaia',
     ncores: int = 10,
     Nbright: int = 800,
+    *,
+    reduction_dir: str | None = None,
+    group_id: int | str | None = None,
+    box_id: int | str = 0,
+    alignment_graph=None,
+    jhat_outdir: str | None = None,
+    max_hub_frames: int | None = None,
 ) -> tuple[str, tuple[float, float], int]:
     """
     Build an i2d alignment mosaic and align it to Gaia or a catalog.
+
+    When *reduction_dir* is set, the Level-3 product is the canonical final
+    coadd under ``reference/group_*/ref_*`` (shared with mosaic) and the
+    AlignmentGraph records lock edges. Hub-filter L2 frames are locked into
+    that L3 so a later absolute shift propagates without a second JHAT pass.
 
     Parameters
     ----------
     filter_table : dict
         Filter name mapped to an input list table.
     outdir : str
-        Output directory for JHAT products.
+        Output directory for relative JHAT products / scratch.
     align_filter : str, optional
         Filter to mosaic; picked from a preferred list when omitted.
     align_to : str, optional
@@ -1952,12 +1970,34 @@ def create_alignment_mosaic(
         Pool size for per-image relative alignment.
     Nbright : int, optional
         Number of bright sources for the mosaic alignment.
+    reduction_dir : str, optional
+        Reduction root for final L3 + catalogs + graph.
+    group_id, box_id : optional
+        Mosaic box identity for the final coadd name.
+    alignment_graph : AlignmentGraph, optional
+        Lock tree to update in place.
+    jhat_outdir : str, optional
+        Preferred JHAT product directory (defaults to *outdir*).
+    max_hub_frames : int, optional
+        Cap on JHAT frames fed to the hub Level-3 Image3 build. ``None``
+        keeps every hub-filter frame (default). Large PHANGS-scale visits
+        should pass mosaic ``nmax`` (or similar) so the hub footprint is
+        sampled rather than stacking every dither.
 
     Returns
     -------
     tuple
         ``(aligned_mosaic, guess_offset, n_failures)``.
     """
+    from st123.stages.alignment.alignment_graph import (
+        AlignEdge,
+        AlignNode,
+        GAIA_NODE_ID,
+        node_id_for_path,
+    )
+    from st123.stages.alignment.catalogs import ensure_source_catalog
+    from st123.stages.alignment.wcs_shift import select_hub_l3_inputs
+
     if align_to is None:
         raise ValueError('Invalid alignment phot file')
 
@@ -1977,6 +2017,10 @@ def create_alignment_mosaic(
     if align_table is None:
         raise ValueError('No compatible alignment filter found')
 
+    jhat_dir = jhat_outdir or outdir
+    os.makedirs(jhat_dir, exist_ok=True)
+    os.makedirs(outdir, exist_ok=True)
+
     logger.info(
         'Visit mosaic: filter=%s, %d frame(s), align_to=%s, outdir=%s',
         align_filter or '(auto)',
@@ -1995,26 +2039,31 @@ def create_alignment_mosaic(
     for row in align_table:
         image = row['image']
         jhat_dest = os.path.join(
-            outdir, os.path.basename(image.replace('cal.fits', 'jhat.fits'))
+            jhat_dir, os.path.basename(image.replace('cal.fits', 'jhat.fits'))
         )
         need, reason = jhat_product_needs_realign(jhat_dest)
         ref_image = row['ref_img']
-        phot_sidecar = ref_image.replace('.fits', '.phot.txt')
-        if not need and os.path.exists(jhat_dest) and os.path.exists(phot_sidecar):
-            # Cheap stale check against an existing parent catalog only.
-            need, reason = jhat_product_needs_realign(
-                jhat_dest, catalog_path=phot_sidecar
+        # Canonical catalog once (deep detection); reuse for all JHAT calls.
+        if reduction_dir:
+            _tbl, phot_path, _reused = ensure_source_catalog(
+                ref_image, reduction_dir=reduction_dir
             )
+            photfilename = str(phot_path)
+        else:
+            phot_sidecar = ref_image.replace('.fits', '.phot.txt')
+            if not need and os.path.exists(jhat_dest) and os.path.exists(phot_sidecar):
+                need, reason = jhat_product_needs_realign(
+                    jhat_dest, catalog_path=phot_sidecar
+                )
+            if is_level3_i2d(ref_image):
+                photfilename = fix_phot(ref_image)
+            elif not os.path.exists(phot_sidecar):
+                _, photfilename = jwst_phot(ref_image)
+            else:
+                photfilename = phot_sidecar
         if not need:
             n_skip += 1
             continue
-        if is_level3_i2d(ref_image):
-            # Always rebuild i2d catalogs via fix_phot (GWCS vs FITS WCS bug).
-            photfilename = fix_phot(ref_image)
-        elif not os.path.exists(phot_sidecar):
-            _, photfilename = jwst_phot(ref_image)
-        else:
-            photfilename = phot_sidecar
         if os.path.exists(jhat_dest):
             n_redo += 1
             logger.info(
@@ -2026,7 +2075,7 @@ def create_alignment_mosaic(
         jobs.append(
             _build_visit_jhat_job(
                 image=image,
-                outdir=outdir,
+                outdir=jhat_dir,
                 photfilename=photfilename,
                 repo=repo,
                 filter=str(row.get('filter', '')),
@@ -2048,38 +2097,168 @@ def create_alignment_mosaic(
     )
     n_failures = _count_worker_failures(results)
 
-    # Create an i2d mosaic from the relatively aligned images.
     inputfiles = [
-        os.path.join(outdir, os.path.basename(i.replace('cal.fits', 'jhat.fits')))
+        os.path.join(jhat_dir, os.path.basename(i.replace('cal.fits', 'jhat.fits')))
         for i in align_table['image']
     ]
-    logger.info(
-        'Starting Level-3 Image3 mosaic from %d JHAT frame(s) '
-        '(JWST pipeline stdout suppressed; this often takes several minutes)...',
-        len(inputfiles),
-    )
-    mosaic_name = generate_level3_mosaic(inputfiles, outdir)
+    n_hub_all = len(inputfiles)
+    inputfiles = select_hub_l3_inputs(inputfiles, max_frames=max_hub_frames)
+    if len(inputfiles) < n_hub_all:
+        logger.info(
+            'Hub L3 input cap: using %d / %d JHAT frame(s) (max_hub_frames=%s)',
+            len(inputfiles),
+            n_hub_all,
+            max_hub_frames,
+        )
+    filt_name = str(align_filter or align_table['filter'][0]).lower()
+    instrument = None
+    try:
+        instrument = str(align_table['instrument'][0])
+    except Exception:
+        instrument = 'nircam'
+
+    use_final_l3 = reduction_dir is not None and group_id is not None
+    if use_final_l3:
+        from st123.stages.mosaic.l3_final import build_final_jwst_coadd
+
+        logger.info(
+            'Starting final Level-3 coadd from %d JHAT frame(s) '
+            '(shared mosaic path; JWST stdout suppressed)...',
+            len(inputfiles),
+        )
+        mosaic_path, _reused = build_final_jwst_coadd(
+            inputfiles,
+            reduction_dir=reduction_dir,
+            group_id=group_id,
+            box_id=box_id,
+            filter_name=filt_name,
+            instrument=instrument,
+            source='align',
+        )
+        mosaic_name = str(mosaic_path)
+    else:
+        logger.info(
+            'Starting Level-3 Image3 mosaic from %d JHAT frame(s) '
+            '(JWST pipeline stdout suppressed; this often takes several minutes)...',
+            len(inputfiles),
+        )
+        mosaic_name = generate_level3_mosaic(inputfiles, outdir)
     logger.info('Level-3 mosaic written: %s', mosaic_name)
 
     logger.info(
         'Aligning Level-3 mosaic to %s (JHAT; can take several minutes)...',
         'Gaia' if align_to == 'gaia' else align_to,
     )
+    # Catalog for the L3 once (canonical when reduction_dir set).
+    l3_phot = None
+    if reduction_dir:
+        _t, l3_cat, _ = ensure_source_catalog(mosaic_name, reduction_dir=reduction_dir)
+        l3_phot = str(l3_cat)
     guess_offset = align_jwst_image(
         align_image=mosaic_name,
         outdir=outdir,
         gaia=align_to == 'gaia',
-        photfilename=None if align_to == 'gaia' else align_to,
+        photfilename=(
+            None
+            if align_to == 'gaia'
+            else (align_to if align_to != 'gaia' else l3_phot)
+        ),
         Nbright=Nbright,
     )
     aligned_image = os.path.join(
         outdir, os.path.basename(mosaic_name).replace('i2d.fits', 'jhat.fits')
     )
-    aligned_mosaic = aligned_image.replace('jhat.fits', 'jhat_i2d.fits')
-    shutil.move(aligned_image, aligned_mosaic)
+    # Final coadds keep the coadd_* name; visit scratch may still use jhat_i2d.
+    if use_final_l3 and Path(mosaic_name).is_file():
+        # Apply absolute JHAT product onto the canonical coadd when produced.
+        if os.path.exists(aligned_image):
+            shutil.move(aligned_image, mosaic_name)
+        aligned_mosaic = mosaic_name
+    else:
+        aligned_mosaic = aligned_image.replace('jhat.fits', 'jhat_i2d.fits')
+        if os.path.exists(aligned_image):
+            shutil.move(aligned_image, aligned_mosaic)
+    # Stamp the *applied* JHAT pixel solution (XOFFSET/YOFFSET), not the seed
+    # guess_offset returned by align_jwst_image (usually (0,0) when strict JHAT
+    # succeeds without the guess-shift retry).
+    xoff_l3, yoff_l3 = read_jhat_pixel_offset(aligned_mosaic)
     with as_datamodel(aligned_mosaic).open(mode='update') as filehandle:
-        filehandle[0].header['JHATX'] = guess_offset[0]
-        filehandle[0].header['JHATY'] = guess_offset[1]
+        filehandle[0].header['JHATX'] = float(xoff_l3)
+        filehandle[0].header['JHATY'] = float(yoff_l3)
+
+    # Lock tree: L2 hub frames -> L3; L3 -> Gaia/catalog; propagate rigid shift.
+    if alignment_graph is not None:
+        l3_id = node_id_for_path(aligned_mosaic, kind='l3')
+        alignment_graph.ensure_node(
+            AlignNode(
+                node_id=l3_id,
+                kind='l3',
+                path=str(Path(aligned_mosaic).resolve()),
+                instrument=instrument,
+                filter=filt_name,
+                group_id=str(group_id) if group_id is not None else None,
+                box_id=str(box_id),
+                catalog_path=l3_phot,
+                meta={'final_l3': bool(use_final_l3)},
+            )
+        )
+        l2_ids = []
+        for im in align_table['image']:
+            jhat_p = os.path.join(
+                jhat_dir, os.path.basename(str(im).replace('cal.fits', 'jhat.fits'))
+            )
+            nid = node_id_for_path(jhat_p if os.path.exists(jhat_p) else im, kind='l2')
+            alignment_graph.ensure_node(
+                AlignNode(
+                    node_id=nid,
+                    kind='l2',
+                    path=str(Path(jhat_p if os.path.exists(jhat_p) else im).resolve()),
+                    instrument=instrument,
+                    filter=filt_name,
+                    group_id=str(group_id) if group_id is not None else None,
+                    box_id=str(box_id),
+                    parent_l3=l3_id,
+                )
+            )
+            l2_ids.append(nid)
+        alignment_graph.lock_l2_into_l3(l2_ids, l3_id, sigma_mas=0.0)
+        abs_target = GAIA_NODE_ID if align_to == 'gaia' else node_id_for_path(align_to)
+        if abs_target != GAIA_NODE_ID and abs_target not in alignment_graph.nodes:
+            alignment_graph.ensure_node(
+                AlignNode(node_id=abs_target, kind='l2', path=str(align_to))
+            )
+        # Absolute inherit must use the JHAT solution on the L3 product, never
+        # the seed guess_offset from align_jwst_image (see l3_absolute_sky_shift_deg).
+        dra, ddec = l3_absolute_sky_shift_deg(aligned_mosaic)
+        disp_mas, _ncal = read_dispersion_mas(aligned_mosaic)
+        alignment_graph.add_edge(
+            AlignEdge(
+                edge_id=f'abs:{l3_id}:{abs_target}',
+                source=l3_id,
+                target=abs_target,
+                method='jhat_gaia' if align_to == 'gaia' else 'jhat_catalog',
+                sigma_mas=float(disp_mas or 0.0),
+                settings={
+                    'Nbright': int(Nbright),
+                    'xoffset_px': float(xoff_l3),
+                    'yoffset_px': float(yoff_l3),
+                },
+                dra_deg=dra,
+                ddec_deg=ddec,
+                locked=True,
+            ),
+            replace=True,
+        )
+        # Propagate the absolute sky shift to locked L2 members (no re-JHAT).
+        alignment_graph.propagate_sky_translation(
+            l3_id,
+            dra,
+            ddec,
+            skip_ids={l3_id, GAIA_NODE_ID},
+            comment='st123: lock-tree inherit L3 absolute',
+        )
+        if reduction_dir:
+            alignment_graph.save()
 
     return aligned_mosaic, guess_offset, n_failures
 
@@ -2941,9 +3120,17 @@ def align_to_mosaic(
     guess_offset=(0, 0),
     verbose=False,
     ncores=10,
+    *,
+    alignment_graph=None,
+    skip_locked_l3: bool = True,
+    l3_node_id: str | None = None,
 ):
     """
     Align a set of images to the visit alignment mosaic.
+
+    Frames already locked into *l3_node_id* (hub-filter members of the L3)
+    are skipped -- they inherit the L3 absolute solution via the lock tree
+    instead of a redundant JHAT pass.
 
     Parameters
     ----------
@@ -2959,20 +3146,44 @@ def align_to_mosaic(
         Forwarded to worker crash formatting (JHAT stays muted).
     ncores : int, optional
         Pool size.
+    alignment_graph : AlignmentGraph, optional
+        When set with *skip_locked_l3*, hub L2 members of the L3 are skipped.
+    skip_locked_l3 : bool, optional
+        Skip frames whose graph parent is *l3_node_id* (default True).
+    l3_node_id : str, optional
+        L3 node id whose locked children should not be re-JHAT'd.
 
     Returns
     -------
     int
         Number of failed worker jobs.
     """
+    from st123.stages.alignment.alignment_graph import node_id_for_path
+
     repo = str(_resolve_repo_root())
     jobs = []
     n_skip = 0
     n_redo = 0
+    n_locked = 0
+    locked_members: set[str] = set()
+    if (
+        skip_locked_l3
+        and alignment_graph is not None
+        and l3_node_id
+    ):
+        locked_members = set(alignment_graph.l3_members(l3_node_id))
     for im in cal_images:
         jhat_dest = os.path.join(
             outdir, os.path.basename(im.replace('cal.fits', 'jhat.fits'))
         )
+        nid = node_id_for_path(
+            jhat_dest if os.path.exists(jhat_dest) else im, kind='l2'
+        )
+        # Also match cal basename ids recorded before JHAT existed.
+        nid_cal = node_id_for_path(im, kind='l2')
+        if nid in locked_members or nid_cal in locked_members:
+            n_locked += 1
+            continue
         need, reason = jhat_product_needs_realign(
             jhat_dest, catalog_path=mosaic_photfile
         )
@@ -3003,11 +3214,12 @@ def align_to_mosaic(
             )
         )
     logger.info(
-        'Align-to-mosaic JHAT: %d to run, %d already present, %d redo '
-        '(workers=%d)',
+        'Align-to-mosaic JHAT: %d to run, %d already present, %d redo, '
+        '%d locked-skip (workers=%d)',
         len(jobs),
         n_skip,
         n_redo,
+        n_locked,
         max(1, int(ncores)),
     )
     results = _run_jobs_parallel(
@@ -3038,7 +3250,7 @@ def create_dirs(work_dir, obj=None):
         The reduction work directory.
     """
     del obj  # legacy signature compatibility
-    for name in ('', 'align', 'reference', 'jhat'):
+    for name in ('', 'reference', 'jhat', 'catalogs'):
         os.makedirs(os.path.join(work_dir, name) if name else work_dir, exist_ok=True)
     return work_dir
 
@@ -3188,15 +3400,18 @@ def photutils_phot(
     if sources is None or len(sources) == 0:
         raise RuntimeError(f'No sources found in {image}')
 
-    ra, dec = image_wcs.all_pix2world(sources['xcentroid'], sources['ycentroid'], 0)
+    from st123.utils.compatibility import dao_xy_arrays
+
+    x, y = dao_xy_arrays(sources)
+    ra, dec = image_wcs.all_pix2world(x, y, 0)
     flux = np.asarray(sources['flux'], dtype=float)
     flux = np.where(flux > 0, flux, np.nan)
     mag = -2.5 * np.log10(flux)
 
     catalog = Table(
         {
-            'x': sources['xcentroid'],
-            'y': sources['ycentroid'],
+            'x': x,
+            'y': y,
             'ra': ra,
             'dec': dec,
             'mag': mag,
@@ -3775,11 +3990,42 @@ def read_jhat_pixel_offset(jhat_image: str) -> tuple[float, float]:
     tuple
         ``(xshift, yshift)`` in pixels.
     """
+    def _hdr_get(hdr, key, default=0.0):
+        if hasattr(hdr, 'get'):
+            try:
+                return hdr.get(key, default)
+            except Exception:
+                pass
+        try:
+            return hdr[key]
+        except Exception:
+            return default
+
     with as_datamodel(jhat_image).open() as hdul:
         hdr = hdul[0].header
-        xoff = hdr.get('XOFFSET', 0.0)
-        yoff = hdr.get('YOFFSET', 0.0)
+        xoff = _hdr_get(hdr, 'XOFFSET', 0.0)
+        yoff = _hdr_get(hdr, 'YOFFSET', 0.0)
     return float(xoff or 0.0), float(yoff or 0.0)
+
+
+def l3_absolute_sky_shift_deg(aligned_mosaic: str) -> tuple[float, float]:
+    """
+    Sky shift (dRA, dDec) degrees applied by JHAT to an L3 product.
+
+    Uses ``XOFFSET`` / ``YOFFSET`` on the JHAT product converted through the
+    product WCS. This is the quantity that lock-tree L2 inherit must propagate.
+
+    Do **not** substitute the ``guess_offset`` returned by
+    :func:`align_jwst_image`: that value is the *seed* for the guess-shift
+    retry path and is ``(0, 0)`` whenever strict/crowded/relaxed JHAT succeeds
+    without that retry -- which is the common case. Propagating the seed then
+    leaves locked hub L2s at relative-only WCS while the L3 itself was moved,
+    producing ~100+ mas cross-visit residuals with still-good JHAT dispersion.
+    """
+    from st123.stages.alignment.wcs_shift import pixel_offset_to_sky_deg
+
+    xoff, yoff = read_jhat_pixel_offset(aligned_mosaic)
+    return pixel_offset_to_sky_deg(aligned_mosaic, xoff, yoff)
 
 
 def miri_calibrator_mask(
@@ -5843,6 +6089,50 @@ def frame_has_nircam_overlap(
     return _frame_ref_overlap_frac(frame) >= float(min_ref_overlap_frac)
 
 
+def reject_non_imaging_frames(
+    frames: list[FrameOverlaps] | list[dict],
+) -> tuple[list[FrameOverlaps] | list[dict], int]:
+    """
+    Drop grism / prism / non-imaging science products via shared ingest.
+
+    Uses :func:`st123.datamodels.instrument.filter_paths_for_stage` so JWST
+    align shares the same gate as link-raw / mosaic / dolphot-prep.
+    """
+    from st123.datamodels.instrument import filter_paths_for_stage
+
+    if not frames:
+        return frames, 0
+    paths: list[Path] = []
+    for frame in frames:
+        miri_path, _ref_images, _best_ref = _frame_ref_images(frame)
+        paths.append(Path(miri_path))
+    kept_paths = {
+        str(p.resolve())
+        for p in filter_paths_for_stage(paths, stage='align')
+    }
+    kept: list[FrameOverlaps | dict] = []
+    n_rejected = 0
+    for frame in frames:
+        miri_path, _ref_images, _best_ref = _frame_ref_images(frame)
+        if str(Path(miri_path).resolve()) in kept_paths:
+            kept.append(frame)
+            continue
+        n_rejected += 1
+        filt = filter_name_from_miri_path(miri_path) or read_miri_filter(miri_path)
+        logger.info(
+            'REJECT %s  %s  non-imaging (grism/prism; excluded from alignment)',
+            Path(miri_path).name,
+            filt,
+        )
+    if n_rejected:
+        logger.info(
+            'Rejected %d non-imaging frame(s); %d remain for alignment',
+            n_rejected,
+            len(kept),
+        )
+    return kept, n_rejected
+
+
 def reject_non_full_frame_miri_frames(
     frames: list[FrameOverlaps] | list[dict],
 ) -> tuple[list[FrameOverlaps] | list[dict], int]:
@@ -7216,6 +7506,7 @@ def align_from_frames(
 
     # Drop unsupported / low-overlap frames before any alignment work. These
     # remain in overlap_summary* only and are omitted from alignment_summary.txt.
+    frames, _n_non_imaging = reject_non_imaging_frames(frames)
     frames, n_bad = reject_non_full_frame_miri_frames(frames)
     frames, n_rejected = reject_zero_nircam_overlap_frames(
         frames, min_ref_overlap_frac=min_ref_overlap_frac

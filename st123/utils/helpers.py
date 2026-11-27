@@ -447,10 +447,12 @@ def pick_deepest_images(
 
 def get_sky_pgons(table: Table) -> np.ndarray:
     """
-    Parse ``S_REGION`` sky polygons from images listed in a table.
+    Sky footprint of every image in a table.
 
-    When ``S_REGION`` is missing, fall back to the SCI WCS footprint
-    (``WCS.calc_footprint``) so mixed JWST/HST planning still works.
+    Each polygon is the union of that file's readout chips
+    (:meth:`InstrumentDataModel.readout_chips`): all WFPC2 or ACS/WFC
+    chips, a WFC3/UVIS subarray window, or each Euclid detector. The
+    overlap used to assign groups comes from these footprints.
 
     Parameters
     ----------
@@ -470,12 +472,112 @@ def get_sky_pgons(table: Table) -> np.ndarray:
     return np.array(pgons, dtype=object)
 
 
+# An image joins a group only when the shared area is at least this
+# fraction of BOTH footprints. A hairline touch (the old
+# ``intersection > 0`` rule) is not enough. sn2017bzb ACS and the
+# off-galaxy WFC3 visit share ~1% and stay apart. Dividing by the
+# smaller area alone would join WFPC2 to ACS: the corner is 16% of the
+# WFPC2 frame and only 7% of the ACS frame.
+GROUP_MIN_OVERLAP = 0.10
+
+
+def _footprint_areas(poly_a, poly_b) -> tuple[float, float, float] | None:
+    if poly_a is None or poly_b is None:
+        return None
+    try:
+        if poly_a.is_empty or poly_b.is_empty:
+            return None
+        area_a = float(poly_a.area)
+        area_b = float(poly_b.area)
+        inter = float(poly_a.intersection(poly_b).area)
+    except Exception:
+        return None
+    if area_a <= 0.0 or area_b <= 0.0:
+        return None
+    return area_a, area_b, inter
+
+
+def footprint_overlap_fraction(poly_a, poly_b) -> float:
+    """Overlap area divided by the smaller polygon area (0 when either is empty)."""
+    areas = _footprint_areas(poly_a, poly_b)
+    if areas is None:
+        return 0.0
+    area_a, area_b, inter = areas
+    return inter / min(area_a, area_b)
+
+
+def footprint_mutual_overlap_fraction(poly_a, poly_b) -> float:
+    """Smaller of the two directed overlap fractions (0 when either is empty)."""
+    areas = _footprint_areas(poly_a, poly_b)
+    if areas is None:
+        return 0.0
+    area_a, area_b, inter = areas
+    return min(inter / area_a, inter / area_b)
+
+
+def assign_footprint_groups(
+    pgons,
+    min_overlap: float = GROUP_MIN_OVERLAP,
+) -> list[int]:
+    """
+    Connected groups from sky polygons.
+
+    Two clusters merge when the shared area is at least *min_overlap* of
+    each footprint union. A frame that misses the seed still joins when
+    an intermediate frame clears the cut with both.
+    """
+    n = len(pgons)
+    if n == 0:
+        return []
+    parent = list(range(n))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    while True:
+        roots = sorted({find(i) for i in range(n)})
+        if len(roots) < 2:
+            break
+        unions = {}
+        for root in roots:
+            members = [pgons[i] for i in range(n) if find(i) == root]
+            unions[root] = shapely.unary_union(members)
+        best_frac = -1.0
+        best_pair: tuple[int, int] | None = None
+        for ia, root_a in enumerate(roots):
+            for root_b in roots[ia + 1 :]:
+                frac = footprint_mutual_overlap_fraction(
+                    unions[root_a], unions[root_b]
+                )
+                if frac + 1.0e-12 < float(min_overlap):
+                    continue
+                if frac > best_frac:
+                    best_frac = frac
+                    best_pair = (root_a, root_b)
+        if best_pair is None:
+            break
+        parent[find(best_pair[1])] = find(best_pair[0])
+
+    mapping: dict[int, int] = {}
+    groups: list[int] = []
+    for i in range(n):
+        root = find(i)
+        if root not in mapping:
+            mapping[root] = len(mapping)
+        groups.append(mapping[root])
+    return groups
+
+
 def edit_visits_groups(table: Table) -> Table:
     """
     Renumber visits and assign spatial ``group`` IDs from footprint overlap.
 
-    Groups are derived from the union of ``S_REGION`` polygons; visits spanning
-    multiple groups are collapsed to the minimum group index.
+    Groups merge only when the shared area is at least
+    :data:`GROUP_MIN_OVERLAP` of each footprint union. Visits whose frames
+    land in more than one group are collapsed to the minimum group index.
 
     Parameters
     ----------
@@ -493,16 +595,7 @@ def edit_visits_groups(table: Table) -> Table:
 
     table.add_column(Column(name='group', data=[None] * len(table)))
     pgons = get_sky_pgons(table)
-
-    net_field = shapely.unary_union(pgons)
-    if isinstance(net_field, shapely.geometry.polygon.Polygon):
-        net_field = shapely.MultiPolygon([net_field])
-
-    for i, component in enumerate(net_field.geoms):
-        int_area = np.array([
-            poly.intersection(component).area / poly.area for poly in pgons
-        ])
-        table['group'][int_area > 0] = i
+    table['group'] = assign_footprint_groups(pgons, min_overlap=GROUP_MIN_OVERLAP)
 
     for visit in np.unique(table['visit']):
         groups = np.unique(table[table['visit'] == visit]['group'])

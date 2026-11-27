@@ -30,6 +30,8 @@ _INST_PREFIXES = (
     'ACS_',
     'ROMAN_',
     'EUCLID_',
+    'VIS_',
+    'NISP_',
 )
 
 # Per-image field: "<field>, <basename> (<INSTR>_<FILT>, <exptime> sec)"

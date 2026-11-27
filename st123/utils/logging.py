@@ -482,6 +482,11 @@ def configure_worker_logging() -> None:
     _quiet_third_party_loggers()
 
 
+# Nesting depth for in-process stage calls (align -> mosaic.main, etc.).
+# Nested setup reuses the outer log file; nested shutdown is a no-op.
+_LOGGING_NEST_DEPTH = 0
+
+
 def setup_script_logging(
     base_dir: str | Path | None,
     script_name: str,
@@ -493,6 +498,10 @@ def setup_script_logging(
 
     The file handler always accepts DEBUG so external-tool capture is
     persisted; the console stays INFO unless ``verbose``.
+
+    Nested calls (e.g. align invoking ``mosaic.main`` in-process) reuse the
+    already-open stage log file instead of opening a second file or clearing
+    handlers. One overall stage -> one log file under ``{base-dir}/logs/``.
 
     Parameters
     ----------
@@ -507,14 +516,26 @@ def setup_script_logging(
     Returns
     -------
     Path
-        Absolute path to the new log file.
+        Absolute path to the active log file.
     """
+    global _LOGGING_NEST_DEPTH
     from st123.scripts.utils.options import ensure_writable_dir
+
+    package_logger = logging.getLogger(PACKAGE_LOGGER_NAME)
+    existing = os.environ.get(LOG_FILE_ENV)
+    if existing and Path(existing).is_file() and package_logger.handlers:
+        _LOGGING_NEST_DEPTH += 1
+        package_logger.info(
+            'Nested logging for %s -> reusing %s (depth=%d)',
+            script_name,
+            existing,
+            _LOGGING_NEST_DEPTH,
+        )
+        return Path(existing).resolve()
 
     log_dir = ensure_writable_dir(_logs_directory(base_dir), label='logs')
     log_path = _make_log_path(log_dir, script_name).resolve()
 
-    package_logger = logging.getLogger(PACKAGE_LOGGER_NAME)
     _clear_handlers(package_logger)
     package_logger.setLevel(logging.DEBUG)
     package_logger.propagate = False
@@ -534,6 +555,7 @@ def setup_script_logging(
 
     os.environ[LOG_FILE_ENV] = str(log_path)
     os.environ[LOG_START_ENV] = str(time.time())
+    _LOGGING_NEST_DEPTH = 0
     package_logger.info('Logging to %s', log_path)
     return log_path
 
@@ -543,13 +565,21 @@ def shutdown_logging() -> None:
     Flush and close handlers attached to the ``st123`` logger.
 
     Writes ``ELAPSED_SEC`` when :func:`setup_script_logging` started a timer.
-    Clears :data:`LOG_FILE_ENV` from the environment.
+    Nested shutdowns (in-process child stage) leave the outer handlers and
+    ``ST123_LOG_FILE`` intact so the parent stage keeps a single log stream.
 
     Returns
     -------
     None
     """
+    global _LOGGING_NEST_DEPTH
     package_logger = logging.getLogger(PACKAGE_LOGGER_NAME)
+    if _LOGGING_NEST_DEPTH > 0:
+        _LOGGING_NEST_DEPTH -= 1
+        package_logger.info(
+            'Nested logging shutdown (remaining depth=%d)', _LOGGING_NEST_DEPTH
+        )
+        return
     raw_start = os.environ.pop(LOG_START_ENV, None)
     try:
         start = float(raw_start) if raw_start else None

@@ -8,6 +8,7 @@ import numpy as np
 from astropy.io import fits
 from astropy.wcs import WCS
 
+from st123.stages.mosaic.box_ledger import BOX_LEDGER_NAME, read_box_ledger
 from st123.stages.mosaic.mosaic import (
     STAMP_WCS_BASENAME,
     _ensure_pc_cdelt_header,
@@ -52,7 +53,10 @@ def test_write_stamp_wcs_strips_obsgeo(tmp_path: Path):
     w = _tan_wcs()
     w.wcs.obsgeo = np.array([-2.0e8, 1.6e9, 2.7e8, np.nan, np.nan, np.nan])
     path = write_stamp_wcs(tmp_path, w)
-    hdr = fits.getheader(path)
+    assert path.name == BOX_LEDGER_NAME
+    ledger = read_box_ledger(tmp_path)
+    assert ledger is not None
+    hdr = (ledger.get('stamp_wcs') or {}).get('header') or {}
     assert not any(str(k).upper().startswith('OBSGEO') for k in hdr)
 
     loaded = load_stamp_wcs(tmp_path)
@@ -74,27 +78,55 @@ def test_load_stamp_wcs_rewrites_legacy_obsgeo(tmp_path: Path):
 
     from astropy.wcs import FITSFixedWarning
 
+    from st123.stages.mosaic.mosaic import strip_header_obsgeo
+
     w = _tan_wcs()
-    path = write_stamp_wcs(tmp_path, w)
-    with fits.open(path, mode='update') as hdul:
-        hdul[0].header['OBSGEO-X'] = -2.0e8
-        hdul[0].header['OBSGEO-Y'] = 1.6e9
-        hdul[0].header['OBSGEO-Z'] = 2.7e8
-        hdul.flush()
+    hdr = _ensure_pc_cdelt_header(w.to_header(relax=True), w)
+    hdr['MOSNX'] = 100
+    hdr['MOSNY'] = 80
+    hdr['STAMPWCS'] = True
+    hdr['OBSGEO-X'] = -2.0e8
+    hdr['OBSGEO-Y'] = 1.6e9
+    hdr['OBSGEO-Z'] = 2.7e8
+    fits.PrimaryHDU(header=hdr).writeto(tmp_path / STAMP_WCS_BASENAME)
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
         loaded = load_stamp_wcs(tmp_path)
         assert loaded is not None
         pickle.loads(pickle.dumps(loaded))
-    hdr = fits.getheader(path)
-    assert 'OBSGEO-X' not in hdr
+    ledger = read_box_ledger(tmp_path)
+    assert ledger is not None
+    cards = (ledger.get('stamp_wcs') or {}).get('header') or {}
+    assert 'OBSGEO-X' not in cards
+    assert strip_header_obsgeo(fits.Header(cards)) is False
     msgs = [
         str(item.message)
         for item in caught
         if issubclass(item.category, FITSFixedWarning)
     ]
-    assert not any('obsfix' in m for m in msgs)
+    assert not any('obsgeo' in m for m in msgs)
+
+
+def test_load_stamp_wcs_tolerates_readonly_legacy_migrate(tmp_path: Path):
+    """Read-only box dirs must not crash when legacy stamp cannot be migrated."""
+    import os
+    import stat
+
+    w = _tan_wcs()
+    hdr = _ensure_pc_cdelt_header(w.to_header(relax=True), w)
+    hdr['MOSNX'] = 100
+    hdr['MOSNY'] = 80
+    hdr['STAMPWCS'] = True
+    fits.PrimaryHDU(header=hdr).writeto(tmp_path / STAMP_WCS_BASENAME)
+    os.chmod(tmp_path, stat.S_IRUSR | stat.S_IXUSR)
+    try:
+        loaded = load_stamp_wcs(tmp_path)
+    finally:
+        os.chmod(tmp_path, stat.S_IRWXU)
+    assert loaded is not None
+    assert loaded.pixel_shape == (100, 80)
+    assert not (tmp_path / BOX_LEDGER_NAME).exists()
 
 
 def test_write_load_stamp_wcs_roundtrip(tmp_path: Path):
@@ -104,7 +136,7 @@ def test_write_load_stamp_wcs_roundtrip(tmp_path: Path):
 
     w = _tan_wcs()
     path = write_stamp_wcs(tmp_path, w)
-    assert path.name == STAMP_WCS_BASENAME
+    assert path.name == BOX_LEDGER_NAME
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
         loaded = load_stamp_wcs(tmp_path)
@@ -178,7 +210,7 @@ def test_ensure_box_stamp_wcs_persists_and_localizes(tmp_path: Path):
         wcs=_tan_wcs(),
     )
     stamp = ensure_box_stamp_wcs(box)
-    assert (out / STAMP_WCS_BASENAME).is_file()
+    assert (out / BOX_LEDGER_NAME).is_file()
     assert box.wcs is stamp
     assert local_bbox_for_wcs(stamp).bounds == (0.0, 0.0, 100.0, 80.0)
 
@@ -267,7 +299,9 @@ def test_centered_stamp_write_has_full_pc_and_image3_gwcs(tmp_path: Path):
         orientat_deg=0.0,
     )
     write_stamp_wcs(tmp_path, stamp)
-    hdr = fits.getheader(tmp_path / STAMP_WCS_BASENAME)
+    ledger = read_box_ledger(tmp_path)
+    assert ledger is not None
+    hdr = fits.Header((ledger.get('stamp_wcs') or {}).get('header') or {})
     for key in ('PC1_1', 'PC1_2', 'PC2_1', 'PC2_2', 'CDELT1', 'CDELT2'):
         assert key in hdr, key
     loaded = load_stamp_wcs(tmp_path)

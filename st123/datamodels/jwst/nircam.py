@@ -140,6 +140,19 @@ class NIRCamDataModel(JWSTDataModel):
             return chip.lower()[3]
         return super().module_name
 
+    def is_imaging(self) -> bool:
+        """False for NIRCam grism pupil positions (GRISMR / GRISMC)."""
+        pupil = str(self.pupil or self.keyword('PUPIL') or '').strip().upper()
+        if pupil in {'GRISMR', 'GRISMC'}:
+            return False
+        try:
+            filt = str(self.keyword('FILTER') or '').strip().upper()
+        except Exception:
+            filt = ''
+        if filt in {'GRISMR', 'GRISMC'}:
+            return False
+        return True
+
     def dolphot_image_params(self) -> dict[str, str]:
         if self.image_kind == 'long':
             return dict(self.DOLPHOT_LONG_PARAMS)

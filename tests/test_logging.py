@@ -34,6 +34,11 @@ from st123.utils.logging import (
 @pytest.fixture(autouse=True)
 def _clean_st123_logger():
     yield
+    # Drain nested in-process stage depth, then close the outer handlers.
+    import st123.utils.logging as logmod
+
+    while getattr(logmod, '_LOGGING_NEST_DEPTH', 0) > 0:
+        shutdown_logging()
     shutdown_logging()
 
 
@@ -104,10 +109,23 @@ def test_file_formatter_has_no_ansi_and_utc_converter(tmp_path: Path):
 
 
 def test_second_setup_does_not_duplicate_handlers(tmp_path: Path):
-    setup_script_logging(tmp_path, 'align')
-    setup_script_logging(tmp_path, 'align')
+    first = setup_script_logging(tmp_path, 'align')
+    second = setup_script_logging(tmp_path, 'mosaic')
     package = logging.getLogger('st123')
     assert len(package.handlers) == 2  # stream + file
+    assert second == first  # nested in-process stage reuses one log file
+
+
+def test_nested_shutdown_keeps_outer_log(tmp_path: Path):
+    outer = setup_script_logging(tmp_path, 'align')
+    nested = setup_script_logging(tmp_path, 'mosaic')
+    assert nested == outer
+    shutdown_logging()  # nested pop only
+    package = logging.getLogger('st123')
+    assert len(package.handlers) == 2
+    assert Path(outer).is_file()
+    shutdown_logging()  # outer close
+    assert len(package.handlers) == 0
 
 
 def test_cwd_logs_when_base_dir_missing(tmp_path: Path, monkeypatch):

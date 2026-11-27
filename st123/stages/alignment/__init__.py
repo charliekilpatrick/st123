@@ -76,6 +76,13 @@ __all__ = [
     'write_alignment_summary',
     'write_frame_qa',
     'write_hst_alignment_summary',
+    # Lock-tree / catalog-once API
+    'AlignmentGraph',
+    'ensure_source_catalog',
+    'render_alignment_graph',
+    'apply_sky_translation',
+    'pixel_offset_to_sky_deg',
+    'resolve_align_box_id',
 ]
 
 _HST_EXPORTS = frozenset(
@@ -115,6 +122,11 @@ _FRAME_QA_EXPORTS = frozenset(
 
 _GAIA_EXPORTS = frozenset({'query_gaia'})
 
+_GRAPH_EXPORTS = frozenset({'AlignmentGraph', 'render_alignment_graph'})
+_CATALOG_EXPORTS = frozenset({'ensure_source_catalog'})
+_PRIMITIVE_EXPORTS = frozenset({'apply_sky_translation', 'pixel_offset_to_sky_deg'})
+_UTIL_EXPORTS = frozenset({'resolve_align_box_id'})
+
 
 def __getattr__(name: str) -> Any:
     if name in _HST_EXPORTS:
@@ -129,6 +141,26 @@ def __getattr__(name: str) -> Any:
         from st123.stages.alignment import gaia_catalog as _gaia
 
         return getattr(_gaia, name)
+    if name in _GRAPH_EXPORTS:
+        if name == 'AlignmentGraph':
+            from st123.stages.alignment.alignment_graph import AlignmentGraph
+
+            return AlignmentGraph
+        from st123.stages.alignment.graph_viz import render_alignment_graph
+
+        return render_alignment_graph
+    if name in _CATALOG_EXPORTS:
+        from st123.stages.alignment.catalogs import ensure_source_catalog
+
+        return ensure_source_catalog
+    if name in _PRIMITIVE_EXPORTS:
+        from st123.stages.alignment import primitives as _prim
+
+        return getattr(_prim, name)
+    if name in _UTIL_EXPORTS:
+        from st123.stages.alignment import utils as _utils
+
+        return getattr(_utils, name)
     if name in __all__:
         from st123.stages.alignment import align as _align
 

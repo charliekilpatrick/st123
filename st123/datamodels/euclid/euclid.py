@@ -12,9 +12,9 @@ class EuclidDataModel(InstrumentDataModel):
     Euclid calibrated imaging product.
 
     Official science products are multi-extension FITS (VIS quadrants or
-    NISP ``DETxy.SCI`` / ``.RMS`` / ``.DQ`` layers). DOLPHOT / JHAT knobs
-    are not filled yet -- there is no Euclid PSF library in the DOLPHOT
-    tree, and JHAT has no Euclid WCS driver.
+    NISP ``DETxy.SCI`` / ``.RMS`` / ``.DQ`` layers). DOLPHOT uses the
+    official Euclid module + PSFs under ``euclid/data/`` (VIS, Y, J, H).
+    Absolute align is a thin Gaia CRVAL shift (no JHAT Euclid driver).
     """
 
     telescope = 'EUCLID'
@@ -22,6 +22,42 @@ class EuclidDataModel(InstrumentDataModel):
     FILTER_HEADER_KEYS: tuple[str, ...] = ('FILTER',)
     SCIENCE_FORMAT: str = 'fits'
     science_suffixes: tuple[str, ...] = ('.fits',)
+    # AM-1 / Weisz+ baseline (DOLPHOT Euclid manual + Table 3).
+    DOLPHOT_BASE_PARAMS: dict[str, str] = {
+        'UseWCS': '2',
+        'Align': '2',
+        'img_raper': '3',
+        'img_rchi': '3',
+        'img_rsky0': '15',
+        'img_rsky1': '35',
+        'img_rsky20': '4',
+        'img_rsky21': '7',
+        'img_apsky0': '20',
+        'img_apsky1': '35',
+        'img_rpsf': '15',
+        'MinSep': '1.5',
+        'SigFind': '4.5',
+        'SigFinal': '5.0',
+        'PSFphotIt': '2',
+        'FitSky': '2',
+        'SkipSky': '2',
+        'NoiseMult': '0.125',
+        'PSFresKernel': 'blend',
+        'CombineChi': '1',
+        'NISPvega': '0',
+        'Force1': '0',
+        'PSFres': '1',
+        'ApCor': '1',
+        'MaxIT': '25',
+        'InterpPSFlib': '1',
+    }
+    CALCSKY_PARAMS: dict = {
+        'rin': 10.0,
+        'rout': 25.0,
+        'step': -64.0,
+        'sigma_low': 2.25,
+        'sigma_high': 2.0,
+    }
 
     @classmethod
     def matches(cls, value: object | None) -> bool:

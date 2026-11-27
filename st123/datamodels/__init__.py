@@ -42,6 +42,7 @@ from st123.datamodels.hst import (
     WFC3UVISDataModel,
     WFPC2DataModel,
     filter_good_hst_frames,
+    filter_hst_imaging_for_stage,
     infer_hst_instrument_from_name,
     is_good_hst_alignment,
     is_good_hst_expflag,
@@ -54,6 +55,13 @@ from st123.datamodels.hst import (
     rank_hst_coadd,
     read_expflag,
     restore_hst_identity_cards,
+    restore_hst_lookup_tables,
+)
+from st123.datamodels.detection_cache import (
+    ensure_pixel_detections,
+    has_pixel_detections,
+    skycoord_from_cache,
+    warm_detection_caches,
 )
 from st123.datamodels.instrument import (
     DataModelLike,
@@ -95,8 +103,11 @@ __all__ = [
     'as_datamodel',
     'as_datamodels',
     'classify_image_kind',
+    'ensure_pixel_detections',
     'filter_good_hst_frames',
+    'filter_hst_imaging_for_stage',
     'filter_paths_for_stage',
+    'has_pixel_detections',
     'infer_hst_instrument_from_name',
     'is_good_hst_alignment',
     'is_good_hst_expflag',
@@ -110,10 +121,13 @@ __all__ = [
     'pick_best_hst_coadd',
     'rank_hst_coadd',
     'restore_hst_identity_cards',
+    'restore_hst_lookup_tables',
     'prune_bad_hst_expflag',
     'read_expflag',
     'sanitize_jwst_l2',
     'sanitize_science_fits',
+    'skycoord_from_cache',
+    'warm_detection_caches',
 ]
 
 

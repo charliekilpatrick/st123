@@ -113,6 +113,49 @@ def test_link_raw_skips_bad_expflag(tmp_path: Path):
     assert not (raw / 'bad_flt.fits').exists()
 
 
+def test_link_raw_skips_grism_aperture(tmp_path: Path):
+    """GRISM1024 directs are not symlinked into reduction/raw."""
+    from astropy.io import fits
+
+    project = tmp_path / 'proj'
+    src = project / 'download' / 'HST' / 'WFC3' / 'obs1'
+    src.mkdir(parents=True)
+    good = src / 'deep_flt.fits'
+    grism = src / 'ie5401exq_flt.fits'
+    fits.PrimaryHDU(
+        header=fits.Header(
+            {
+                'TELESCOP': 'HST',
+                'INSTRUME': 'WFC3',
+                'DETECTOR': 'IR',
+                'FILTER': 'F160W',
+                'APERTURE': 'IR',
+                'EXPFLAG': 'NORMAL',
+            }
+        )
+    ).writeto(good)
+    fits.PrimaryHDU(
+        header=fits.Header(
+            {
+                'TELESCOP': 'HST',
+                'INSTRUME': 'WFC3',
+                'DETECTOR': 'IR',
+                'FILTER': 'F160W',
+                'APERTURE': 'GRISM1024',
+                'EXPFLAG': 'NORMAL',
+            }
+        )
+    ).writeto(grism)
+
+    rc = link_raw.main(
+        ['--base-dir', str(project), '--instruments', 'WFC3', '-v']
+    )
+    assert rc == 0
+    raw = project / 'reduction' / 'raw'
+    assert (raw / 'deep_flt.fits').is_symlink()
+    assert not (raw / 'ie5401exq_flt.fits').exists()
+
+
 def test_link_raw_parser():
     parser = link_raw.create_parser()
     args = parser.parse_args(['--datadir', '/d', '--symlinkdir', '/s', '--proc_dirs', '/p'])

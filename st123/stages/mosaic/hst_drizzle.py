@@ -3,8 +3,9 @@ HST AstroDrizzle mosaics from JHAT-aligned frames.
 
 Groups ``*_jhat.fits`` (or calibrated MEFs) by instrument + filter, runs
 :func:`drizzlepac.astrodrizzle.AstroDrizzle` per group, and writes coadds into
-the shared JWST-style ``reduction/reference/group_*/ref_*`` box layout with a
-``dolphot_frames.txt`` manifest per box.
+the shared JWST-style ``reduction/reference/group_*/ref_*`` box layout.
+Box state (dolphot frames, QA, stamp WCS, staged inputs) lives in one
+``box.json`` ledger per box.
 """
 
 from __future__ import annotations
@@ -1044,18 +1045,37 @@ def _stage_drizzle_input(
     instrument: str,
     filt: str,
     run_cosmic_clean: bool = True,
+    persist_dir: Path | None = None,
+    box_outdir: Path | None = None,
 ) -> Path:
     """
-    Build a scratch FITS suitable for AstroDrizzle.
+    Build a drizzle input FITS with a distinct staged name.
 
     Prefer the calibrated ``raw/`` sibling (keeps ``NGOODPIX``, DQ, etc.) and
     overlay the aligned SCI WCS from the JHAT product when *src* is ``*_jhat``.
     Falls back to repairing headers on a JHAT copy when no raw sibling exists.
 
-    When *run_cosmic_clean* is True, run astroscrappy on the scratch science
+    Persistent copies land under ``<box>/drizzle_inputs/<name>.driz_in.fits``
+    (never the original ``*_flc.fits`` basename). A hardlink/copy is then
+    placed in *scratch_dir* for the AstroDrizzle cwd.
+
+    When *run_cosmic_clean* is True, run astroscrappy on the staged science
     copy and flag CR pixels in DQ / WFPC2 ``c1m`` before AstroDrizzle.
     """
+    from st123.stages.mosaic.box_ledger import (
+        drizzle_input_name,
+        drizzle_inputs_dir,
+        record_staged_input,
+    )
+
     scratch_dir.mkdir(parents=True, exist_ok=True)
+    persist = Path(persist_dir) if persist_dir is not None else None
+    if persist is None and box_outdir is not None:
+        persist = drizzle_inputs_dir(box_outdir)
+    if persist is None:
+        persist = scratch_dir
+    persist.mkdir(parents=True, exist_ok=True)
+
     inst = instrument.split('_')[0].upper()
     filt_u = filt.upper()
     raw = _raw_sibling(src)
@@ -1067,31 +1087,41 @@ def _stage_drizzle_input(
         raw = src
 
     if raw is not None:
-        dst = scratch_dir / raw.name
+        dst = persist / drizzle_input_name(raw.name)
         shutil.copy2(raw, dst)
-        # WFPC2 AstroDrizzle expects a sibling *_c1m.fits DQ next to *_c0m.fits.
+        # WFPC2 AstroDrizzle expects a sibling DQ next to the science file.
         if raw.name.endswith('_c0m.fits'):
             c1m = raw.with_name(raw.name.replace('_c0m.fits', '_c1m.fits'))
-            c1m_dst = scratch_dir / c1m.name
+            c1m_dst = persist / drizzle_input_name(c1m.name)
             if c1m.is_file():
                 shutil.copy2(c1m, c1m_dst)
             else:
                 logger.warning(
-                    'WFPC2 DQ missing for %s; synthesizing zero-DQ *_c1m.fits',
+                    'WFPC2 DQ missing for %s; synthesizing zero-DQ staged c1m',
                     raw.name,
                 )
                 _synthesize_wfpc2_c1m(raw, c1m_dst)
         if jhat is not None:
-            with as_datamodel(jhat).open(memmap=True) as jhat_hdul, as_datamodel(dst).open(mode='update') as dst_hdul:
+            with as_datamodel(jhat).open(memmap=True) as jhat_hdul, as_datamodel(
+                dst
+            ).open(mode='update') as dst_hdul:
                 _copy_sci_wcs(jhat_hdul, dst_hdul)
                 dst_hdul.flush()
     else:
-        dst = scratch_dir / src.name
+        dst = persist / drizzle_input_name(src.name)
         shutil.copy2(src, dst)
 
-    if run_cosmic_clean and any(
-        dst.name.endswith(suf) for suf in ('_flc.fits', '_flt.fits', '_c0m.fits')
-    ):
+    if box_outdir is not None and persist != scratch_dir:
+        try:
+            record_staged_input(box_outdir, dst, source_path=raw or src)
+        except Exception as exc:
+            logger.warning('Could not record staged input in box ledger: %s', exc)
+
+    _is_optical_cal = any(
+        tok in dst.name.lower()
+        for tok in ('_flc.', '_flt.', '_c0m.')
+    )
+    if run_cosmic_clean and _is_optical_cal:
         from st123.stages.photometry.cosmic import run_cosmic, should_skip_cosmic
 
         if should_skip_cosmic(dst, instrument=instrument):
@@ -1139,8 +1169,10 @@ def _stage_drizzle_input(
         pass
 
     # WFPC2: mask overscan / bad-edge strips in c1m and blank extreme negatives.
-    if dst.name.endswith('_c0m.fits'):
-        c1m_dst = dst.with_name(dst.name.replace('_c0m.fits', '_c1m.fits'))
+    if '_c0m.' in dst.name.lower():
+        c1m_dst = dst.with_name(
+            dst.name.replace('_c0m.', '_c1m.').replace('_C0M.', '_C1M.')
+        )
         if c1m_dst.is_file():
             try:
                 mask_wfpc2_overscan(dst, c1m_dst)
@@ -1212,7 +1244,44 @@ def _stage_drizzle_input(
         sanitize_science_fits(dst, materialize_headers=True)
     except Exception as exc:
         logger.debug('Sanitize staged drizzle input %s: %s', dst.name, exc)
+
+    # Place a cwd-local hardlink/copy for AstroDrizzle. Persist keeps the
+    # distinct *.driz_in.fits name under drizzle_inputs/; scratch must use the
+    # original calib basename so WFPC2 DQ sibling discovery (_c0m -> _c1m)
+    # still works (drizzlepac inspects the 4 chars before .fits).
+    if Path(dst).resolve().parent != Path(scratch_dir).resolve():
+        from st123.stages.mosaic.box_ledger import drizzle_scratch_name
+
+        scratch_dst = Path(scratch_dir) / drizzle_scratch_name(dst.name)
+        _link_or_copy(dst, scratch_dst)
+        if '_c0m.' in dst.name.lower() or scratch_dst.name.lower().endswith(
+            '_c0m.fits'
+        ):
+            c1m_persist = dst.with_name(
+                dst.name.replace('_c0m.', '_c1m.').replace('_C0M.', '_C1M.')
+            )
+            if c1m_persist.is_file():
+                _link_or_copy(
+                    c1m_persist,
+                    Path(scratch_dir) / drizzle_scratch_name(c1m_persist.name),
+                )
+        return scratch_dst
     return dst
+
+
+def _link_or_copy(src: Path, dst: Path) -> None:
+    """Hardlink *src* to *dst* when possible; otherwise copy."""
+    dst = Path(dst)
+    src = Path(src)
+    if dst.exists() or dst.is_symlink():
+        try:
+            dst.unlink()
+        except OSError:
+            pass
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
 
 
 def _repair_zero_exptime(hdul) -> float | None:
@@ -1269,8 +1338,8 @@ def _assert_drizzle_product_nonempty(product: Path) -> None:
         if sci is None or sci.data is None or getattr(sci.data, 'size', 0) == 0:
             raise RuntimeError(
                 f'AstroDrizzle produced empty SCI in {product.name} '
-                f'(often EXPTIME=0 on all inputs). Check '
-                f'{product.with_name(product.stem + "_astrodrizzle.log").name}'
+                f'(often EXPTIME=0 on all inputs). See the mosaic stage log '
+                f'for AstroDrizzle output.'
             )
 
 
@@ -1532,20 +1601,59 @@ def _resolve_astrodrizzle_product(output_stem: Path) -> Path | None:
     return None
 
 
-def _promote_drizzle_products(scratch_dir: Path, dest_dir: Path) -> None:
-    """Move AstroDrizzle science products and logs out of *scratch_dir*.
+def _ingest_astrodrizzle_runfile(runfile: Path) -> None:
+    """Copy AstroDrizzle runfile lines into the stage logger, then drop the file."""
+    path = Path(runfile)
+    if not path.is_file():
+        return
+    try:
+        text = path.read_text(encoding='utf-8', errors='replace')
+    except OSError as exc:
+        logger.debug('Could not read AstroDrizzle runfile %s: %s', path, exc)
+        return
+    for line in text.splitlines():
+        s = line.rstrip()
+        if s:
+            logger.debug('AstroDrizzle: %s', s)
+    try:
+        path.unlink()
+    except OSError:
+        pass
 
-    Calibration intermediates (``*staticMask*``, blot, median, CR masks) stay
-    in scratch and are deleted with the directory. They are not science frames.
+
+def _promote_drizzle_products(scratch_dir: Path, dest_dir: Path) -> None:
+    """Move AstroDrizzle coadd products out of *scratch_dir*.
+
+    Staged inputs (``*.driz_in.fits`` / raw calib names), AstroDrizzle runfiles,
+    and calibration intermediates stay in scratch (deleted) or under
+    ``drizzle_inputs/``. They are never copied into the box root.
     """
     dest_dir.mkdir(parents=True, exist_ok=True)
+    skip_suffixes = (
+        '.driz_in.fits',
+        '_flc.fits',
+        '_flt.fits',
+        '_c0m.fits',
+        '_c1m.fits',
+    )
     for item in scratch_dir.iterdir():
         if not item.is_file():
             continue
         name = item.name.lower()
         if any(marker in name for marker in HST_CALIBRATION_NAME_MARKERS):
             continue
-        if item.suffix.lower() not in {'.fits', '.log'}:
+        if name.endswith('.log') or 'astrodrizzle' in name:
+            continue
+        if any(name.endswith(suf) for suf in skip_suffixes):
+            continue
+        if '.driz_in.' in name:
+            continue
+        if item.suffix.lower() != '.fits':
+            continue
+        if not any(
+            tok in name
+            for tok in ('_drc', '_drz', '_drw', '_sci', '_wht', '_ctx')
+        ):
             continue
         shutil.move(str(item), dest_dir / item.name)
 
@@ -1562,70 +1670,23 @@ def _write_group_frame_list(
     merge: bool = True,
 ) -> Path:
     """
-    Write ``dolphot_frames.txt`` (and a filter-tagged copy) for one coadd.
+    Record dolphot ref + frames in the box ledger (``box.json``).
 
-    When *merge* is True and a primary manifest already exists (e.g. JWST wrote
-    it first), keep existing frame paths and update the ``# ref`` line.
+    When *merge* is True, union with frames already stored in the ledger.
     """
-    outdir.mkdir(parents=True, exist_ok=True)
-    existing_frames: list[str] = []
-    primary = outdir / 'dolphot_frames.txt'
-    if merge and primary.is_file():
-        try:
-            for line in primary.read_text(encoding='utf-8').splitlines():
-                s = line.strip()
-                if not s or s.startswith('#'):
-                    continue
-                existing_frames.append(str(Path(s).resolve()))
-        except OSError:
-            existing_frames = []
+    from st123.stages.mosaic.box_ledger import update_dolphot_manifest
 
-    frame_paths = sorted(
-        {
-            str(Path(p).resolve())
-            for p in list(existing_frames) + [str(p) for p in frames]
-        }
+    return update_dolphot_manifest(
+        outdir,
+        refimage=refimage,
+        frames=frames,
+        instrument=instrument,
+        filt=filt,
+        group=group,
+        box=box,
+        mission='hst',
+        merge=merge,
     )
-    # Prefer a JWST i2d as the shared # ref when HST remosaics into a stamp that
-    # already has NIRCam/MIRI coadds (nircammask cannot mask ACS/WFC3 drc/drz).
-    ref_out = Path(refimage).resolve()
-    if merge and primary.is_file():
-        try:
-            for line in primary.read_text(encoding='utf-8').splitlines():
-                s = line.strip()
-                if s.startswith('# ref '):
-                    prev = Path(s[len('# ref ') :].strip())
-                    if prev.is_file() and prev.name.lower().endswith('_i2d.fits'):
-                        ref_out = prev.resolve()
-                    break
-        except OSError:
-            pass
-    if not str(ref_out).lower().endswith('_i2d.fits'):
-        i2ds = sorted(outdir.glob('coadd_*_i2d.fits'))
-        if i2ds:
-
-            def _rank(p: Path) -> tuple[int, str]:
-                name = p.name.lower()
-                for i, key in enumerate(
-                    ('f150w2', 'f200w', 'f150w', 'f115w', 'f090w', 'f070w')
-                ):
-                    if f'_{key}_' in name:
-                        return (i, name)
-                return (99, name)
-
-            i2ds.sort(key=_rank)
-            ref_out = i2ds[0].resolve()
-    header: list[str] = []
-    if group is not None and box is not None:
-        header.append(f'# group={int(group)} box={box}\n')
-    header.append(f'# instrument={instrument} filter={filt}\n')
-    header.append(f'# ref {ref_out}\n')
-    body_lines = header + [f'{p}\n' for p in frame_paths]
-    tagged = outdir / f'dolphot_frames_{instrument}_{filt}.txt'
-    text = ''.join(body_lines)
-    tagged.write_text(text)
-    primary.write_text(text)
-    return primary
 
 
 def _measure_extension_sky(
@@ -1979,7 +2040,8 @@ def drizzle_filter_group(
     if static is None:
         static = policy['static']
 
-    scratch_dir = out.parent / f'.drizzle_scratch_{output_stem.name}'
+    box_outdir = out.parent
+    scratch_dir = box_outdir / f'.drizzle_scratch_{output_stem.name}'
     if scratch_dir.exists():
         shutil.rmtree(scratch_dir, ignore_errors=True)
     staged = [
@@ -1990,6 +2052,7 @@ def drizzle_filter_group(
                 instrument=inst,
                 filt=filt,
                 run_cosmic_clean=bool(policy['run_cosmic']),
+                box_outdir=box_outdir,
             )
         )
         for p in src_imgs
@@ -2031,9 +2094,12 @@ def drizzle_filter_group(
     )
     do_driz_cr = bool(cr_flags['driz_cr'])
 
+    # Runfile stays in scratch only; contents are ingested into the stage
+    # logger so no redundant ``*_astrodrizzle.log`` lands in the box root.
+    runfile_name = f'{output_stem.name}_astrodrizzle.log'
     kwargs: MutableMapping[str, object] = {
         'output': str(output_stem),
-        'runfile': str(output_stem) + '_astrodrizzle.log',
+        'runfile': runfile_name,
         'context': True,
         'build': build,
         'num_cores': int(num_cores or dd.get('num_cores', 4)),
@@ -2102,7 +2168,7 @@ def drizzle_filter_group(
         )
     input_rel = [Path(p).name for p in staged]
     kwargs['output'] = desired.name
-    kwargs['runfile'] = f'{output_base}_astrodrizzle.log'
+    kwargs['runfile'] = runfile_name
 
     logger.info(
         'AstroDrizzle %d frame(s) -> %s (pixfrac=%.2f scale=%s cores=%d '
@@ -2123,7 +2189,8 @@ def drizzle_filter_group(
         os.chdir(scratch_dir)
         with _suppress_drizzlepac_dgeo_prompt(), capture_output():
             astrodrizzle.AstroDrizzle(input_rel, **kwargs)
-        _promote_drizzle_products(scratch_dir, out.parent)
+        _ingest_astrodrizzle_runfile(scratch_dir / runfile_name)
+        _promote_drizzle_products(scratch_dir, box_outdir)
     finally:
         os.chdir(cwd)
         shutil.rmtree(scratch_dir, ignore_errors=True)
@@ -2965,13 +3032,15 @@ def unify_hst_astrometric_frame(
             final_qa.get('max_abs_arcsec', 0.0),
         )
 
-    qa_path = out / 'astrometric_frame_qa.json'
+    from st123.stages.mosaic.box_ledger import update_box_qa
+
     try:
-        qa_path.write_text(json.dumps(report, indent=2, default=str) + '\n')
-        logger.info('Wrote %s', qa_path)
+        qa_path = update_box_qa(out, report, mission='hst')
+        logger.info('Wrote box ledger QA %s', qa_path)
+        report['qa_path'] = str(qa_path)
     except Exception as exc:
-        logger.warning('Could not write %s: %s', qa_path, exc)
-    report['qa_path'] = str(qa_path)
+        logger.warning('Could not write box ledger QA under %s: %s', out, exc)
+        report['qa_path'] = None
     return report
 
 
@@ -3113,8 +3182,11 @@ def collect_unaligned_hst_raw_frames(jhat_dir: PathLike) -> list[Path]:
 
     Align can leave sparse WFPC2 chips without ``*_jhat.fits`` when JHAT finds
     too few refcat matches. Mosaic still needs those frames so every requested
-    filter can be dribbled onto the shared stamp.
+    filter can be dribbled onto the shared stamp. Spectroscopy / bad EXPFLAG /
+    unusable IR frames are excluded via the shared imaging ingest gate.
     """
+    from st123.datamodels.hst import filter_paths_for_stage
+
     jhat = Path(jhat_dir)
     raw_dir = jhat.parent / 'raw'
     if not raw_dir.is_dir():
@@ -3132,7 +3204,7 @@ def collect_unaligned_hst_raw_frames(jhat_dir: PathLike) -> list[Path]:
         if hst_science_rootname(path) in have:
             continue
         found.append(path.resolve())
-    return found
+    return filter_paths_for_stage(found, stage='mosaic-collect-raw')
 
 
 def _collect_hst_jhat_frames(
@@ -3174,16 +3246,8 @@ def _collect_hst_jhat_frames(
             continue
         seen.add(key)
         uniq.append(path)
+    # Shared ingest: EXPFLAG + grism/prism + WFC3/IR (via filter_paths_for_stage).
     frames = filter_paths_for_stage(uniq, stage='mosaic-collect')
-    from st123.datamodels.hst import filter_unusable_wfc3_ir_frames
-
-    frames, ir_dropped = filter_unusable_wfc3_ir_frames(frames)
-    if ir_dropped:
-        logger.warning(
-            'mosaic-collect: dropped %d unusable WFC3/IR frame(s); %d remain',
-            len(ir_dropped),
-            len(frames),
-        )
     kept, dropped = _drop_catastrophic_jhat_frames(
         frames, context=str(jhat.name)
     )
@@ -3466,7 +3530,8 @@ def _prepare_filter_drizzle(
     leftovers and drops frames that remain partial after heal.
 
     Returns a record with ``status`` ``ready`` (drizzle inputs in
-    ``drizzle_imgs``) or ``failed``.
+    ``drizzle_imgs``), ``skipped`` (all inputs rejected by EXPFLAG /
+    WFC3-IR quality gates), or ``failed``.
     """
     from st123.stages.alignment.hst_jhat import (
         HST_INTERNAL_ALIGN_MAX_ARCSEC,
@@ -3503,30 +3568,30 @@ def _prepare_filter_drizzle(
         'assume_aligned': bool(assume_aligned),
     }
     try:
-        from st123.datamodels.hst import (
-            filter_paths_for_stage,
-            filter_unusable_wfc3_ir_frames,
-        )
+        from st123.datamodels.hst import filter_paths_for_stage
 
-        # EXPFLAG + WFC3/IR MEF/EXPTIME gates. ST123INT is a group stamp
-        # (unsafe per-frame); visit outliers use --drop-outlier-visits.
+        # Shared ingest: EXPFLAG + grism/prism + WFC3/IR. ST123INT is a
+        # group stamp (unsafe per-frame); visit outliers use
+        # --drop-outlier-visits.
         drizzle_imgs = filter_paths_for_stage(
             list(imgs),
             stage=f'mosaic-{inst}-{filt}',
         )
-        drizzle_imgs, ir_dropped = filter_unusable_wfc3_ir_frames(drizzle_imgs)
-        if ir_dropped:
+        if not drizzle_imgs:
+            # Filter-only short/EXPFLAG IR or spectroscopy-only groups:
+            # soft-skip rather than counting a mosaic failure.
+            record['status'] = 'skipped'
+            record['error'] = (
+                f'No frames remain for {inst}/{filt} after imaging '
+                f'quality filtering'
+            )
             logger.warning(
-                'mosaic %s/%s: dropped %d unusable WFC3/IR frame(s)',
+                'mosaic %s/%s: soft-skip (no frames after imaging '
+                'quality filtering)',
                 inst,
                 filt,
-                len(ir_dropped),
             )
-        if not drizzle_imgs:
-            raise RuntimeError(
-                f'No frames remain for {inst}/{filt} after EXPFLAG / '
-                f'WFC3-IR quality filtering'
-            )
+            return record
         if assume_aligned:
             record['harmonize'] = {
                 'ok': True,
@@ -3805,15 +3870,8 @@ def _filter_drizzle_worker(job: dict) -> dict:
         record['output'] = str(product)
         record['status'] = 'ok'
         record['frames'] = [str(p) for p in drizzle_imgs]
-        # Tagged per-filter list only here - parallel workers must not race on
-        # the shared dolphot_frames.txt (merged after all jobs finish).
-        tagged = out / f'dolphot_frames_{inst}_{filt}.txt'
-        tagged.write_text(
-            f'# group={int(group_id)} box={box_id}\n'
-            f'# instrument={inst} filter={filt}\n'
-            f'# ref {Path(product).resolve()}\n'
-            + ''.join(f'{Path(p).resolve()}\n' for p in drizzle_imgs)
-        )
+        # Parent process merges into box.json after all workers finish (avoids
+        # parallel races on the shared ledger).
         logger.info('Wrote %s (%d frames)', product, len(drizzle_imgs))
 
         if bool(job.get('visit_coadds')):
@@ -4073,13 +4131,25 @@ def _drizzle_box_groups(
     ok = [r for r in results if r['status'] == 'ok']
     if ok:
         best = ok[0]
-        # Rebuild merged dolphot_frames.txt after parallel filter writers finish.
+        # Rebuild merged dolphot section in box.json after parallel drizzle.
         merged_frames: list[Path] = []
         for r in ok:
             merged_frames.extend(Path(p) for p in (r.get('frames') or []))
         if not merged_frames:
             merged_frames = [Path(p) for p in all_box_frames]
         best = _best_ok_coadd_record(ok)
+        # Per-filter ledger rows first (no worker races), then merged dolphot.
+        for r in ok:
+            _write_group_frame_list(
+                out,
+                refimage=Path(r['output']),
+                frames=[Path(p) for p in (r.get('frames') or [])],
+                instrument=r['instrument'],
+                filt=r['filter'],
+                group=group_id,
+                box=box_id,
+                merge=True,
+            )
         _write_group_frame_list(
             out,
             refimage=Path(best['output']),
@@ -4090,16 +4160,30 @@ def _drizzle_box_groups(
             box=box_id,
             merge=True,
         )
+        from st123.stages.mosaic.box_ledger import record_coadd, update_box_qa
+
+        for r in ok:
+            try:
+                record_coadd(
+                    out,
+                    r['output'],
+                    instrument=r.get('instrument'),
+                    filt=r.get('filter'),
+                    group=group_id,
+                    box=box_id,
+                    mission='hst',
+                )
+            except Exception as exc:
+                logger.debug('Could not record coadd in ledger: %s', exc)
         unify = None
         if assume_aligned:
-            # Align owns registration. Still run L3 QA; if a coadd is off
-            # the shared frame (classic WFPC2 ~1" pipeline WCS that visit
-            # retie refused), unify rather than keeping the residual.
+            # Align owns registration. Run catalog-only L3 QA for reporting;
+            # never launch mosaic unify from a QA fail (morphology false
+            # offsets used to burn runtime without clearer WCS).
             from st123.stages.alignment.frame_qa import (
                 build_frame_qa,
                 read_frame_qa,
                 warn_if_frame_qa_soft,
-                write_frame_qa,
             )
             from st123.stages.alignment.hst_jhat import validate_hst_coadds_alignment
 
@@ -4118,13 +4202,6 @@ def _drizzle_box_groups(
                     'reason': 'assume_aligned',
                 }
                 try:
-                    import json
-
-                    qa_path = out / 'astrometric_frame_qa.json'
-                    qa_path.write_text(
-                        json.dumps(unify, indent=2, default=str) + '\n'
-                    )
-                    unify['qa_path'] = str(qa_path)
                     jhat_qa = None
                     for parent in (
                         out.parent.parent / 'jhat_hst',
@@ -4154,9 +4231,21 @@ def _drizzle_box_groups(
                         extra={
                             'mosaic_coadd_qa': final_qa,
                             'assume_aligned': True,
+                            'unify': {
+                                'ok': True,
+                                'skipped_shift': True,
+                                'reason': 'assume_aligned',
+                            },
                         },
                     )
-                    write_frame_qa(out, mosaic_qa)
+                    qa_path = update_box_qa(
+                        out,
+                        mosaic_qa,
+                        group=group_id,
+                        box=box_id,
+                        mission='hst',
+                    )
+                    unify['qa_path'] = str(qa_path)
                     warn_if_frame_qa_soft(
                         mosaic_qa,
                         log=logger,
@@ -4169,29 +4258,37 @@ def _drizzle_box_groups(
                         float(final_qa.get('max_abs_arcsec') or 0.0),
                     )
                 except Exception as exc:
-                    logger.warning(
-                        'Could not write astrometric_frame_qa.json: %s', exc
-                    )
+                    logger.warning('Could not write box ledger QA: %s', exc)
             else:
+                # Align owns registration under assume_aligned. Do not launch
+                # mosaic unify from L3 QA fails -- that path was driven by
+                # galaxy-peak / multi-peak false offsets (tens to hundreds of
+                # arcsec) and blew runtime without clearer WCS.
                 logger.warning(
                     'L3 QA failed under assume_aligned (max |Delta|=%.3f"); '
-                    'running astrometric unify',
+                    'keeping align WCS (no mosaic unify)',
                     float(final_qa.get('max_abs_arcsec') or 0.0),
                 )
-                unify = _unify_or_keep_coadds(
-                    ok=ok,
-                    out=out,
-                    group_id=group_id,
-                    box_id=box_id,
-                    num_cores=num_cores,
-                    final_pixfrac=final_pixfrac,
-                    final_scale=final_scale,
-                    preferred_abs_ref=preferred_abs_ref,
-                    output_wcs=output_wcs,
-                    assume_aligned=assume_aligned,
-                    final_qa=final_qa,
-                    reason='assume_aligned_qa_failed',
-                )
+                unify = {
+                    'ok': False,
+                    'abs_ref': None,
+                    'iterations': 0,
+                    'final_qa': final_qa,
+                    'qa_path': None,
+                    'skipped_shift': True,
+                    'reason': 'assume_aligned_keep_align_wcs',
+                }
+                try:
+                    qa_path = update_box_qa(
+                        out,
+                        unify,
+                        group=group_id,
+                        box=box_id,
+                        mission='hst',
+                    )
+                    unify['qa_path'] = str(qa_path)
+                except Exception as exc:
+                    logger.warning('Could not write box ledger QA: %s', exc)
         else:
             unify = _unify_or_keep_coadds(
                 ok=ok,

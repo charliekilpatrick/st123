@@ -103,9 +103,9 @@ def _sky_footprint_coords(path: str | Path) -> np.ndarray:
     """
     Return ``(N, 2)`` RA/Dec vertices covering every SCI chip.
 
-    Unions per-SCI ``S_REGION`` polygons when available (ACS/WFC, WFC3/UVIS),
-    otherwise falls back to the WCS footprint of each SCI and takes the
-    convex hull so dual-chip MEFs are not truncated to a single CCD.
+    Unions the WCS footprint of every readout chip (ACS/WFC, WFC3/UVIS
+    including subarrays, WFPC2). Takes the convex hull when those chips
+    are disjoint so the vertex list is a single ring.
     """
     from st123.stages.mosaic.footprints import sky_polygons_from_fits
 
@@ -162,7 +162,7 @@ def mosaic_box_dirname(box_id: int | str) -> str:
     return f'ref_{box_id}'
 
 
-# Persisted shared sky stamp for each ``ref_*`` box (JWST + HST inherit this).
+# Legacy stamp FITS basename (migrated into box.json on read).
 STAMP_WCS_BASENAME = 'stamp_wcs.fits'
 
 
@@ -527,50 +527,49 @@ def wcs_without_observatory(box_wcs: wcs.WCS) -> wcs.WCS:
 
 def write_stamp_wcs(outdir: str | Path, box_wcs: wcs.WCS) -> Path:
     """
-    Persist the shared stamp WCS for a ``ref_*`` box.
+    Persist the shared stamp WCS for a ``ref_*`` box into ``box.json``.
 
     Stores WCS keywords plus ``MOSNX``/``MOSNY`` (no full-size image data).
-    JWST and HST remosaics load this file so products stay on one sky grid.
+    JWST and HST remosaics load the ledger so products stay on one sky grid.
     """
-    out = Path(outdir)
-    out.mkdir(parents=True, exist_ok=True)
-    path = out / STAMP_WCS_BASENAME
-    nx, ny = box_wcs.pixel_shape or (
-        int(box_wcs._naxis[0]),
-        int(box_wcs._naxis[1]),
-    )
-    hdr = _ensure_pc_cdelt_header(box_wcs.to_header(relax=True), box_wcs)
-    strip_header_obsgeo(hdr)
-    hdr['MOSNX'] = (int(nx), 'Stamp NAXIS1 (pixels)')
-    hdr['MOSNY'] = (int(ny), 'Stamp NAXIS2 (pixels)')
-    hdr['STAMPWCS'] = (True, 'Shared mosaic stamp WCS')
-    fits.PrimaryHDU(header=hdr).writeto(path, overwrite=True)
-    return path
+    from st123.stages.mosaic.box_ledger import update_stamp_wcs
+
+    return update_stamp_wcs(outdir, box_wcs)
 
 
 def load_stamp_wcs(outdir: str | Path) -> wcs.WCS | None:
     """
-    Load a persisted stamp WCS from ``stamp_wcs.fits`` or a boxed ``*_i2d``.
+    Load a persisted stamp WCS from ``box.json`` (or legacy ``stamp_wcs.fits``).
 
-    Returns ``None`` when neither is available.
+    Falls back to a boxed ``*_i2d`` when neither ledger nor legacy stamp exists.
+    Returns ``None`` when unavailable.
     """
     import warnings
 
     from astropy.wcs import FITSFixedWarning
 
+    from st123.stages.mosaic.box_ledger import (
+        read_box_ledger,
+        stamp_wcs_from_dict,
+        update_stamp_wcs,
+    )
+
     out = Path(outdir)
+    ledger = read_box_ledger(out)
+    if ledger and ledger.get('stamp_wcs'):
+        stamp = stamp_wcs_from_dict(ledger['stamp_wcs'])
+        if stamp is not None:
+            return stamp
+
     stamp_path = out / STAMP_WCS_BASENAME
     if stamp_path.is_file():
         rewrite = False
-        # Header-only stamp, not a science MEF -- skip datamodel sanitize
-        # (that would *add* OBSGEO-L/B/H from XYZ).
+        # Legacy header-only stamp -- migrate into box.json on read.
         with fits.open(stamp_path, memmap=False) as hdul:
             hdr = hdul[0].header.copy()
             nx = int(hdr.get('MOSNX') or hdr.get('NAXIS1') or 0)
             ny = int(hdr.get('MOSNY') or hdr.get('NAXIS2') or 0)
             rewrite = strip_header_obsgeo(hdr)
-            # Header-only stamps are stored with NAXIS=0; seed 2-D axis cards
-            # before WCS() so Astropy does not warn about axes vs image.
             if nx > 0 and ny > 0:
                 hdr['NAXIS'] = 2
                 hdr['NAXIS1'] = nx
@@ -582,9 +581,22 @@ def load_stamp_wcs(outdir: str | Path) -> wcs.WCS | None:
             if nx > 0 and ny > 0:
                 stamp.pixel_shape = (nx, ny)
                 stamp._naxis = [nx, ny]
-        if rewrite and nx > 0 and ny > 0:
-            # Persist the sanitized stamp so later workers do not obsfix.
-            write_stamp_wcs(out, stamp)
+        # Best-effort migrate into box.json. assign_stable_box_ids only needs
+        # the WCS in memory; do not crash when the box dir is not writable
+        # (e.g. shared trees owned by another user).
+        if nx > 0 and ny > 0:
+            try:
+                update_stamp_wcs(out, stamp)
+            except OSError as exc:
+                logger.warning(
+                    'Could not migrate legacy %s under %s into box.json '
+                    '(%s); continuing with in-memory stamp WCS',
+                    STAMP_WCS_BASENAME,
+                    out.name,
+                    exc,
+                )
+        elif rewrite:
+            pass
         return stamp
 
     for pattern in (
@@ -614,7 +626,7 @@ def ensure_box_stamp_wcs(
     bbox=None,
 ) -> wcs.WCS:
     """
-    Resolve the shared stamp WCS for *box*, writing ``stamp_wcs.fits`` if needed.
+    Resolve the shared stamp WCS for *box*, writing ``box.json`` if needed.
 
     Prefers an on-disk stamp (stable across replans), else slices *mosaic_wcs*
     / ``box.wcs`` by *bbox* / ``box.bbox``. Updates ``box.wcs`` and ``box.bbox``
@@ -1962,73 +1974,28 @@ def write_dolphot_frame_list(
     merge: bool = True,
 ) -> str:
     """
-    Write a manifest of coadd + JHAT frames for ``dolphot-prep`` mosaic discovery.
+    Record coadd + JHAT frames for ``dolphot-prep`` in the box ledger.
 
-    When *merge* is True and ``dolphot_frames.txt`` already exists (e.g. HST
-    remosaic wrote it first), keep prior frame paths and prefer a JWST
-    ``*_i2d.fits`` as ``# ref`` so ``nircammask`` stays valid.
-
-    Parameters
-    ----------
-    box_outdir : str
-        Mosaic box directory (``reference/group_G/ref_B`` or ``.../ref_full``).
-    refimage : str
-        Path to the coadd ``*_i2d.fits`` reference.
-    frames : sequence
-        JHAT frame paths belonging to this box.
-    group : int, optional
-        Group index used by ``dolphot-prep`` for ``phot_{group}_{box}``.
-    box : int or str, optional
-        Box index (``0``, ``1``, ...) or :data:`FULL_GROUP_LABEL` (``'full'``).
-    merge : bool, optional
-        If True (default), union frames with an existing manifest.
+    When *merge* is True, union with frames already in ``box.json`` and prefer
+    a JWST ``*_i2d.fits`` as the dolphot reference when present.
 
     Returns
     -------
     str
-        Path to ``dolphot_frames.txt``.
+        Path to ``box.json``.
     """
-    outdir = Path(box_outdir)
-    outdir.mkdir(parents=True, exist_ok=True)
-    out = outdir / 'dolphot_frames.txt'
-    existing: list[str] = []
-    if merge and out.is_file():
-        try:
-            for line in out.read_text(encoding='utf-8').splitlines():
-                s = line.strip()
-                if not s or s.startswith('#'):
-                    continue
-                existing.append(str(Path(s).resolve()))
-        except OSError:
-            existing = []
-    frame_paths = sorted(
-        {
-            str(Path(p).resolve())
-            for p in existing + [str(p) for p in frames]
-        }
-    )
-    ref_out = Path(refimage).resolve()
-    # Prefer any on-disk JWST i2d (requested ref first, then SW-ish names).
-    if not str(ref_out).lower().endswith('_i2d.fits') or not ref_out.is_file():
-        i2ds = sorted(outdir.glob('coadd_*_i2d.fits'))
-        if i2ds:
-            def _rank(p: Path) -> tuple[int, str]:
-                name = p.name.lower()
-                for i, key in enumerate(
-                    ('f150w2', 'f200w', 'f150w', 'f115w', 'f090w', 'f070w')
-                ):
-                    if f'_{key}_' in name:
-                        return (i, name)
-                return (99, name)
+    from st123.stages.mosaic.box_ledger import update_dolphot_manifest
 
-            i2ds.sort(key=_rank)
-            ref_out = i2ds[0].resolve()
-    with open(out, 'w', encoding='utf-8') as fh:
-        fh.write(f'# group={int(group)} box={box}\n')
-        fh.write(f'# ref {ref_out}\n')
-        for path in frame_paths:
-            fh.write(f'{path}\n')
-    return str(out)
+    path = update_dolphot_manifest(
+        box_outdir,
+        refimage=refimage,
+        frames=frames,
+        group=group,
+        box=box,
+        mission='jwst',
+        merge=merge,
+    )
+    return str(path)
 
 
 @dataclass
@@ -2086,7 +2053,7 @@ def plan_mosaic_boxes(
 
     Groups come from footprint connectivity (:func:`~st123.utils.helpers.edit_visits_groups`);
     boxes are recursive ``N_max`` splits (or one ``ref_full`` when *full_group*).
-    Each box stores a sliced shared stamp WCS (``stamp_wcs.fits``) so JWST and
+    Each box stores a sliced shared stamp WCS (``box.json``) so JWST and
     HST remosaics share one sky grid. Integer ``ref_N`` ids are matched to
     existing on-disk stamps by sky center so replans do not renumber regions.
     When *footprint_weights* is ``auto`` and not *full_group*, overlapping
@@ -2231,14 +2198,16 @@ def plan_existing_box(
     """
     Build a one-box mosaic plan from an existing coadd stamp directory.
 
-    Uses ``stamp_wcs.fits`` when present, else a boxed ``*_i2d.fits`` (prefer
-    F150W2/F200W) as the shared sky WCS so remosaics keep the on-disk stamp
-    without re-running overlap box-splitting.
+    Uses ``box.json`` stamp WCS when present (or legacy ``stamp_wcs.fits`` /
+    a boxed ``*_i2d.fits``, prefer F150W2/F200W) as the shared sky WCS so
+    remosaics keep the on-disk stamp without re-running overlap box-splitting.
 
     Frames must overlap the stamp FoV. Pass *require_coverage_ra* /
     *require_coverage_dec* to also require that each frame cover a sky
     point (typically the stamp center).
     """
+    from st123.stages.mosaic.box_ledger import BOX_LEDGER_NAME, read_box_ledger
+
     base = Path(base_dir)
     out = Path(box_outdir)
     if not out.is_dir():
@@ -2247,10 +2216,14 @@ def plan_existing_box(
     stamp_wcs = load_stamp_wcs(out)
     if stamp_wcs is None:
         raise FileNotFoundError(
-            f'no {STAMP_WCS_BASENAME} or coadd_*_i2d.fits stamp in {out}'
+            f'no {BOX_LEDGER_NAME} stamp_wcs / {STAMP_WCS_BASENAME} / '
+            f'coadd_*_i2d.fits stamp in {out}'
         )
-    stamp_label = STAMP_WCS_BASENAME
-    if not (out / STAMP_WCS_BASENAME).is_file():
+    ledger = read_box_ledger(out)
+    if ledger and ledger.get('stamp_wcs'):
+        stamp_label = BOX_LEDGER_NAME
+    else:
+        stamp_label = BOX_LEDGER_NAME
         for pattern in (
             'coadd_*_f150w2_i2d.fits',
             'coadd_*_f200w_i2d.fits',
@@ -2610,10 +2583,12 @@ def harmonize_jwst_frames_to_ref(
     ncores: int = 1,
 ) -> dict[str, Any]:
     """
-    Shift JHAT CRVALs onto a common absolute reference (coadd or frame).
+    Shift JHAT frames onto a common absolute reference (coadd or frame).
 
-    Uses the same 2-D histogram sky-offset estimator as HST L3 unify. Designed
-    to remove cross-program / cross-filter NIRCam systematics before mosaicing.
+    Uses the same 2-D histogram sky-offset estimator as HST L3 unify, then
+    applies the shift via :func:`apply_sky_translation` so JWST GWCS (Image3)
+    and FITS CRVAL stay in sync. Designed to remove cross-program /
+    cross-filter NIRCam systematics before mosaicing.
 
     Parameters
     ----------
@@ -2629,7 +2604,7 @@ def harmonize_jwst_frames_to_ref(
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     from st123.stages.alignment.hst_jhat import measure_hst_sky_offset_2dhist
-    from st123.stages.mosaic.hst_drizzle import apply_sky_shift_to_fits
+    from st123.stages.alignment.wcs_shift import apply_sky_translation
 
     ref = Path(abs_ref)
     report: dict[str, Any] = {
@@ -2707,16 +2682,18 @@ def harmonize_jwst_frames_to_ref(
             return row
         dra_deg = -float(off['dra_deg'])
         ddec_deg = -float(off['ddec_deg'])
-        apply_sky_shift_to_fits(
+        # JWST Image3 / drizzle consume GWCS; CRVAL-only leave ~100+ mas dual-WCS.
+        status = apply_sky_translation(
             fp,
             dra_deg,
             ddec_deg,
             comment='st123: JWST box harmonize to abs_ref',
         )
-        row['applied'] = True
+        row['applied'] = bool(status.get('ok'))
+        row['apply_method'] = status.get('method')
         row['dra_arcsec'] = -float(off['dra_arcsec'])
         row['ddec_arcsec'] = -float(off['ddec_arcsec'])
-        row['_status'] = 'shifted'
+        row['_status'] = 'shifted' if status.get('ok') else 'fail_apply'
         return row
 
     n_workers = max(1, min(int(ncores), len(frame_list)))
@@ -2797,6 +2774,7 @@ def unify_jwst_astrometric_frame(
 
     from st123.datamodels.instrument import InstrumentDataModel
     from st123.stages.alignment.hst_jhat import measure_hst_sky_offset_2dhist
+    from st123.stages.alignment.wcs_shift import apply_sky_translation
     from st123.stages.mosaic.hst_drizzle import apply_sky_shift_to_fits
 
     out = Path(outdir)
@@ -2873,16 +2851,23 @@ def unify_jwst_astrometric_frame(
         frames = _jwst_asn_members(out, filt) if filt else []
         n_l2 = 0
         for fp in frames:
-            n_l2 += apply_sky_shift_to_fits(
+            st = apply_sky_translation(
                 fp, dra_deg, ddec_deg, comment='st123: JWST L2 unify'
             )
+            if st.get('ok'):
+                n_l2 += 1
         # Keep shared stamp WCS locked: never walk coadd CRVAL when box_wcs
         # is set; remosaic onto the stamp instead.
         do_remosaic = bool(remosaic) or box_wcs is not None
         if box_wcs is None:
-            apply_sky_shift_to_fits(
+            # Coadds may be FITS-only; try GWCS path then CRVAL.
+            st_l3 = apply_sky_translation(
                 coadd, dra_deg, ddec_deg, comment='st123: JWST L3 unify'
             )
+            if not st_l3.get('ok'):
+                apply_sky_shift_to_fits(
+                    coadd, dra_deg, ddec_deg, comment='st123: JWST L3 unify'
+                )
         row['applied'] = True
         row['n_l2'] = n_l2
         row['dra_arcsec'] = -float(off['dra_arcsec'])
@@ -2959,16 +2944,13 @@ def unify_jwst_astrometric_frame(
     report['final_max_abs_arcsec'] = final_max
     report['ok'] = final_max <= float(max_residual_arcsec)
     report['apply_shifts'] = bool(apply_shifts)
-    qa_path = out / 'jwst_astrometric_frame_qa.json'
-    qa_path.write_text(json.dumps(report, indent=2, default=str))
-    report['qa_path'] = str(qa_path)
     try:
         from st123.stages.alignment.frame_qa import (
             build_frame_qa,
             read_frame_qa,
             warn_if_frame_qa_soft,
-            write_frame_qa,
         )
+        from st123.stages.mosaic.box_ledger import update_box_qa
 
         jhat_qa = None
         for parent in (out.parent.parent / 'jhat', out.parent / 'jhat'):
@@ -2991,16 +2973,18 @@ def unify_jwst_astrometric_frame(
             frames=(jhat_qa.get('frames') if jhat_qa else None),
             extra={'mosaic_coadd_qa': report, 'assume_aligned': not apply_shifts},
         )
-        write_frame_qa(out, mosaic_qa)
+        qa_path = update_box_qa(out, mosaic_qa, mission='jwst')
+        report['qa_path'] = str(qa_path)
         warn_if_frame_qa_soft(mosaic_qa, log=logger, context=out.name)
     except Exception as exc:
-        logger.warning('Could not write JWST mosaic frame_qa.json: %s', exc)
+        logger.warning('Could not write JWST mosaic box ledger QA: %s', exc)
+        report['qa_path'] = None
     logger.info(
         'JWST unify %s: final max |Delta|=%.1f mas (limit %.1f mas) -> %s',
         out.name,
         final_max * 1000.0,
         float(max_residual_arcsec) * 1000.0,
-        qa_path,
+        report.get('qa_path'),
     )
     return report
 

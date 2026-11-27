@@ -286,8 +286,8 @@ def test_visit_cross_filter_applies_to_all_frames(tmp_path: Path):
     }
 
 
-def test_visit_cross_filter_falls_back_to_image_xcorr(tmp_path: Path):
-    """Catalog 2dhist can fail; image lock still ties filters (clinic #7/#11)."""
+def test_visit_cross_filter_does_not_fall_back_to_image_xcorr(tmp_path: Path):
+    """Catalog failure soft-skips; morphology is not a relative fallback (rule 9)."""
     from st123.stages.alignment.hst_jhat import harmonize_hst_visits_across_filters
 
     f814 = _dual_sci_frame(tmp_path / 'ieec43abq_jhat.fits')
@@ -303,16 +303,6 @@ def test_visit_cross_filter_falls_back_to_image_xcorr(tmp_path: Path):
         hdul.flush()
 
     fail = {'ok': False, 'abs_arcsec': 0.0, 'error': 'no peak'}
-    xcorr = {
-        'ok': True,
-        'method': 'image_xcorr',
-        'dra_deg': 0.05 / 3600.0,
-        'ddec_deg': 0.0,
-        'dra_arcsec': 0.05,
-        'ddec_arcsec': 0.0,
-        'abs_arcsec': 0.05,
-        'n_inner': 5000,
-    }
     with (
         patch(
             'st123.stages.alignment.hst_jhat.measure_hst_sky_offset_2dhist',
@@ -324,7 +314,6 @@ def test_visit_cross_filter_falls_back_to_image_xcorr(tmp_path: Path):
         ),
         patch(
             'st123.stages.alignment.hst_jhat.measure_hst_sky_offset_image_xcorr',
-            return_value=xcorr,
         ) as mock_xc,
         patch(
             'st123.stages.alignment.hst_jhat.apply_common_abs_shift_vs_ref',
@@ -334,9 +323,9 @@ def test_visit_cross_filter_falls_back_to_image_xcorr(tmp_path: Path):
         report = harmonize_hst_visits_across_filters([f814, f555], abs_ref=None)
 
     assert report['ok'] is True
-    mock_xc.assert_called()
+    mock_xc.assert_not_called()
     rel = report['visits'][0]['relative']
-    assert any(r.get('applied') and r.get('method') == 'image_xcorr' for r in rel)
+    assert any(r.get('skipped') or not r.get('applied') for r in rel)
 
 
 def test_visit_cross_filter_soft_skips_when_relative_fails(tmp_path: Path):

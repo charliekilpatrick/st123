@@ -173,6 +173,18 @@ def test_link_source_all_uses_download_tree(tmp_path: Path):
     assert roots == [acs, wfc3]
 
 
+def test_instrument_raw_dir_euclid_case(tmp_path: Path):
+    """ESA layout uses ``download/Euclid``; callers often pass ``EUCLID``."""
+    nisp = tmp_path / 'download' / 'Euclid' / 'NISP'
+    nisp.mkdir(parents=True)
+    assert instrument_raw_dir(tmp_path, 'NISP', telescope='EUCLID') == nisp
+    assert instrument_raw_dir(tmp_path, 'NISP', telescope='euclid') == nisp
+    roots = resolve_link_source_dirs(
+        base_dir=tmp_path, telescope='euclid', instrument='ALL'
+    )
+    assert roots == [nisp]
+
+
 def test_dataset_label_from_base_dir(tmp_path: Path):
     root = tmp_path / 'NGC3310'
     (root / 'JWST').mkdir(parents=True)
@@ -389,6 +401,13 @@ def test_link_raw_accepts_instruments_list():
     )
     assert link_raw.resolve_cli_instruments(all_tel) == ['ALL']
 
+    # --telescope alone (no --instruments) links every folder under that tree.
+    euclid = parser.parse_args(
+        ['--base-dir', '/data/proj', '--telescope', 'euclid']
+    )
+    assert euclid.instruments is None
+    assert link_raw.resolve_cli_instruments(euclid) == ['ALL']
+
 
 def test_link_raw_legacy_datadir_symlinkdir():
     parser = link_raw.create_parser()
@@ -412,7 +431,11 @@ def test_expand_mission_instruments_aliases():
         'ACS',
         'WFC3',
         'WFPC2',
+        'VIS',
+        'NISP',
     ]
+    assert expand_mission_instruments(['euclid']) == ['VIS', 'NISP']
+    assert resolve_photometry_instrument(['euclid']) == 'euclid'
     assert resolve_instruments(['hst', 'NIRCAM']) == [
         'ACS',
         'WFC3',

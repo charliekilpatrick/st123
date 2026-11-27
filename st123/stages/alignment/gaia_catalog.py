@@ -31,8 +31,14 @@ TAP_GAIA_DR2 = 'gaiadr2.gaia_source'
 
 GaiaBackend = Literal['auto', 'vizier', 'tap']
 
-# Shared field catalog under ``<reduction>/gaia/``.
-GAIA_CACHE_DIRNAME = 'gaia'
+# Shared field catalog. Prefer ``<reduction>/catalogs/`` (canonical); fall
+# back to legacy ``<reduction>/gaia/`` for older trees.
+GAIA_CACHE_DIRNAME = 'catalogs'
+GAIA_CACHE_DIRNAME_LEGACY = 'gaia'
+
+# Process-level field cache set by :func:`ensure_gaia_catalog` / visit prefetch
+# so JHAT's image-free ``get_GAIA_sources(ra,dec,radius)`` reuses one cone.
+_FIELD_GAIA_CACHE_DIR: Path | None = None
 
 # Floor on field-cone radius so sparse / small-FOV HST visits still pull enough
 # Gaia for gaia_simple and absolute checks (NGC 3913-like fields need ~0.1 deg).
@@ -143,21 +149,37 @@ def _image_cone(
 ) -> tuple[SkyCoord, u.Quantity]:
     """Return cone center and radius covering the science footprint."""
     dm = as_datamodel(image)
-    with dm.open(memmap=True) as im:
+    # memmap=False: JWST cal/JHAT with BZERO/BSCALE cannot build ImageModel maps.
+    with dm.open(memmap=False) as im:
         hdr = im['SCI'].header
         nx = int(hdr['NAXIS1'])
         ny = int(hdr['NAXIS2'])
 
         if telescope == 'jwst':
-            # Lazy: JWST GWCS stack is heavy; HST callers never enter here.
-            from jwst.datamodels import ImageModel
+            try:
+                from jwst.datamodels import ImageModel
 
-            image_model = ImageModel(im)
+                image_model = ImageModel(im)
+                wcs = image_model.meta.wcs
+                if wcs is None:
+                    raise ValueError('meta.wcs is None')
 
-            def pix_to_world(x, y):
-                return image_model.meta.wcs(x, y)
+                def pix_to_world(x, y):
+                    return wcs(x, y)
 
-            ra0, dec0 = pix_to_world(nx / 2.0 - 1, ny / 2.0 - 1)
+                ra0, dec0 = pix_to_world(nx / 2.0 - 1, ny / 2.0 - 1)
+            except Exception as wcs_exc:
+                logger.warning(
+                    'Gaia cone: JWST WCS failed for %s (%s); using CRVAL/CD',
+                    Path(image).name,
+                    wcs_exc,
+                )
+                ra0 = float(hdr.get('CRVAL1') or im[0].header.get('CRVAL1'))
+                dec0 = float(hdr.get('CRVAL2') or im[0].header.get('CRVAL2'))
+                scale = _approx_plate_scale_deg(hdr)
+                half = scale * 0.5 * float(np.hypot(nx, ny))
+                coord0 = SkyCoord(ra0, dec0, unit=(u.deg, u.deg), frame='icrs')
+                return coord0, float(half * 1.1) * u.deg
         elif telescope == 'hst':
             # Bare WCS(hdr) fails on ACS/WFC3 flc when CPDIS lookup tables
             # need the open HDUList (sn2004g field-cache abort).
@@ -325,12 +347,22 @@ def find_reduction_dir(path: PathLike) -> Path | None:
 
     Recognizes a directory named ``reduction``, or one containing the usual
     markers (``raw/``, ``jhat/``, ``reference/``, ``reference_prelim/``,
-    ``gaia/``).
+    ``catalogs/``, ``gaia/``).
     """
     p = Path(path).expanduser().resolve()
     if p.is_file():
         p = p.parent
-    markers = ('raw', 'jhat', 'reference', 'reference_prelim', GAIA_CACHE_DIRNAME, 'align')
+    markers = (
+        'raw',
+        'jhat',
+        'jhat_hst',
+        'jhat_jwst',
+        'reference',
+        'reference_prelim',
+        GAIA_CACHE_DIRNAME,
+        GAIA_CACHE_DIRNAME_LEGACY,
+        'align',
+    )
     for cand in (p, *p.parents):
         if cand.name == 'reduction':
             return cand
@@ -342,12 +374,44 @@ def find_reduction_dir(path: PathLike) -> Path | None:
     return None
 
 
-def default_gaia_cache_dir(path: PathLike) -> Path | None:
-    """Return ``<reduction>/gaia`` for *path*, or ``None`` if unknown."""
+def set_field_gaia_cache_dir(cache_dir: PathLike | None) -> Path | None:
+    """Publish the active field Gaia cache directory for JHAT lookups."""
+    global _FIELD_GAIA_CACHE_DIR
+    if cache_dir is None:
+        _FIELD_GAIA_CACHE_DIR = None
+        return None
+    _FIELD_GAIA_CACHE_DIR = Path(cache_dir).expanduser().resolve()
+    return _FIELD_GAIA_CACHE_DIR
+
+
+def get_field_gaia_cache_dir() -> Path | None:
+    """Return the process-level field Gaia cache directory, if set."""
+    return _FIELD_GAIA_CACHE_DIR
+
+
+def default_gaia_cache_dir(path: PathLike | None = None) -> Path | None:
+    """
+    Return the field Gaia cache directory.
+
+    Preference: process-level cache from :func:`set_field_gaia_cache_dir`,
+    then ``<reduction>/catalogs``, then legacy ``<reduction>/gaia``.
+    """
+    if _FIELD_GAIA_CACHE_DIR is not None:
+        return _FIELD_GAIA_CACHE_DIR
+    if path is None:
+        return None
     reduction = find_reduction_dir(path)
     if reduction is None:
         return None
-    return reduction / GAIA_CACHE_DIRNAME
+    catalogs = reduction / GAIA_CACHE_DIRNAME
+    legacy = reduction / GAIA_CACHE_DIRNAME_LEGACY
+    # Prefer catalogs/ when it already holds a Gaia cache or when legacy is
+    # absent; otherwise keep reading the legacy gaia/ tree.
+    ecsv_new, _, _ = gaia_cache_paths(catalogs)
+    ecsv_old, _, _ = gaia_cache_paths(legacy)
+    if ecsv_new.is_file() or not ecsv_old.is_file():
+        return catalogs
+    return legacy
 
 
 def _load_cache_meta(meta_path: Path) -> dict | None:
@@ -827,10 +891,11 @@ def jhat_get_gaia_sources(
     columns=None,
 ):
     """
-    Drop-in for JHAT ``get_GAIA_sources`` using :func:`fetch_gaia_cone`.
+    Drop-in for JHAT ``get_GAIA_sources``.
 
-    Prefers Vizier, falls back to ESA TAP when Vizier is down. Returns
-    ``(dataframe, racol, deccol)`` matching JHAT's expected shape.
+    Reuses the process / field Gaia cache when it covers the requested cone
+    (one network query per field). Otherwise fetches via the AIP / ESA /
+    Vizier chain. Returns ``(dataframe, racol, deccol)`` matching JHAT.
     """
     import pandas as pd
     from astropy.time import Time
@@ -843,8 +908,22 @@ def jhat_get_gaia_sources(
         dr_key = 'gaiadr3'
     r_deg = float(radius_deg) * float(radius_factor)
     coord = SkyCoord(float(ra0), float(dec0), unit='deg', frame='icrs')
-    tb = fetch_gaia_cone(coord, r_deg * u.deg, dr=dr_key, backend='auto')
-    used = tb.meta.get('st123_gaia_backend', 'auto') if hasattr(tb, 'meta') else 'auto'
+    radius = r_deg * u.deg
+    tb: Table | None = None
+    used = 'network'
+    cache_dir = get_field_gaia_cache_dir()
+    if cache_dir is not None:
+        cached, meta = load_gaia_cache(cache_dir, dr=dr_key)
+        if (
+            cached is not None
+            and meta is not None
+            and _cache_covers(meta, coord, radius)
+        ):
+            tb = cached
+            used = f'field-cache:{cache_dir.name}'
+    if tb is None:
+        tb = fetch_gaia_cone(coord, radius, dr=dr_key, backend='auto')
+        used = tb.meta.get('st123_gaia_backend', 'auto') if hasattr(tb, 'meta') else 'auto'
     logger.info(
         'JHAT Gaia via %s: %d sources (r=%.4f deg)', used, len(tb), r_deg
     )
@@ -1002,10 +1081,13 @@ def ensure_gaia_catalog(
     """
     Ensure a field-level Gaia catalog exists for *images*.
 
-    Downloads once into ``<cache_dir>/<dr>.ecsv`` (default ``<reduction>/gaia/``)
-    via Vizier with ESA TAP fallback, and reuses the cache when the cone already
-    covers all footprints. Cone radius is at least *min_radius_deg*
-    (default 0.1 deg).
+    Downloads once into ``<cache_dir>/<dr>.ecsv`` (default
+    ``<reduction>/catalogs/``) and reuses the cache when the cone already
+    covers all footprints. Also writes ``<dr>_radec.txt`` for downstream
+    tools. Cone radius is at least *min_radius_deg* (default 0.1 deg).
+
+    Sets the process-level field cache so JHAT's ``get_GAIA_sources`` reuses
+    the same cone without a second network query.
     """
     paths = [Path(p).expanduser() for p in images]
     if not paths:
@@ -1014,14 +1096,43 @@ def ensure_gaia_catalog(
         cache_dir = default_gaia_cache_dir(paths[0])
     if cache_dir is None:
         raise ValueError(
-            'could not locate reduction/gaia cache dir; pass cache_dir= explicitly'
+            'could not locate reduction/catalogs cache dir; pass cache_dir= explicitly'
         )
     cache_dir = Path(cache_dir)
+    set_field_gaia_cache_dir(cache_dir)
+    ecsv, meta_path, _ = gaia_cache_paths(cache_dir, dr=dr)
+    table, meta = load_gaia_cache(cache_dir, dr=dr)
+    # Seed catalogs/ from legacy reduction/gaia/ before any cone work.
+    if table is None:
+        reduction = find_reduction_dir(paths[0])
+        if reduction is not None:
+            legacy = reduction / GAIA_CACHE_DIRNAME_LEGACY
+            if legacy.resolve() != cache_dir.resolve():
+                leg_table, leg_meta = load_gaia_cache(legacy, dr=dr)
+                if leg_table is not None and leg_meta is not None:
+                    logger.info(
+                        'Migrating legacy Gaia cache %s -> %s (%d sources)',
+                        legacy,
+                        cache_dir,
+                        len(leg_table),
+                    )
+                    ecsv = _save_gaia_cache(
+                        leg_table,
+                        cache_dir=cache_dir,
+                        coord=SkyCoord(
+                            float(leg_meta['ra']),
+                            float(leg_meta['dec']),
+                            unit='deg',
+                            frame='icrs',
+                        ),
+                        radius=float(leg_meta['radius_deg']) * u.deg,
+                        dr=dr,
+                        backend=str(leg_meta.get('backend') or 'legacy'),
+                    )
+                    table, meta = load_gaia_cache(cache_dir, dr=dr)
     coord, radius = _union_cone(
         paths, telescope=telescope, min_radius_deg=min_radius_deg
     )
-    ecsv, meta_path, _ = gaia_cache_paths(cache_dir, dr=dr)
-    table, meta = load_gaia_cache(cache_dir, dr=dr)
     if (
         not force
         and table is not None

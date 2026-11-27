@@ -297,6 +297,19 @@ def test_discover_megacatalog_phot_files(tmp_path: Path):
     assert found == [nircam, miri, hst]
 
 
+def test_discover_megacatalog_phot_files_euclid_only(tmp_path: Path):
+    from st123.stages.photometry.megacatalog import discover_megacatalog_phot_files
+
+    project = tmp_path / 'NGC'
+    euclid = _write_filter_catalog(
+        project / 'dolphot' / 'euclid_0_0',
+        filt='EUCLID_VIS',
+        xy_mags=[(10.0, 20.0, '20.0')],
+    )
+    found = discover_megacatalog_phot_files(project, group=0, box='0')
+    assert found == [euclid]
+
+
 def test_build_megacatalog_nircam_master_fill(tmp_path: Path):
     pytest.importorskip('h5py')
     from st123.stages.photometry.megacatalog import build_megacatalog

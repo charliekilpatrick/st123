@@ -270,7 +270,16 @@ def test_parse_instruments_comma_and_space():
     assert resolve_instruments(['jwst', 'hst']) == resolve_instruments(
         ['NIRCAM', 'MIRI', 'ACS', 'WFC3', 'WFPC2']
     )
-    assert resolve_instruments(['all']) == resolve_instruments(['jwst', 'hst'])
+    assert resolve_instruments(['all']) == [
+        'NIRCAM',
+        'MIRI',
+        'ACS',
+        'WFC3',
+        'WFPC2',
+        'VIS',
+        'NISP',
+    ]
+    assert resolve_instruments(['euclid']) == ['VIS', 'NISP']
 
 
 def test_parse_telescopes_multi_and_comma():

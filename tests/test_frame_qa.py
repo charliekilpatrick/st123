@@ -146,8 +146,9 @@ def test_frame_qa_catastrophic_at_250_mas():
             {'path': 'jey342bkq_jhat.fits', 'n_calibrators': 470, 'dispersion_mas': 12.0},
         ],
     )
-    assert FRAME_CATASTROPHIC_TOL_ARCSEC == pytest.approx(0.2)
+    assert FRAME_CATASTROPHIC_TOL_ARCSEC == pytest.approx(0.5)
     assert is_catastrophic_alignment(0.316, 16, peer_n_calibrators=470)
+    assert not is_catastrophic_alignment(0.316, 200, peer_n_calibrators=470)
     assert not is_catastrophic_alignment(0.040, 20, peer_n_calibrators=470)
     assert not is_catastrophic_alignment(0.070, 20, peer_n_calibrators=470)
     assert report['catastrophic']['ok'] is False
@@ -156,46 +157,35 @@ def test_frame_qa_catastrophic_at_250_mas():
     assert warn_if_frame_qa_soft(report) is False
 
 
-def test_trusted_abs_residual_prefers_image_peak():
+def test_trusted_abs_residual_is_catalog_only():
+    """Morphology fields must not override catalog dispersion (rule 9)."""
     t = trusted_abs_residual_arcsec(
         {
             'dispersion_mas': 316.5,
             'n_calibrators': 14,
             'image_peak_arcsec': 0.081,
             'image_residual_arcsec': 0.0,
-            'image_xcorr': {'n_inner': 0},
+            'image_xcorr': {'n_inner': 5000},
         }
     )
-    assert t['method'] == 'image_peak'
-    assert t['residual_arcsec'] == pytest.approx(0.081)
-    assert abs_ok(0.081, method='image_peak')
-    assert not abs_ok(0.15, method='image_peak')
-    empty_xcorr = trusted_abs_residual_arcsec(
-        {
-            'dispersion_mas': 316.5,
-            'n_calibrators': 14,
-            'image_residual_arcsec': 0.0,
-            'image_xcorr': {'n_inner': 0},
-        }
-    )
-    assert empty_xcorr['method'] == 'catalog_residual'
-    assert empty_xcorr['residual_arcsec'] == pytest.approx(0.3165)
+    assert t['method'] == 'catalog_residual'
+    assert t['residual_arcsec'] == pytest.approx(0.3165)
+    assert not abs_ok(0.3165, method='catalog_residual')
 
 
-def test_frame_qa_image_peak_clears_crowded_catalog():
-    """NGC 337 F606W: 316 mas phot NN after a ~80 mas galaxy-peak lock."""
+def test_frame_qa_crowded_catalog_not_catastrophic_when_healthy():
+    """~316 mas phot NN with healthy n_cal is soft, not a reject."""
     report = build_frame_qa(
         mission='hst',
         residual_mas=316.5,
-        n_calibrators=14,
+        n_calibrators=200,
         abs_method='catalog_residual',
         max_delta_mas=2.8,
         frames=[
             {
                 'path': 'j9np06y0q_jhat.fits',
-                'n_calibrators': 14,
+                'n_calibrators': 200,
                 'dispersion_mas': 316.5,
-                'image_peak_arcsec': 0.081,
             },
             {
                 'path': 'jey342bkq_jhat.fits',
@@ -204,23 +194,33 @@ def test_frame_qa_image_peak_clears_crowded_catalog():
             },
         ],
     )
-    assert report['abs']['method'] == 'image_peak'
-    assert report['abs']['residual_mas'] == pytest.approx(81.0)
-    assert report['abs']['ok'] is True
-    assert report['abs']['tol_arcsec'] == pytest.approx(FRAME_L3_SOFT_TOL_ARCSEC)
+    assert report['abs']['method'] == 'catalog_residual'
+    assert report['abs']['residual_mas'] == pytest.approx(316.5)
+    assert report['abs']['ok'] is False
     assert report['catastrophic']['ok'] is True
-    assert report['ok'] is True
-    assert report['mosaic_ok'] is True
+    assert report['mosaic_ok'] is False  # abs soft-fail, but not catastrophic
     assert frame_qa_is_catastrophic(report) is False
-    assert warn_if_frame_qa_soft(report) is True
 
 
 def test_peer_sparse_false_lock_is_catastrophic():
-    # Residual below 200 mas but n_cal is a tiny fraction of healthy peers.
+    # Residual below hard gate but n_cal is a tiny fraction of healthy peers.
     assert is_catastrophic_alignment(0.090, 16, peer_n_calibrators=470)
     assert not is_catastrophic_alignment(0.054, 16, peer_n_calibrators=470)
+    # Gaia 2dhist with healthy peak count is a hard veto.
     assert is_catastrophic_alignment(
-        0.040, 400, gaia_residual_arcsec=2.48, n_gaia=80
+        0.040,
+        400,
+        gaia_residual_arcsec=2.48,
+        n_gaia=80,
+        gaia_method='gaia_2dhist',
+    )
+    # Crowded gaia_match NN is ignored even with large n.
+    assert not is_catastrophic_alignment(
+        0.040,
+        400,
+        gaia_residual_arcsec=2.48,
+        n_gaia=80,
+        gaia_method='gaia_match',
     )
     assert not is_catastrophic_alignment(
         0.040, 400, gaia_residual_arcsec=2.48, n_gaia=3
@@ -475,18 +475,21 @@ def test_drop_catastrophic_rescues_least_bad(tmp_path: Path):
     b = tmp_path / 'b_jhat.fits'
     fits.PrimaryHDU(np.zeros((8, 8), dtype=np.float32)).writeto(a)
     fits.PrimaryHDU(np.zeros((8, 8), dtype=np.float32)).writeto(b)
+    # Explicit ST123CAT reject with residual under the keep-cap -> rescue.
     with fits.open(a, mode='update') as hdul:
         hdul[0].header['JWDISPD'] = 0.280
         hdul[0].header['JWNCAL'] = 18
+        hdul[0].header['ST123CAT'] = True
         hdul.flush()
     with fits.open(b, mode='update') as hdul:
         hdul[0].header['JWDISPD'] = 0.320
         hdul[0].header['JWNCAL'] = 18
+        hdul[0].header['ST123CAT'] = True
         hdul.flush()
     kept, rejected = _drop_catastrophic_jhat_frames(
         [a, b], context='unit-test'
     )
-    assert len(kept) == 2  # n_frames <= 3 keeps all under 0.5"
+    assert len(kept) == 2  # n_frames <= 3 keeps all under keep-cap
     assert any(r.get('catastrophic_kept') for r in rejected)
     # Above the keep cap: no rescue.
     c = tmp_path / 'c_jhat.fits'
@@ -494,6 +497,7 @@ def test_drop_catastrophic_rescues_least_bad(tmp_path: Path):
     with fits.open(c, mode='update') as hdul:
         hdul[0].header['JWDISPD'] = 0.900
         hdul[0].header['JWNCAL'] = 18
+        hdul[0].header['ST123CAT'] = True
         hdul.flush()
     kept2, rejected2 = _drop_catastrophic_jhat_frames([c], context='unit-test')
     assert kept2 == []
@@ -514,34 +518,30 @@ def test_filter_keeps_st123cat_false_despite_crowded_phot(tmp_path: Path):
     assert dropped == []
 
 
-def test_filter_keeps_st123xc_despite_catalog_rms(tmp_path: Path):
-    """WFPC2 catalog RMS 350 mas with 0\" xcorr leftover is mosaic-safe."""
+def test_filter_keeps_crowded_catalog_under_hard_gate(tmp_path: Path):
+    """Catalog RMS 350 mas with healthy n_cal is under the 500 mas gate."""
     path = tmp_path / 'u29r5201t_jhat.fits'
     fits.PrimaryHDU(np.zeros((8, 8), dtype=np.float32)).writeto(path)
     with fits.open(path, mode='update') as hdul:
         hdul[0].header['JWDISPD'] = 0.350
         hdul[0].header['JWNCAL'] = 25
-        hdul[0].header['ST123CAT'] = True
-        hdul[0].header['ST123PK'] = 2.88
-        hdul[0].header['ST123XC'] = 0.0
-        hdul[0].header['ST123XI'] = 2386
         hdul.flush()
     kept, dropped = filter_catastrophic_jhat_frames([path])
     assert kept == [path.resolve()]
     assert dropped == []
 
 
-def test_filter_keeps_st123pk_despite_crowded_phot(tmp_path: Path):
+def test_filter_drops_explicit_st123cat(tmp_path: Path):
     recovered = tmp_path / 'j9np06y0q_jhat.fits'
     fits.PrimaryHDU(np.zeros((8, 8), dtype=np.float32)).writeto(recovered)
     with fits.open(recovered, mode='update') as hdul:
         hdul[0].header['JWDISPD'] = 0.316
-        hdul[0].header['JWNCAL'] = 14
-        hdul[0].header['ST123PK'] = 0.081
+        hdul[0].header['JWNCAL'] = 200
+        hdul[0].header['ST123CAT'] = True
         hdul.flush()
     kept, dropped = filter_catastrophic_jhat_frames([recovered])
-    assert kept == [recovered.resolve()]
-    assert dropped == []
+    assert kept == []
+    assert [p for p, _ in dropped] == [recovered.resolve()]
 
 
 def test_world_to_pixel_quiet_returns_nan_not_warnings():
@@ -892,8 +892,68 @@ def test_sky_offset_all_pairs_recovers_shift_nn_misses():
     assert allp['ok'] is True
     assert allp['abs_arcsec'] == pytest.approx(2.85, abs=0.3)
     assert allp['peak_mode'] == 'outer'
+    assert allp['n_sources'] >= 20
+    assert allp['dispersion_arcsec'] < 0.15
     # NN snaps to the 0.4" decoys and never forms the 2.5" peak.
     assert (not nn['ok']) or nn['abs_arcsec'] < 1.0
+
+
+def test_select_2dhist_keeps_a_tight_solution():
+    """A tight peak inside the first radius is not replaced by a wider window."""
+    from st123.stages.alignment.hst_jhat import select_2dhist_offset
+
+    rng = np.random.default_rng(1)
+    n_true = 40
+    dra = np.concatenate(
+        [
+            np.full(n_true, 1.20) + rng.normal(0, 0.02, n_true),
+            rng.uniform(-25, 25, 80),
+        ]
+    )
+    ddec = np.concatenate(
+        [
+            np.full(n_true, -0.40) + rng.normal(0, 0.02, n_true),
+            rng.uniform(-25, 25, 80),
+        ]
+    )
+    idx = np.concatenate([np.arange(n_true), np.arange(80) + 1000])
+    st = select_2dhist_offset(
+        dra, ddec, start_arcsec=5.0, source_index=idx, min_peak=4
+    )
+    assert st['ok'] is True
+    assert st['abs_arcsec'] == pytest.approx(1.26, abs=0.2)
+    assert st['search_radius_arcsec'] == pytest.approx(5.0)
+    assert st['n_sources'] >= 30
+    assert st['dispersion_arcsec'] < 0.1
+
+
+def test_select_2dhist_expands_until_the_clump_is_inside():
+    """A 7" clump is invisible at 5" and is kept once the radius reaches it."""
+    from st123.stages.alignment.hst_jhat import select_2dhist_offset
+
+    rng = np.random.default_rng(2)
+    n_true = 30
+    dra = np.concatenate(
+        [
+            np.full(4, 0.80) + rng.normal(0, 0.02, 4),
+            np.full(n_true, 6.90) + rng.normal(0, 0.03, n_true),
+        ]
+    )
+    ddec = np.concatenate(
+        [
+            np.full(4, 0.20) + rng.normal(0, 0.02, 4),
+            np.full(n_true, 0.40) + rng.normal(0, 0.03, n_true),
+        ]
+    )
+    idx = np.arange(dra.size)
+    st = select_2dhist_offset(
+        dra, ddec, start_arcsec=5.0, source_index=idx, min_peak=4
+    )
+    assert st['ok'] is True
+    assert st['abs_arcsec'] == pytest.approx(6.91, abs=0.25)
+    assert st['search_radius_arcsec'] >= 10.0
+    assert st['n_sources'] >= 20
+    assert st['dispersion_arcsec'] < 0.12
 
 
 def test_fft_xcorr_recovers_pixel_shift():
@@ -908,7 +968,7 @@ def test_fft_xcorr_recovers_pixel_shift():
     assert dx == 4
 
 
-def test_quality_is_catastrophic_honors_gaia_residual():
+def test_quality_is_catastrophic_honors_gaia_2dhist():
     from st123.stages.alignment.hst_jhat import _quality_is_catastrophic
 
     q = {
@@ -916,34 +976,38 @@ def test_quality_is_catastrophic_honors_gaia_residual():
         'n_calibrators': 400,
         'gaia_residual_arcsec': 2.48,
         'n_gaia': 80,
+        'gaia_method': 'gaia_2dhist',
         'catastrophic': True,
     }
     assert _quality_is_catastrophic(q, peer_n_calibrators=400)
     q['catastrophic'] = False
+    q['abs_method'] = 'visit_sibling'
     assert not _quality_is_catastrophic(q, peer_n_calibrators=400)
     del q['catastrophic']
+    del q['abs_method']
     assert _quality_is_catastrophic(q, peer_n_calibrators=400)
     q['gaia_residual_arcsec'] = 0.03
     assert not _quality_is_catastrophic(q, peer_n_calibrators=400)
 
 
-def test_quality_is_catastrophic_image_peak_overrides_gaia():
-    """Crowded-galaxy Gaia NN must not reject a verified nucleus lock."""
+def test_quality_is_catastrophic_ignores_gaia_match_and_morphology():
+    """Crowded gaia_match / galaxy-peak must not drive reject (rule 9)."""
     from st123.stages.alignment.hst_jhat import _quality_is_catastrophic
 
     q = {
         'dispersion_mas': 316.5,
-        'n_calibrators': 14,
+        'n_calibrators': 200,
         'gaia_residual_arcsec': 8.32,
         'n_gaia': 200,
+        'gaia_method': 'gaia_match',
         'image_peak_arcsec': 0.182,
         'image_residual_arcsec': 0.158,
     }
     assert not _quality_is_catastrophic(q, peer_n_calibrators=400)
 
 
-def test_quality_is_catastrophic_sparse_xcorr_does_not_clear_bad_peak():
-    """sn2004g F658N: peak 34\" + xcorr 50 mas n_inner=857 must stay catastrophic."""
+def test_quality_is_catastrophic_morphology_does_not_clear_flag():
+    """Explicit catastrophic stays set; morphology cannot soft-clear (rule 9)."""
     from st123.stages.alignment.hst_jhat import _quality_is_catastrophic
 
     q = {
@@ -951,15 +1015,13 @@ def test_quality_is_catastrophic_sparse_xcorr_does_not_clear_bad_peak():
         'n_calibrators': 50,
         'gaia_residual_arcsec': 0.93,
         'n_gaia': 386,
+        'gaia_method': 'gaia_match',
         'image_peak_arcsec': 34.1,
         'image_residual_arcsec': 0.050,
-        'image_xcorr': {'abs_arcsec': 0.050, 'n_inner': 857},
+        'image_xcorr': {'abs_arcsec': 0.050, 'n_inner': 12000},
         'catastrophic': True,
     }
     assert _quality_is_catastrophic(q, peer_n_calibrators=400)
-    # Dense overlap may still override a bad peak.
-    q['image_xcorr'] = {'abs_arcsec': 0.050, 'n_inner': 12000}
-    assert not _quality_is_catastrophic(q, peer_n_calibrators=400)
 
 
 def test_recover_catastrophic_hst_jhat_applies_gaia_shift(tmp_path: Path):
@@ -1384,8 +1446,8 @@ def test_l3_qa_fails_zero_match_pair(tmp_path: Path):
     assert report['failed_pairs'][0]['n_match'] == 0
 
 
-def test_l3_qa_accepts_uv_when_nucleus_image_locked(tmp_path: Path):
-    """UV/optical with no catalog stars is OK when galaxy peak is within tol."""
+def test_l3_qa_soft_keeps_uv_optical_without_catalog(tmp_path: Path):
+    """UV/optical with no catalog stars soft-keeps (align owns UV_GAIA)."""
     from st123.stages.alignment.hst_jhat import validate_hst_coadds_alignment
 
     a = tmp_path / 'coadd_0_0_acs_f814w_drc.fits'
@@ -1400,29 +1462,9 @@ def test_l3_qa_accepts_uv_when_nucleus_image_locked(tmp_path: Path):
         'ddec_arcsec': 0.0,
         'method': 'none',
     }
-    peak_locked = {
-        'ok': True,
-        'method': 'smooth_peak',
-        'n_match': 1,
-        'abs_arcsec': 0.16,
-        'dra_arcsec': 0.10,
-        'ddec_arcsec': 0.12,
-    }
     with (
         patch(
             'st123.stages.alignment.hst_jhat.measure_hst_sky_offset_2dhist',
-            return_value=miss,
-        ),
-        patch(
-            'st123.stages.alignment.hst_jhat.measure_hst_sky_offset_smooth_peak',
-            return_value=peak_locked,
-        ),
-        patch(
-            'st123.stages.alignment.hst_jhat.measure_hst_sky_offset_multi_peak',
-            return_value=miss,
-        ),
-        patch(
-            'st123.stages.alignment.hst_jhat.measure_hst_sky_offset_image_xcorr',
             return_value=miss,
         ),
         patch(
@@ -1436,49 +1478,35 @@ def test_l3_qa_accepts_uv_when_nucleus_image_locked(tmp_path: Path):
     ):
         report = validate_hst_coadds_alignment([a, b])
     assert report['ok'] is True
-    assert report['failed_pairs'] == []
-    assert report['pairs'][0]['method'] == 'smooth_peak'
+    assert report['failed_pairs'][0]['soft'] is True
+    assert report['failed_pairs'][0]['reason'] == 'uv_sparse'
 
 
-def test_l3_qa_hard_fails_uv_with_large_nucleus_offset(tmp_path: Path):
-    """sn2020MMZ-class: UV nucleus tens of arcsec off must not soft-pass."""
+def test_l3_qa_soft_keeps_uv_large_catalog_residual(tmp_path: Path):
+    """UV/optical catalog residual above optical tol is soft, not a hard fail."""
     from st123.stages.alignment.hst_jhat import validate_hst_coadds_alignment
 
     a = tmp_path / 'coadd_0_0_acs_f814w_drc.fits'
     b = tmp_path / 'coadd_0_0_wfc3_f275w_drc.fits'
     a.write_bytes(b'')
     b.write_bytes(b'')
-    peak_bad = {
-        'ok': False,
-        'error': 'offset exceeds search',
-        'method': 'smooth_peak',
-        'n_match': 1,
-        'abs_arcsec': 54.0,
-        'dra_arcsec': 50.0,
-        'ddec_arcsec': -20.0,
+    cat = {
+        'ok': True,
+        'n_match': 5,
+        'peak_count': 5,
+        'abs_arcsec': 0.20,
+        'dra_arcsec': -0.18,
+        'ddec_arcsec': -0.08,
+        'method': '2dhist',
     }
-    miss = {
-        'ok': False,
-        'n_match': 0,
-        'abs_arcsec': 0.0,
-        'dra_arcsec': 0.0,
-        'ddec_arcsec': 0.0,
-        'method': 'none',
-    }
-    with (
-        patch(
-            'st123.stages.alignment.hst_jhat.measure_hst_sky_offset_smooth_peak',
-            return_value=peak_bad,
-        ),
-        patch(
-            'st123.stages.alignment.hst_jhat.measure_hst_sky_offset_multi_peak',
-            return_value=miss,
-        ),
+    with patch(
+        'st123.stages.alignment.hst_jhat.measure_hst_sky_offset_2dhist',
+        return_value=cat,
     ):
         report = validate_hst_coadds_alignment([a, b])
-    assert report['ok'] is False
-    assert report['failed_pairs'][0]['reason'] == 'image_offset'
-    assert report['failed_pairs'][0]['abs_arcsec'] == pytest.approx(54.0)
+    assert report['ok'] is True
+    assert report['failed_pairs'][0]['soft'] is True
+    assert report['failed_pairs'][0]['reason'] == 'uv_sparse'
 
 
 def test_visit_sibling_salvage_recovers_catastrophic(tmp_path: Path):
@@ -1611,10 +1639,10 @@ def test_polish_catastrophic_hst_via_abs_xcorr(tmp_path: Path):
 
     pre = {
         'ok': True,
-        'abs_arcsec': 0.25,
-        'dra_deg': 0.25 / 3600.0,
+        'abs_arcsec': 0.55,
+        'dra_deg': 0.55 / 3600.0,
         'ddec_deg': 0.0,
-        'dra_arcsec': 0.25,
+        'dra_arcsec': 0.55,
         'ddec_arcsec': 0.0,
         'n_inner': 50000,
         'sci_ext': 1,
@@ -1778,97 +1806,41 @@ def test_multi_peak_recovers_false_single_star_lock(tmp_path: Path):
     assert multi['abs_arcsec'] == pytest.approx(12.369, abs=1.0)
 
 
-def test_l3_qa_fails_when_multi_peak_finds_false_lock(tmp_path: Path):
-    """Single-peak ~0\" must not soft-pass when multi-peak+xcorr agree on tens of arcsec."""
+def test_l3_qa_fails_optical_catalog_offset(tmp_path: Path):
+    """Optical/optical catalog residual above tol hard-fails L3 QA."""
     from st123.stages.alignment.hst_jhat import validate_hst_coadds_alignment
 
     a = tmp_path / 'coadd_0_0_acs_f555w_drc.fits'
     b = tmp_path / 'coadd_0_0_acs_f814w_drc.fits'
     a.write_bytes(b'')
     b.write_bytes(b'')
-    peak_locked = {
+    cat_bad = {
         'ok': True,
-        'method': 'smooth_peak',
-        'n_match': 1,
-        'abs_arcsec': 0.0,
-        'dra_arcsec': 0.0,
-        'ddec_arcsec': 0.0,
+        'method': '2dhist',
+        'n_match': 40,
+        'peak_count': 40,
+        'abs_arcsec': 0.32,
+        'dra_arcsec': -0.24,
+        'ddec_arcsec': -0.21,
     }
-    multi_bad = {
-        'ok': True,
-        'method': 'multi_peak',
-        'n_match': 2,
-        'peak_count': 2,
-        'abs_arcsec': 32.0,
-        'dra_arcsec': -24.0,
-        'ddec_arcsec': -21.0,
-    }
-    xcorr_bad = {
-        'ok': True,
-        'method': 'image_xcorr',
-        'n_match': 5000,
-        'n_inner': 5000,
-        'abs_arcsec': 31.8,
-        'dra_arcsec': -23.8,
-        'ddec_arcsec': -20.9,
-    }
-    with (
-        patch(
-            'st123.stages.alignment.hst_jhat.measure_hst_sky_offset_smooth_peak',
-            return_value=peak_locked,
-        ),
-        patch(
-            'st123.stages.alignment.hst_jhat.measure_hst_sky_offset_multi_peak',
-            return_value=multi_bad,
-        ),
-        patch(
-            'st123.stages.alignment.hst_jhat.measure_hst_sky_offset_image_xcorr',
-            return_value=xcorr_bad,
-        ),
+    with patch(
+        'st123.stages.alignment.hst_jhat.measure_hst_sky_offset_2dhist',
+        return_value=cat_bad,
     ):
         report = validate_hst_coadds_alignment([a, b])
     assert report['ok'] is False
-    assert report['failed_pairs'][0]['reason'] == 'image_offset'
-    assert report['failed_pairs'][0]['method'] == 'multi_peak'
-    assert report['failed_pairs'][0]['abs_arcsec'] == pytest.approx(32.0)
+    assert report['failed_pairs'][0]['abs_arcsec'] == pytest.approx(0.32)
+    assert report['method_policy'] == 'catalog_only'
 
 
-def test_l3_qa_accepts_when_xcorr_rejects_false_multi(tmp_path: Path):
-    """sn2020mmz-class: multi~3\" with locked nuclei+xcorr must soft-pass."""
+def test_l3_qa_accepts_optical_catalog_lock(tmp_path: Path):
+    """Optical/optical catalog residual within tol passes."""
     from st123.stages.alignment.hst_jhat import validate_hst_coadds_alignment
 
     a = tmp_path / 'coadd_0_0_acs_f555w_drc.fits'
     b = tmp_path / 'coadd_0_0_acs_f814w_drc.fits'
     a.write_bytes(b'')
     b.write_bytes(b'')
-    peak_locked = {
-        'ok': True,
-        'method': 'smooth_peak',
-        'n_match': 1,
-        'abs_arcsec': 0.088,
-        'dra_arcsec': 0.05,
-        'ddec_arcsec': 0.07,
-        'dra_deg': 0.0,
-        'ddec_deg': 0.0,
-    }
-    multi_false = {
-        'ok': True,
-        'method': 'multi_peak',
-        'n_match': 8,
-        'peak_count': 8,
-        'abs_arcsec': 3.237,
-        'dra_arcsec': 3.09,
-        'ddec_arcsec': 0.96,
-    }
-    xcorr_ok = {
-        'ok': True,
-        'method': 'image_xcorr',
-        'n_match': 5000,
-        'n_inner': 5000,
-        'abs_arcsec': 0.05,
-        'dra_arcsec': 0.03,
-        'ddec_arcsec': 0.04,
-    }
     cat_ok = {
         'ok': True,
         'method': '2dhist',
@@ -1877,239 +1849,11 @@ def test_l3_qa_accepts_when_xcorr_rejects_false_multi(tmp_path: Path):
         'dra_arcsec': 0.01,
         'ddec_arcsec': 0.01,
     }
-    with (
-        patch(
-            'st123.stages.alignment.hst_jhat.measure_hst_sky_offset_smooth_peak',
-            return_value=peak_locked,
-        ),
-        patch(
-            'st123.stages.alignment.hst_jhat.measure_hst_sky_offset_multi_peak',
-            return_value=multi_false,
-        ),
-        patch(
-            'st123.stages.alignment.hst_jhat.measure_hst_sky_offset_image_xcorr',
-            return_value=xcorr_ok,
-        ),
-        patch(
-            'st123.stages.alignment.hst_jhat.measure_hst_sky_offset_2dhist',
-            return_value=cat_ok,
-        ),
+    with patch(
+        'st123.stages.alignment.hst_jhat.measure_hst_sky_offset_2dhist',
+        return_value=cat_ok,
     ):
         report = validate_hst_coadds_alignment([a, b])
     assert report['ok'] is True
     assert report['failed_pairs'] == []
-
-
-def test_l3_qa_fails_25arcsec_galaxy_peak(tmp_path: Path):
-    from st123.stages.alignment.hst_jhat import validate_hst_coadds_alignment
-
-    a = tmp_path / 'coadd_f555w.fits'
-    b = tmp_path / 'coadd_f606w.fits'
-    a.write_bytes(b'')
-    b.write_bytes(b'')
-    peak = {
-        'ok': True,
-        'method': 'smooth_peak',
-        'n_match': 1,
-        'abs_arcsec': 25.784,
-        'dra_arcsec': -25.084,
-        'ddec_arcsec': 5.965,
-    }
-    miss = {
-        'ok': False,
-        'n_match': 0,
-        'abs_arcsec': 0.0,
-        'dra_arcsec': 0.0,
-        'ddec_arcsec': 0.0,
-        'method': 'none',
-    }
-    with (
-        patch(
-            'st123.stages.alignment.hst_jhat.measure_hst_sky_offset_smooth_peak',
-            return_value=peak,
-        ),
-        patch(
-            'st123.stages.alignment.hst_jhat.measure_hst_sky_offset_multi_peak',
-            return_value=miss,
-        ),
-    ):
-        report = validate_hst_coadds_alignment([a, b])
-    assert report['ok'] is False
-    assert report['failed_pairs'][0]['reason'] == 'image_offset'
-    assert report['failed_pairs'][0]['abs_arcsec'] == pytest.approx(25.784)
-    assert report['max_abs_arcsec'] == pytest.approx(25.784)
-
-
-def test_l3_qa_accepts_when_multi_peak_locked_despite_single_peak(tmp_path: Path):
-    """After star-field unify, single-peak can still disagree on which star is brightest."""
-    from st123.stages.alignment.hst_jhat import validate_hst_coadds_alignment
-
-    a = tmp_path / 'coadd_0_0_acs_f555w_drc.fits'
-    b = tmp_path / 'coadd_0_0_acs_f814w_drc.fits'
-    a.write_bytes(b'')
-    b.write_bytes(b'')
-    peak_bad = {
-        'ok': True,
-        'method': 'smooth_peak',
-        'n_match': 1,
-        'abs_arcsec': 32.0,
-        'dra_arcsec': -24.0,
-        'ddec_arcsec': -21.0,
-    }
-    multi_ok = {
-        'ok': True,
-        'method': 'multi_peak',
-        'n_match': 2,
-        'peak_count': 2,
-        'abs_arcsec': 0.03,
-        'dra_arcsec': 0.02,
-        'ddec_arcsec': 0.02,
-    }
-    cat_ok = {
-        'ok': True,
-        'method': '2dhist',
-        'n_match': 20,
-        'abs_arcsec': 0.02,
-        'dra_arcsec': 0.01,
-        'ddec_arcsec': 0.01,
-    }
-    with (
-        patch(
-            'st123.stages.alignment.hst_jhat.measure_hst_sky_offset_smooth_peak',
-            return_value=peak_bad,
-        ),
-        patch(
-            'st123.stages.alignment.hst_jhat.measure_hst_sky_offset_multi_peak',
-            return_value=multi_ok,
-        ),
-        patch(
-            'st123.stages.alignment.hst_jhat.measure_hst_sky_offset_2dhist',
-            return_value=cat_ok,
-        ),
-        patch(
-            'st123.stages.alignment.hst_jhat.measure_hst_sky_offset_image_xcorr',
-            return_value={'ok': False},
-        ),
-    ):
-        report = validate_hst_coadds_alignment([a, b])
-    assert report['ok'] is True
-    assert report['failed_pairs'] == []
-
-
-def test_arbitrate_rejects_false_multi_when_xcorr_locked():
-    """sn2020mmz: nuclei locked + multi~3\" must not apply when xcorr~0\"."""
-    from st123.stages.alignment.hst_jhat import arbitrate_hst_l3_sky_offset
-
-    peak = {
-        'ok': True,
-        'method': 'smooth_peak',
-        'abs_arcsec': 0.088,
-        'dra_arcsec': 0.05,
-        'ddec_arcsec': 0.07,
-        'dra_deg': 0.0,
-        'ddec_deg': 0.0,
-    }
-    multi = {
-        'ok': True,
-        'method': 'multi_peak',
-        'abs_arcsec': 3.237,
-        'dra_arcsec': 3.09,
-        'ddec_arcsec': 0.96,
-        'dra_deg': 0.00085,
-        'ddec_deg': 0.00027,
-    }
-    xcorr = {
-        'ok': True,
-        'method': 'image_xcorr',
-        'abs_arcsec': 0.05,
-        'dra_arcsec': 0.03,
-        'ddec_arcsec': 0.04,
-        'dra_deg': 0.0,
-        'ddec_deg': 0.0,
-        'n_inner': 5000,
-    }
-    out = arbitrate_hst_l3_sky_offset(peak, multi, xcorr)
-    assert out['ok'] is True
-    assert float(out['abs_arcsec']) < 1.0
-    assert out['arbiter'] == 'xcorr_rejects_multi'
-
-
-def test_arbitrate_applies_multi_when_xcorr_agrees():
-    """sn2021dbg: smooth~0 + multi~32\" with agreeing xcorr -> apply multi."""
-    from st123.stages.alignment.hst_jhat import arbitrate_hst_l3_sky_offset
-
-    peak = {
-        'ok': True,
-        'method': 'smooth_peak',
-        'abs_arcsec': 0.0,
-        'dra_arcsec': 0.0,
-        'ddec_arcsec': 0.0,
-        'dra_deg': 0.0,
-        'ddec_deg': 0.0,
-    }
-    multi = {
-        'ok': True,
-        'method': 'multi_peak',
-        'abs_arcsec': 32.0,
-        'dra_arcsec': -24.0,
-        'ddec_arcsec': -21.0,
-        'dra_deg': -24.0 / 3600.0,
-        'ddec_deg': -21.0 / 3600.0,
-    }
-    xcorr = {
-        'ok': True,
-        'method': 'image_xcorr',
-        'abs_arcsec': 31.5,
-        'dra_arcsec': -23.5,
-        'ddec_arcsec': -20.8,
-        'dra_deg': -23.5 / 3600.0,
-        'ddec_deg': -20.8 / 3600.0,
-        'n_inner': 8000,
-    }
-    out = arbitrate_hst_l3_sky_offset(peak, multi, xcorr)
-    assert out['ok'] is True
-    assert out['method'] == 'multi_peak'
-    assert float(out['abs_arcsec']) == pytest.approx(32.0)
-    assert out['arbiter'] == 'multi_xcorr_agree'
-
-
-def test_arbitrate_xcorr_breaks_false_multi_lock():
-    """After a bad multi apply: multi=0 but xcorr~3.7\" must still shift."""
-    from st123.stages.alignment.hst_jhat import arbitrate_hst_l3_sky_offset
-
-    peak = {
-        'ok': True,
-        'method': 'smooth_peak',
-        'abs_arcsec': 0.0,
-        'dra_arcsec': 0.0,
-        'ddec_arcsec': 0.0,
-        'dra_deg': 0.0,
-        'ddec_deg': 0.0,
-    }
-    multi = {
-        'ok': True,
-        'method': 'multi_peak',
-        'abs_arcsec': 0.0,
-        'dra_arcsec': 0.0,
-        'ddec_arcsec': 0.0,
-        'dra_deg': 0.0,
-        'ddec_deg': 0.0,
-        'peak_mode': 'core',
-        'peak_core': 8,
-        'peak_outer': 7,
-    }
-    xcorr = {
-        'ok': True,
-        'method': 'image_xcorr',
-        'abs_arcsec': 3.711,
-        'dra_arcsec': -3.541,
-        'ddec_arcsec': -1.110,
-        'dra_deg': -3.541 / 3600.0,
-        'ddec_deg': -1.110 / 3600.0,
-        'n_inner': 4910113,
-    }
-    out = arbitrate_hst_l3_sky_offset(peak, multi, xcorr)
-    assert out['ok'] is True
-    assert out['method'] == 'image_xcorr'
-    assert float(out['abs_arcsec']) == pytest.approx(3.711)
-    assert out['arbiter'] == 'xcorr_breaks_false_lock'
+    assert report['method_policy'] == 'catalog_only'

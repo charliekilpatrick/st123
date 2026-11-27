@@ -473,6 +473,13 @@ def filter_hst_observations(
 ) -> Table:
     """Apply standard HST imaging masks to a MAST observation table.
 
+    Drops slitless spectroscopy optical elements (``G102`` / ``G141`` /
+    ``G280`` / ``G800L``). Direct companions taken through ``GRISM*``
+    apertures still arrive as imaging-filter rows and are rejected later by
+    the shared ingest gate
+    (:func:`st123.datamodels.hst.filter_hst_imaging_for_stage`) in
+    ``link-raw`` / ``align`` / ``mosaic`` / ``dolphot-prep``.
+
     Parameters
     ----------
     obs_table : Table
@@ -496,6 +503,8 @@ def filter_hst_observations(
     Table
         Filtered table sorted by ``t_min``.
     """
+    from st123.datamodels.hst import is_hst_spectroscopic_filter
+
     masks = [
         [str(t).upper() == 'HST' for t in obs_table['obs_collection']],
         [str(p).upper() == 'IMAGE' for p in obs_table['dataproduct_type']],
@@ -507,6 +516,10 @@ def filter_hst_observations(
             for inst in obs_table['instrument_name']
         ],
         [str(f).upper() != 'DETECTION' for f in obs_table['filters']],
+        [
+            not is_hst_spectroscopic_filter(f)
+            for f in obs_table['filters']
+        ],
         [str(i).upper() != 'CALIBRATION' for i in obs_table['intentType']],
     ]
     if filters is not None:
@@ -530,6 +543,11 @@ def filter_jwst_observations(
 ) -> Table:
     """Apply standard JWST imaging masks to a MAST observation table.
 
+    Drops slitless spectroscopy (``GRISMR`` / ``GRISMC`` / ``GRISM`` tokens
+    in the ``filters`` column). Remaining non-imaging products are rejected
+    later by :func:`st123.datamodels.instrument.filter_paths_for_stage` via
+    :meth:`~st123.datamodels.instrument.InstrumentDataModel.is_imaging`.
+
     Parameters
     ----------
     obs_table : Table
@@ -549,6 +567,8 @@ def filter_jwst_observations(
         [str(t).upper() == 'JWST' for t in obs_table['obs_collection']],
         _instrument_contains(obs_table, instruments),
         [str(f).upper() != 'DETECTION' for f in obs_table['filters']],
+        # NIRCam GRISMR/GRISMC often still have dataproduct_type=IMAGE.
+        ['GRISM' not in str(f).upper() for f in obs_table['filters']],
         [str(i).upper() != 'CALIBRATION' for i in obs_table['intentType']],
         [str(t).upper() == 'IMAGE' for t in obs_table['dataproduct_type']],
     ]
