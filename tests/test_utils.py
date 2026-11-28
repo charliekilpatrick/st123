@@ -11,8 +11,15 @@ from astropy.io import fits
 from astropy.table import Table
 
 from helpers import make_wcs_header
+from st123.datamodels import (
+    HSTDataModel,
+    InstrumentDataModel,
+    JWSTDataModel,
+    MIRIDataModel,
+    NIRCamDataModel,
+)
 from st123 import utils as utils_pkg
-from st123.utils import helpers, link, settings
+from st123.utils import helpers, link
 
 
 def _write_jwst_cal(
@@ -84,21 +91,20 @@ def test_is_full_frame_miri(tmp_path: Path):
 # --- settings -----------------------------------------------------------------
 
 
-def test_settings_jhat_param_dicts():
-    for name in (
-        'strict_gaia_params',
-        'relaxed_gaia_params',
-        'strict_jwst_params',
-        'relaxed_jwst_params',
+def test_jhat_and_dolphot_params_on_datamodels():
+    for params in (
+        JWSTDataModel.JHAT_GAIA_STRICT,
+        JWSTDataModel.JHAT_GAIA_RELAXED,
+        JWSTDataModel.JHAT_STRICT,
+        JWSTDataModel.JHAT_RELAXED,
     ):
-        params = getattr(settings, name)
         assert isinstance(params, dict)
         assert params['telescope'] == 'jwst'
         assert 'd2d_max' in params
-    assert settings.strict_jwst_params['refcat_racol'] == 'ra'
-    assert 'FitSky' in settings.base_params
-    assert 'raper' in settings.short_params
-    assert 'raper' in settings.long_params
+    assert JWSTDataModel.JHAT_STRICT['refcat_racol'] == 'ra'
+    assert 'FitSky' in JWSTDataModel.DOLPHOT_BASE_PARAMS
+    assert 'raper' in NIRCamDataModel.DOLPHOT_SHORT_PARAMS
+    assert 'raper' in NIRCamDataModel.DOLPHOT_LONG_PARAMS
 
 
 # --- link ---------------------------------------------------------------------
@@ -194,6 +200,32 @@ def test_get_module_miri_and_nircam_without_module(tmp_path: Path):
     assert helpers.get_module(str(nrc)) == 'b'
 
 
+def test_get_filter_prefers_nircam_pupil_bandpass(tmp_path: Path):
+    dual = _write_jwst_cal(
+        tmp_path / 'nrcblong_dual.fits',
+        filt='F444W',
+        detector='NRCBLONG',
+        pupil='F405N',
+    )
+    assert helpers.get_filter(str(dual)) == 'f405n'
+
+    sw_dual = _write_jwst_cal(
+        tmp_path / 'nrcb1_f164n.fits',
+        filt='F150W2',
+        detector='NRCB1',
+        pupil='F164N',
+    )
+    assert helpers.get_filter(str(sw_dual)) == 'f164n'
+
+    wide = _write_jwst_cal(
+        tmp_path / 'nrcblong_f444w.fits',
+        filt='F444W',
+        detector='NRCBLONG',
+        pupil='CLEAR',
+    )
+    assert helpers.get_filter(str(wide)) == 'f444w'
+
+
 def test_get_filter_falls_back_to_filter2(tmp_path: Path):
     path = tmp_path / 'filt2.fits'
     primary = fits.PrimaryHDU()
@@ -252,7 +284,7 @@ def test_input_list_builds_obstable(tmp_path: Path):
         exptime=75.0,
         filt='F200W',
     )
-    # Need S_REGION for edit_visits_groups → get_sky_pgons
+    # Need S_REGION for edit_visits_groups -> get_sky_pgons
     for path in (a, b):
         with fits.open(path, mode='update') as hdul:
             wcs_hdr = hdul['SCI'].header
@@ -269,27 +301,77 @@ def test_input_list_builds_obstable(tmp_path: Path):
     assert len(obstable) == 2
     assert 'visit' in obstable.colnames
     assert 'group' in obstable.colnames
+    assert set(obstable['group']) == {0}
     assert set(obstable['filter']) == {'f150w', 'f200w'}
+
+    from st123.datamodels import as_datamodel
+
+    again = helpers.input_list([as_datamodel(a), as_datamodel(b)])
+    assert len(again) == 2
+    assert set(again['filter']) == {'f150w', 'f200w'}
+
+
+def test_assign_footprint_groups_requires_ten_percent():
+    """Join clusters only when the smaller footprint overlaps by >= 10%."""
+    from shapely.geometry import box
+
+    same = box(0, 0, 10, 10)
+    assert helpers.assign_footprint_groups([same, same]) == [0, 0]
+
+    # 1.9% of the smaller footprint (sn2017bzb ACS vs WFC3) stays split.
+    low = box(9.81, 0, 19.81, 10)
+    assert helpers.footprint_overlap_fraction(same, low) == pytest.approx(0.019)
+    assert helpers.assign_footprint_groups([same, low]) == [0, 1]
+
+    # 9% stays split (sn2017bzb WFPC2 u6eaa3 vs u29r31 is 9.1%).
+    nine = box(9.1, 0, 19.1, 10)
+    assert helpers.footprint_overlap_fraction(same, nine) == pytest.approx(0.09)
+    assert helpers.assign_footprint_groups([same, nine]) == [0, 1]
+
+    half = box(5, 0, 15, 10)
+    assert helpers.assign_footprint_groups([same, half]) == [0, 0]
+
+    # 16% of the smaller frame but only 7% of the larger one stays split.
+    # sn2017bzb: a WFPC2 corner covers ~7% of the ACS frame.
+    corner = box(9.3, 0, 11.3, 10)
+    assert helpers.footprint_overlap_fraction(same, corner) == pytest.approx(0.35)
+    assert helpers.footprint_mutual_overlap_fraction(same, corner) == pytest.approx(0.07)
+    assert helpers.assign_footprint_groups([same, corner]) == [0, 1]
+
+    # Nested small pointing inside a large mosaic merges via containment.
+    nested = box(2, 2, 4, 4)
+    assert helpers.footprint_overlap_fraction(same, nested) == pytest.approx(1.0)
+    assert helpers.footprint_mutual_overlap_fraction(same, nested) == pytest.approx(0.04)
+    assert helpers.assign_footprint_groups([same, nested]) == [0, 0]
+
+    # Chain: the third frame misses the seed but overlaps the bridge by 30%.
+    bridge = box(12, 0, 22, 10)
+    assert helpers.footprint_overlap_fraction(same, bridge) == 0.0
+    assert helpers.footprint_overlap_fraction(half, bridge) == pytest.approx(0.30)
+    assert helpers.assign_footprint_groups([same, half, bridge]) == [0, 0, 0]
+
+    far = box(100, 100, 110, 110)
+    groups = helpers.assign_footprint_groups([same, far, low])
+    assert len(set(groups)) == 3
 
 
 def test_package_reexports():
     assert callable(utils_pkg.parse_coord)
     assert callable(utils_pkg.input_list)
     assert callable(utils_pkg.create_symlink)
-    assert isinstance(utils_pkg.strict_jwst_params, dict)
-    assert 'F606W' in utils_pkg.acceptable_filters
-    # Expanded multi-mission filter catalog lives in settings
-    assert 'F200W' in utils_pkg.acceptable_filters  # JWST/NIRCam
-    assert 'F770W' in utils_pkg.acceptable_filters  # JWST/MIRI
-    assert 'F062' in utils_pkg.acceptable_filters  # Roman/WFI
-    assert 'VIS' in utils_pkg.acceptable_filters  # Euclid
-    assert utils_pkg.FILTERS_BY_INSTRUMENT['NIRCAM']['telescope'] == 'JWST'
-    assert utils_pkg.FILTERS_BY_INSTRUMENT['WFI']['telescope'] == 'Roman'
-    assert 'f606w' in utils_pkg.BEST_REFERENCE_FILTERS
+    known = InstrumentDataModel.all_filters()
+    assert 'F606W' in known
+    assert 'F200W' in known  # JWST/NIRCam
+    assert 'F770W' in known  # JWST/MIRI
+    assert 'F062' in known  # Roman/WFI
+    assert 'VIS' in known  # Euclid
+    assert NIRCamDataModel.telescope == 'JWST'
+    assert MIRIDataModel.FILTERS[0] == 'F560W'
+    assert 'f606w' in HSTDataModel.BEST_REFERENCE_FILTERS
 
 
 def test_pick_deepest_images_prefers_best_filter(tmp_path: Path):
-    """Prefer a ``BEST_REFERENCE_FILTERS`` band over a non-preferred band."""
+    """Prefer an :attr:`HSTDataModel.BEST_REFERENCE_FILTERS` band over a non-preferred band."""
     preferred = _write_jwst_cal(
         tmp_path / 'a_nrca1_cal.fits',
         filt='F606W',

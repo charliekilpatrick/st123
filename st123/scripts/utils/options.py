@@ -1,5 +1,15 @@
 """
-Unified CLI options for st123 console entry points.
+Unified CLI options API for st123 **stages**.
+
+Command-line units (``align``, ``mosaic``, ``download``, ``dolphot-prep``, ...)
+are stages, not pipelines. Every stage parser is built from
+:func:`create_parser` (the stage primitive's option constructor). Stage
+modules must not create a second ``ArgumentParser`` or call
+``add_argument``; they attach named ``add_*`` helpers from this module
+and read dests. Library packages never parse argv.
+
+Pipelines (sequences of stages) are a later layer and must not grow their
+own CLI parsers.
 
 Canonical path / runtime flags
 ------------------------------
@@ -9,11 +19,16 @@ Canonical path / runtime flags
 ``--ncores``
     Parallel worker count (alias: ``--workers``).
 ``--instruments`` / ``--instrument``
-    Shared instrument list. Mission aliases: ``hst`` → ACS WFC3 WFPC2,
-    ``jwst`` → NIRCAM MIRI, ``all`` → NIRCAM MIRI ACS WFC3 WFPC2.
+    Shared instrument list. Mission aliases: ``hst`` -> ACS WFC3 WFPC2,
+    ``jwst`` -> NIRCAM MIRI, ``all`` -> NIRCAM MIRI ACS WFC3 WFPC2.
 ``--ra`` / ``--dec`` / ``--radius``
     Shared sky coordinates (required by download; accepted elsewhere so
     the same argv works across pipeline stages).
+``--existing-box`` / ``--center-ra`` / ``--center-dec`` / ``--stamp-*``
+    Shared stamp / mosaic-box identity. Mosaic uses them to build or remosaic
+    a ``reference/group_*/ref_*`` grid; align uses ``--existing-box`` coadds as
+    the MIRI JHAT reference (and skips a redundant full-field mosaic). Other
+    commands accept the same flags for uniform scripting.
 ``--plot`` / ``--verbose`` / ``--version`` / ``--dry-run``
     Shared runtime switches.
 
@@ -35,12 +50,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from st123 import __version__ as ST123_VERSION
-from st123.utils.settings import (
-    ALL_PIPELINE_INSTRUMENTS,
-    DEFAULT_HST_INSTRUMENTS,
-    DEFAULT_JWST_INSTRUMENTS,
-    DOWNLOAD_DIR_NAME,
-)
+from st123.utils.settings import DOWNLOAD_DIR_NAME
 
 # ---------------------------------------------------------------------------
 # Path layout helpers (project root vs reduction workdir)
@@ -140,7 +150,7 @@ def ensure_project_layout(base_dir: Path | str) -> Path:
     ``mkdir -p``.
 
     When *base_dir* is already a legacy reduction workdir (contains
-    ``raw/`` / ``jhat/`` / … and is not named ``reduction``), only
+    ``raw/`` / ``jhat/`` / ... and is not named ``reduction``), only
     ``logs/`` is created there so we do not nest a second layout.
 
     Parameters
@@ -241,27 +251,32 @@ def resolve_jhat_dir(
     """
     Resolve the JHAT output/input directory for *telescope*.
 
-    Dual-mode (JWST+HST) campaigns prefer separate trees so HST mosaic globs
-    do not pick up ``jw*_jhat.fits`` (and vice versa):
+    Dual-mode (JWST+HST) campaigns keep HST products separate so mosaic globs
+    do not mix missions:
 
-    * HST → ``reduction/jhat_hst`` (falls back to legacy ``reduction/jhat``)
-    * JWST → ``reduction/jhat_jwst`` (falls back to legacy ``reduction/jhat``)
+    * HST -> ``reduction/jhat_hst`` (falls back to legacy mixed ``reduction/jhat``)
+    * JWST / other -> ``reduction/jhat`` (falls back to legacy ``jhat_jwst``)
 
-    When *create* is True, ensure the preferred directory exists and, if legacy
-    ``jhat/`` is absent, add a ``jhat`` → preferred symlink for older tooling.
+    When *create* is True, ensure the preferred directory exists. For HST, if
+    ``jhat/`` is absent, add a ``jhat`` -> ``jhat_hst`` symlink for older
+    tooling. For JWST, ``jhat/`` is the canonical directory (not ``jhat_jwst``).
     """
     work = Path(work_dir).expanduser().resolve()
     tel = str(telescope).strip().lower()
     is_hst = tel in {'hst', 'hubble'}
-    preferred_name = 'jhat_hst' if is_hst else 'jhat_jwst'
+    preferred_name = 'jhat_hst' if is_hst else 'jhat'
     preferred = work / preferred_name
-    legacy = work / 'jhat'
+    legacy_jwst = work / 'jhat_jwst'
+    legacy_mixed = work / 'jhat'
 
     def _has_jhat(d: Path) -> bool:
         return d.is_dir() and any(d.glob('*_jhat.fits'))
 
     def _legacy_matches_telescope(d: Path) -> bool:
-        if not d.is_dir():
+        if not d.is_dir() or d.is_symlink():
+            # Symlinked jhat -> jhat_hst is not a mixed legacy tree.
+            if d.is_symlink():
+                return False
             return False
         names = [p.name.lower() for p in d.glob('*_jhat.fits')]
         if not names:
@@ -271,24 +286,31 @@ def resolve_jhat_dir(
         return any(n.startswith('jw') for n in names)
 
     if create:
-        # Prefer dedicated tree when already populated; otherwise keep writing
-        # into a mid-campaign mixed/legacy jhat/ so we do not orphan products.
         if _has_jhat(preferred):
             return preferred
-        if _legacy_matches_telescope(legacy):
-            return legacy
+        # Mid-campaign: keep writing into populated legacy trees.
+        if is_hst and _legacy_matches_telescope(legacy_mixed):
+            return legacy_mixed
+        if (not is_hst) and _has_jhat(legacy_jwst):
+            return legacy_jwst
+        if (not is_hst) and _legacy_matches_telescope(legacy_mixed):
+            return legacy_mixed
         preferred.mkdir(parents=True, exist_ok=True)
-        if not legacy.exists():
+        if is_hst and not legacy_mixed.exists():
             try:
-                legacy.symlink_to(preferred_name)
+                legacy_mixed.symlink_to(preferred_name)
             except OSError:
                 pass
         return preferred
 
     if _has_jhat(preferred):
         return preferred
-    if legacy.is_dir():
-        return legacy
+    if (not is_hst) and _has_jhat(legacy_jwst):
+        return legacy_jwst
+    if legacy_mixed.is_dir() and (
+        is_hst or _legacy_matches_telescope(legacy_mixed) or not preferred.exists()
+    ):
+        return legacy_mixed
     return preferred
 
 
@@ -358,38 +380,62 @@ def instrument_raw_dir(
     Returns
     -------
     pathlib.Path
-        Absolute ``…/<Telescope>/<Instrument>`` directory under the project.
+        Absolute ``.../<Telescope>/<Instrument>`` directory under the project.
     """
+    from st123.stages.download.mast import normalize_telescope_dirname
+
     root = resolve_project_root(base_dir)
     key = str(instrument).strip().upper()
-    tel = (telescope or '').strip().upper() or None
+    tel_raw = (telescope or '').strip() or None
     if key in ('NIRCAM', 'NRC'):
         name = 'NIRCam'
-        tel = tel or 'JWST'
+        tel_raw = tel_raw or 'JWST'
     elif key == 'MIRI':
         name = 'MIRI'
-        tel = tel or 'JWST'
+        tel_raw = tel_raw or 'JWST'
     elif key == 'NIRISS':
         name = 'NIRISS'
-        tel = tel or 'JWST'
+        tel_raw = tel_raw or 'JWST'
     elif key in ('ACS',):
         name = 'ACS'
-        tel = tel or 'HST'
+        tel_raw = tel_raw or 'HST'
     elif key in ('WFC3',):
         name = 'WFC3'
-        tel = tel or 'HST'
+        tel_raw = tel_raw or 'HST'
     elif key in ('WFPC2',):
         name = 'WFPC2'
-        tel = tel or 'HST'
+        tel_raw = tel_raw or 'HST'
+    elif key in ('VIS',):
+        name = 'VIS'
+        tel_raw = tel_raw or 'Euclid'
+    elif key in ('NISP', 'NIR'):
+        name = 'NISP'
+        tel_raw = tel_raw or 'Euclid'
+    elif key == 'EUCLID':
+        name = 'VIS'
+        tel_raw = tel_raw or 'Euclid'
     else:
         name = instrument
-        tel = tel or 'JWST'
+        tel_raw = tel_raw or 'JWST'
+    # Canonical on-disk names: JWST/HST/Euclid/Roman (not EUCLID).
+    tel = normalize_telescope_dirname(tel_raw)
     preferred = root / DOWNLOAD_DIR_NAME / tel / name
     legacy = root / tel / name
     if preferred.is_dir():
         return preferred
     if legacy.is_dir():
         return legacy
+    # Case-insensitive fallback (Linux download/Euclid vs EUCLID).
+    dl_root = root / DOWNLOAD_DIR_NAME
+    if dl_root.is_dir():
+        for child in dl_root.iterdir():
+            if child.is_dir() and child.name.lower() == tel.lower():
+                cand = child / name
+                if cand.is_dir():
+                    return cand
+                for inst_dir in child.iterdir():
+                    if inst_dir.is_dir() and inst_dir.name.upper() == name.upper():
+                        return inst_dir
     return preferred
 
 
@@ -410,7 +456,9 @@ def dataset_label(base_dir: Path | str) -> str:
     return resolve_project_root(base_dir).name
 
 
-def default_phot_dir(base_dir: Path, *, group: int = 0, box: int = 0) -> Path:
+def default_phot_dir(
+    base_dir: Path, *, group: int = 0, box: int | str = 0
+) -> Path:
     """
     Return ``{reduction}/phot_{group}_{box}`` (no extra object subdirectory).
 
@@ -420,8 +468,8 @@ def default_phot_dir(base_dir: Path, *, group: int = 0, box: int = 0) -> Path:
         Project root or reduction workdir from ``--base-dir``.
     group : int, optional
         Mosaic overlap group index.
-    box : int, optional
-        Mosaic box index within the group.
+    box : int or str, optional
+        Mosaic box index or stamp id within the group (e.g. ``0`` or ``sn``).
 
     Returns
     -------
@@ -431,7 +479,9 @@ def default_phot_dir(base_dir: Path, *, group: int = 0, box: int = 0) -> Path:
     return resolve_reduction_dir(base_dir) / f'phot_{group}_{box}'
 
 
-def default_warmstart_outdir(base_dir: Path, *, group: int = 0, box: int = 0) -> Path:
+def default_warmstart_outdir(
+    base_dir: Path, *, group: int = 0, box: int | str = 0
+) -> Path:
     """
     Return ``{project}/dolphot/nircam_miri_{group}_{box}``.
 
@@ -441,19 +491,19 @@ def default_warmstart_outdir(base_dir: Path, *, group: int = 0, box: int = 0) ->
         Project root or reduction workdir from ``--base-dir``.
     group : int, optional
         Mosaic overlap group index.
-    box : int, optional
-        Mosaic box index within the group.
+    box : int or str, optional
+        Mosaic box index or stamp id within the group (e.g. ``0`` or ``sn``).
 
     Returns
     -------
     pathlib.Path
-        Default NIRCam→MIRI warm-start DOLPHOT output directory.
+        Default NIRCam->MIRI warm-start DOLPHOT output directory.
     """
     return resolve_project_root(base_dir) / 'dolphot' / f'nircam_miri_{group}_{box}'
 
 
 def default_hst_warmstart_outdir(
-    base_dir: Path, *, group: int = 0, box: int = 0
+    base_dir: Path, *, group: int = 0, box: int | str = 0
 ) -> Path:
     """
     Return ``{project}/dolphot/nircam_hst_{group}_{box}``.
@@ -464,18 +514,20 @@ def default_hst_warmstart_outdir(
         Project root or reduction workdir from ``--base-dir``.
     group : int, optional
         Mosaic overlap group index.
-    box : int, optional
-        Mosaic box index within the group.
+    box : int or str, optional
+        Mosaic box index or stamp id within the group (e.g. ``0`` or ``sn``).
 
     Returns
     -------
     pathlib.Path
-        Default NIRCam→HST warm-start DOLPHOT output directory.
+        Default NIRCam->HST warm-start DOLPHOT output directory.
     """
     return resolve_project_root(base_dir) / 'dolphot' / f'nircam_hst_{group}_{box}'
 
 
-def default_miri_outdir(base_dir: Path, *, group: int = 0, box: int = 0) -> Path:
+def default_miri_outdir(
+    base_dir: Path, *, group: int = 0, box: int | str = 0
+) -> Path:
     """
     Return ``{project}/dolphot/miri_{group}_{box}``.
 
@@ -485,8 +537,8 @@ def default_miri_outdir(base_dir: Path, *, group: int = 0, box: int = 0) -> Path
         Project root or reduction workdir from ``--base-dir``.
     group : int, optional
         Mosaic overlap group index.
-    box : int, optional
-        Mosaic box index within the group.
+    box : int or str, optional
+        Mosaic box index or stamp id within the group (e.g. ``0`` or ``sn``).
 
     Returns
     -------
@@ -529,7 +581,14 @@ def create_parser(
     prog: str | None = None,
     epilog: str | None = None,
 ) -> argparse.ArgumentParser:
-    """Create a parser with ``--version`` pre-attached."""
+    """Create a parser with the uniform stage option set.
+
+    Every stage starts from this primitive. Shared identity flags
+    (``--existing-box``, ``--center-ra``, ``--stamp-id``, ...) are attached
+    here so the same argv works across stages. Path, instrument, sky, and
+    runtime groups use the ``add_*`` helpers (same dest names). Stage
+    modules must not construct a second parser.
+    """
     parser = argparse.ArgumentParser(
         prog=prog,
         description=description,
@@ -540,6 +599,78 @@ def create_parser(
         '--version',
         action='version',
         version=st123_version_string(),
+    )
+    add_stamp_box_args(parser)
+    return parser
+
+
+def add_stamp_box_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    """
+    Attach stamp / mosaic-box identity flags.
+
+    Always available on every entry point (via :func:`create_parser`) so a
+    pipeline can pass ``--existing-box group_0/ref_sn`` (or ``--center-ra`` /
+    ``--stamp-id``) uniformly. Stages that do not mosaic or reference-align
+    accept the flags and ignore them.
+    """
+    group = parser.add_argument_group('stamp / mosaic box')
+    group.add_argument(
+        '--existing-box',
+        type=str,
+        default=None,
+        help=(
+            'Existing reference/group_*/ref_* stamp directory. Accepts '
+            'group_0/ref_sn, reference/group_0/ref_sn, or an absolute path. '
+            'mosaic remosaics onto that stamp WCS (frames outside the FoV '
+            'or not covering its center are dropped). align --instruments '
+            'MIRI uses that stamp\'s coadd*i2d.fits as the JHAT reference '
+            'and skips a redundant full-field NIRCam mosaic when those '
+            'coadds already exist.'
+        ),
+    )
+    group.add_argument(
+        '--center-ra',
+        type=float,
+        default=None,
+        help=(
+            'Custom stamp center RA (deg), with --center-dec. mosaic builds '
+            'one stamp of --stamp-size (directory ref_<stamp-id>). Other '
+            'commands accept the flag for uniform scripting.'
+        ),
+    )
+    group.add_argument(
+        '--center-dec',
+        type=float,
+        default=None,
+        help='Custom stamp center declination (deg), with --center-ra.',
+    )
+    group.add_argument(
+        '--stamp-size',
+        type=str,
+        default=None,
+        help=(
+            'Custom stamp size in arcsec: S (square) or W,H. Default ~68x51 '
+            'or the size of --stamp-ref when given. Used by mosaic; accepted '
+            'elsewhere for uniform scripting.'
+        ),
+    )
+    group.add_argument(
+        '--stamp-ref',
+        type=str,
+        default=None,
+        help=(
+            'Optional coadd/i2d or stamp_wcs.fits whose orientation and pixel '
+            'scale are copied into the --center-ra/dec stamp.'
+        ),
+    )
+    group.add_argument(
+        '--stamp-id',
+        type=str,
+        default='sn',
+        help=(
+            'Box id for a --center-ra/dec stamp (directory ref_<id>; '
+            'default sn).'
+        ),
     )
     return parser
 
@@ -554,7 +685,7 @@ def add_common_runtime(
     dry_run: bool = False,
 ) -> argparse.ArgumentParser:
     """
-    Attach shared runtime flags (``--ncores``, ``--plot``, ``--verbose``, …).
+    Attach shared runtime flags (``--ncores``, ``--plot``, ``--verbose``, ...).
 
     ``--ncores`` is always accepted so pipelines can pass a uniform
     ``--ncores "$NCORES"`` across entry points, even when a command is not
@@ -573,10 +704,11 @@ def add_common_runtime(
         help=(
             'Number of parallel workers / CPU cores (alias: --workers). '
             'Accepted by all entry points for uniform scripting; unused '
-            'when a command is not parallelized. For dolphot-prep: pool '
-            'size for independent splitgroups / *mask / calcsky '
-            'subprocesses (stages stay ordered). For DOLPHOT launch '
-            'commands this sets MaxThreads.'
+            'when a command is not parallelized. For mosaic JWST: concurrent '
+            'per-filter Image3Pipeline runs. For mosaic HST: AstroDrizzle '
+            'cores / filter pool. For dolphot-prep: pool size for independent '
+            'splitgroups / *mask / calcsky subprocesses (stages stay ordered). '
+            'For DOLPHOT launch commands this sets MaxThreads.'
         ),
     )
     if plot:
@@ -659,6 +791,115 @@ def add_mast_token(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     return parser
 
 
+def add_mast_timeout(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    """
+    Attach ``--mast-timeout`` (honored by the ``download`` stage).
+
+    Sets ``astroquery.mast.conf.timeout`` for cone search / product-list
+    calls. Dense galaxy fields often need more than the astroquery default
+    of 600 s.
+    """
+    parser.add_argument(
+        '--mast-timeout',
+        dest='mast_timeout',
+        type=float,
+        default=600.0,
+        metavar='SEC',
+        help=(
+            'astroquery.mast Conf.timeout in seconds for query_region / '
+            'product-list calls (default: 600). Raise for large galaxy cones.'
+        ),
+    )
+    return parser
+
+
+def add_mosaic_qa_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    """
+    Attach mosaic catastrophic-alignment QA flags.
+
+    Honored by the ``mosaic`` stage when filtering JHAT frames before
+    AstroDrizzle. ``--catastrophic-tol-mas`` loosens the hard residual gate;
+    ``--keep-catastrophic`` disables the drop entirely (debug / override).
+    """
+    group = parser.add_argument_group('mosaic QA')
+    group.add_argument(
+        '--catastrophic-tol-mas',
+        dest='catastrophic_tol_mas',
+        type=float,
+        default=200.0,
+        metavar='MAS',
+        help=(
+            'Hard residual gate (milliarcsec) for dropping catastrophically '
+            'misaligned JHAT frames before drizzle (default: 200).'
+        ),
+    )
+    group.add_argument(
+        '--keep-catastrophic',
+        dest='keep_catastrophic',
+        action='store_true',
+        help=(
+            'Do not drop JHAT frames for catastrophic alignment residual '
+            '(override; use for debugging).'
+        ),
+    )
+    return parser
+
+
+def add_catalog_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    """
+    Attach catalog / light-curve options.
+
+    Honored by the ``catalog`` stage. ``--photfile`` plus ``--index`` or
+    ``--ra``/``--dec`` writes a visit-binned AB light curve. ``--outfile``
+    is also used by the legacy combined-CSV path.
+    """
+    group = parser.add_argument_group('catalog')
+    group.add_argument(
+        '--photfile',
+        type=str,
+        default=None,
+        help=(
+            'DOLPHOT ``.phot`` catalog. With --index or --ra/--dec, write a '
+            'visit-binned AB light curve (same filter, images within '
+            '--max-gap-days).'
+        ),
+    )
+    group.add_argument(
+        '--outfile',
+        type=str,
+        default=None,
+        help='Output table path (ECSV / CSV / FITS from the suffix).',
+    )
+    group.add_argument(
+        '--index',
+        dest='source_index',
+        type=int,
+        default=None,
+        help='Zero-based DOLPHOT catalog row to extract (light-curve mode).',
+    )
+    group.add_argument(
+        '--max-gap-days',
+        dest='max_gap_days',
+        type=float,
+        default=1.0,
+        help=(
+            'Maximum MJD span (days) for combining frames of one filter '
+            '(default: 1).'
+        ),
+    )
+    group.add_argument(
+        '--max-flag',
+        dest='max_flag',
+        type=int,
+        default=7,
+        help=(
+            'Reject per-image DOLPHOT quality flags above this value '
+            '(default: 7).'
+        ),
+    )
+    return parser
+
+
 def add_filters(parser: argparse.ArgumentParser, *, help: str | None = None) -> argparse.ArgumentParser:
     parser.add_argument(
         '--filters',
@@ -684,7 +925,7 @@ def add_image_arg(
     Attach canonical ``--image`` for science / target FITS path(s).
 
     Prefer this over instrument- or verb-specific flags (``--miri``,
-    ``--align``, …) whenever a CLI needs a target image path.
+    ``--align``, ...) whenever a CLI needs a target image path.
     """
     target = group if group is not None else parser
     kwargs: dict = {
@@ -740,6 +981,105 @@ def add_pair_align_args(parser: argparse.ArgumentParser) -> argparse.ArgumentPar
     return parser
 
 
+def add_align_clinic_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    """
+    Attach flags honored by the ``align-clinic`` stage.
+
+    Dest defaults: ``apply=False``, ``scan_known=False``, ``targets_file=None``,
+    ``mosaic_after=False``, ``clinic_outfile=None``. Stage-specific; attach
+    only from ``align-clinic``.
+    """
+    group = parser.add_argument_group('align clinic')
+    group.add_argument(
+        '--apply',
+        dest='apply',
+        action='store_true',
+        default=False,
+        help=(
+            'Write salvage headers, run catastrophic recovery, and restamp '
+            'JHAT quality. Without this flag the clinic only diagnoses.'
+        ),
+    )
+    group.add_argument(
+        '--scan-known',
+        dest='scan_known',
+        action='store_true',
+        default=False,
+        help=(
+            'Diagnose the GitHub-issue and go18338 fields that exist on '
+            'this host (in addition to --base-dir when given).'
+        ),
+    )
+    group.add_argument(
+        '--targets-file',
+        dest='targets_file',
+        type=str,
+        default=None,
+        help=(
+            'Text file of extra reduction roots to diagnose (one path per '
+            'line). Comments start with #.'
+        ),
+    )
+    group.add_argument(
+        '--mosaic',
+        dest='mosaic_after',
+        action='store_true',
+        default=False,
+        help=(
+            'After --apply recovery, remosaic HST onto existing stamps. '
+            'align-clinic honors this; other stages ignore it.'
+        ),
+    )
+    group.add_argument(
+        '--outfile',
+        dest='clinic_outfile',
+        type=str,
+        default=None,
+        help=(
+            'Write the combined clinic JSON here. Each target also gets '
+            'logs/alignment_clinic.json when that tree is writable.'
+        ),
+    )
+    return parser
+
+
+def add_align_graph_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    """
+    Attach flags honored by the ``align-graph`` stage.
+
+    Dest defaults: ``graph=None``, ``viz_format='html'``, ``output=None``.
+    """
+    group = parser.add_argument_group('align graph')
+    group.add_argument(
+        '--graph',
+        dest='graph',
+        default=None,
+        type=str,
+        help=(
+            'Path to alignment_graph.json (default: '
+            '<base-dir>/reduction/alignment_graph.json).'
+        ),
+    )
+    group.add_argument(
+        '--format',
+        dest='viz_format',
+        choices=('html', 'svg', 'png', 'dot', 'json'),
+        default='html',
+        help='Output format (default: html).',
+    )
+    group.add_argument(
+        '--output',
+        '-o',
+        dest='output',
+        default=None,
+        type=str,
+        help=(
+            'Output path (default: <base-dir>/reduction/alignment_graph.<fmt>).'
+        ),
+    )
+    return parser
+
+
 def parse_instruments(raw: Sequence[str] | None) -> list[str] | None:
     """Split ``--instruments`` values on commas and/or spaces."""
     if raw is None:
@@ -759,13 +1099,16 @@ def expand_mission_instruments(
     """
     Expand mission aliases in an instrument token list.
 
-    * ``hst`` → ACS, WFC3, WFPC2
-    * ``jwst`` → NIRCAM, MIRI
-    * ``all`` → NIRCAM, MIRI, ACS, WFC3, WFPC2
-    * ``nrc`` → NIRCAM
+    * ``hst`` -> ACS, WFC3, WFPC2
+    * ``jwst`` -> NIRCAM, MIRI
+    * ``euclid`` -> VIS, NISP
+    * ``all`` -> NIRCAM, MIRI, ACS, WFC3, WFPC2, VIS, NISP
+    * ``nrc`` -> NIRCAM
 
     Other tokens are upper-cased and de-duplicated (order preserved).
     """
+    from st123.datamodels import EuclidDataModel, HSTDataModel, JWSTDataModel
+
     if tokens is None:
         return None
     out: list[str] = []
@@ -775,20 +1118,29 @@ def expand_mission_instruments(
         if key and key not in out:
             out.append(key)
 
+    all_instruments = (
+        JWSTDataModel.INSTRUMENTS
+        + HSTDataModel.INSTRUMENTS
+        + EuclidDataModel.INSTRUMENTS
+    )
     for token in tokens:
         key = str(token).strip().upper()
         if not key:
             continue
         if key == 'HST':
-            for name in DEFAULT_HST_INSTRUMENTS:
+            for name in HSTDataModel.INSTRUMENTS:
                 _add(name)
             continue
         if key == 'JWST':
-            for name in DEFAULT_JWST_INSTRUMENTS:
+            for name in JWSTDataModel.INSTRUMENTS:
+                _add(name)
+            continue
+        if key == 'EUCLID':
+            for name in EuclidDataModel.INSTRUMENTS:
                 _add(name)
             continue
         if key == 'ALL':
-            for name in ALL_PIPELINE_INSTRUMENTS:
+            for name in all_instruments:
                 _add(name)
             continue
         if key == 'NRC':
@@ -824,18 +1176,31 @@ def resolve_photometry_instrument(
             return 'nircam'
         if key == 'jwst':
             return 'nircam'
-        if key in {'hst', 'nircam', 'miri', 'acs', 'wfc3', 'wfpc2'}:
+        if key in {
+            'hst',
+            'nircam',
+            'miri',
+            'acs',
+            'wfc3',
+            'wfpc2',
+            'euclid',
+            'vis',
+            'nisp',
+        }:
             return key
     expanded = expand_mission_instruments(tokens) or []
     hst = [u for u in expanded if u in {'ACS', 'WFC3', 'WFPC2', 'WFC'}]
     jwst = [u for u in expanded if u in {'NIRCAM', 'MIRI'}]
-    if hst and not jwst:
+    euclid = [u for u in expanded if u in {'VIS', 'NISP', 'EUCLID'}]
+    if euclid and not hst and not jwst:
+        return 'euclid'
+    if hst and not jwst and not euclid:
         return 'hst' if len(hst) > 1 else hst[0].lower()
-    if jwst and not hst:
+    if jwst and not hst and not euclid:
         return jwst[0].lower() if len(jwst) == 1 else 'nircam'
     raise ValueError(
-        'Cannot mix HST and JWST in one dolphot-prep / run-dolphot call; '
-        f'got {expanded}. Run each mission separately.'
+        'Cannot mix HST, JWST, and Euclid in one dolphot-prep / '
+        f'run-dolphot call; got {expanded}. Run each mission separately.'
     )
 
 
@@ -862,7 +1227,7 @@ def add_instruments_arg(
         or (
             'Instruments or mission aliases: hst (= ACS WFC3 WFPC2), '
             'jwst (= NIRCAM MIRI), all (= NIRCAM MIRI ACS WFC3 WFPC2), '
-            'or explicit names (ACS, WFC3, NIRCAM, …). '
+            'or explicit names (ACS, WFC3, NIRCAM, ...). '
             'Alias: --instrument. Space- or comma-separated.'
         ),
     )
@@ -919,13 +1284,14 @@ def default_instruments_for_telescope(
 
     These are treated as identical to the matching ``--instruments`` lists:
 
-    * ``hst`` → ACS, WFC3, WFPC2 (:data:`DEFAULT_HST_INSTRUMENTS`)
-    * ``jwst`` → NIRCAM, MIRI (:data:`DEFAULT_JWST_INSTRUMENTS`)
+    * ``hst`` -> ACS, WFC3, WFPC2 (:attr:`HSTDataModel.INSTRUMENTS`)
+    * ``jwst`` -> NIRCAM, MIRI (:attr:`JWSTDataModel.INSTRUMENTS`)
+    * ``euclid`` -> VIS, NISP (:attr:`EuclidDataModel.INSTRUMENTS`)
 
     Parameters
     ----------
     telescope : str or None
-        ``hst``, ``jwst``, or ``None`` when the flag was omitted.
+        ``hst``, ``jwst``, ``euclid``, or ``None`` when the flag was omitted.
 
     Returns
     -------
@@ -935,7 +1301,7 @@ def default_instruments_for_telescope(
     Raises
     ------
     ValueError
-        If *telescope* is set but not ``hst`` / ``jwst``.
+        If *telescope* is set but not ``hst`` / ``jwst`` / ``euclid``.
     """
     if telescope is None:
         return None
@@ -943,12 +1309,56 @@ def default_instruments_for_telescope(
     if not key:
         return None
     if key == 'hst':
-        return list(DEFAULT_HST_INSTRUMENTS)
+        from st123.datamodels import HSTDataModel
+
+        return list(HSTDataModel.INSTRUMENTS)
     if key == 'jwst':
-        return list(DEFAULT_JWST_INSTRUMENTS)
+        from st123.datamodels import JWSTDataModel
+
+        return list(JWSTDataModel.INSTRUMENTS)
+    if key == 'euclid':
+        from st123.datamodels import EuclidDataModel
+
+        return list(EuclidDataModel.INSTRUMENTS)
     raise ValueError(
-        f'Unsupported telescope {telescope!r}; choose from hst, jwst'
+        f'Unsupported telescope {telescope!r}; choose from hst, jwst, euclid'
     )
+
+
+def euclid_stamp_from_args(args) -> tuple[float, float, float]:
+    """
+    Stamp ``(ra_deg, dec_deg, side_arcmin)`` for ``--telescope euclid`` stages.
+
+    Center comes from ``--ra/--dec`` (or ``--center-ra/--center-dec``).
+    Side length defaults to 12 arcmin. When ``--stamp-size`` is set, its
+    first value is interpreted in **arcsec** (same as mosaic JWST/HST), so
+    a 12-arcmin Euclid stamp is ``--stamp-size 720``. Raises ``ValueError``
+    when no center was given.
+    """
+    from st123.stages.alignment.euclid_align import parse_sky_coord
+
+    ra = getattr(args, 'ra', None)
+    dec = getattr(args, 'dec', None)
+    if ra is None or dec is None:
+        ra = getattr(args, 'center_ra', None)
+        dec = getattr(args, 'center_dec', None)
+    if ra is None or dec is None:
+        raise ValueError('--telescope euclid requires --ra and --dec')
+    ra_deg, dec_deg = parse_sky_coord(ra, dec)
+    size = getattr(args, 'stamp_size', None)
+    arcmin = 12.0
+    if size:
+        # Shared --stamp-size is arcsec; Euclid stages consume arcmin.
+        arcmin = float(str(size).split(',')[0]) / 60.0
+        if arcmin < 0.5:
+            logger = __import__('logging').getLogger(__name__)
+            logger.warning(
+                'Euclid stamp side is %.3f arcmin (from --stamp-size %s arcsec). '
+                'For a 12-arcmin field use --stamp-size 720 or omit the flag.',
+                arcmin,
+                size,
+            )
+    return ra_deg, dec_deg, arcmin
 
 
 def resolve_instruments_with_telescope(

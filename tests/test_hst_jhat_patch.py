@@ -1,4 +1,4 @@
-"""Tests for :mod:`st123.alignment.hst_jhat` WFPC2 / filter helpers."""
+"""Tests for :mod:`st123.stages.alignment.hst_jhat` WFPC2 / filter helpers."""
 
 from __future__ import annotations
 
@@ -10,10 +10,16 @@ import pytest
 from astropy.io import fits
 from astropy.wcs import WCS
 
-from st123.alignment.hst_jhat import (
+from st123.stages.alignment.hst_jhat import (
+    _align_hst_on_refcat_chip,
+    _joint_pair_weight,
     _post_jhat_refcat_refine,
+    _refcat_in_bounds_counts,
+    _refcat_sci_order,
     ensure_wfpc2_jhat_patch,
+    measure_hst_refcat_offset_2dhist,
     propagate_jhat_wcs_to_all_sci,
+    solve_joint_sky_translations,
     wfpc2_filter_key_and_name,
 )
 
@@ -42,6 +48,45 @@ def test_wfpc2_filter_fallback_clear():
     k, name = wfpc2_filter_key_and_name(h)
     assert k == 'FILTNAM1'
     assert name == 'CLEAR'
+
+
+def test_refcat_sci_order_skips_empty_first_chip():
+    assert _refcat_sci_order([0, 879, 0, 0]) == 1
+    assert _refcat_sci_order([5, 100]) is None
+    assert _refcat_sci_order([0, 2]) is None
+    assert _refcat_sci_order([]) is None
+
+
+def test_refcat_in_bounds_uses_the_chip_that_contains_the_catalog(tmp_path: Path):
+    """A catalog on the second chip is not counted on the first."""
+    pri = fits.PrimaryHDU(header=fits.Header({'TELESCOP': 'HST', 'INSTRUME': 'WFPC2'}))
+    chip1 = fits.ImageHDU(
+        np.ones((80, 80), dtype=np.float32),
+        header=_wcs_header(crval1=10.0, crval2=0.0, crpix1=40.0, crpix2=40.0),
+        name='SCI',
+    )
+    chip2 = fits.ImageHDU(
+        np.ones((80, 80), dtype=np.float32),
+        header=_wcs_header(crval1=10.05, crval2=0.0, crpix1=40.0, crpix2=40.0),
+        name='SCI',
+    )
+    chip1.header['EXTVER'] = 1
+    chip2.header['EXTVER'] = 2
+    image = tmp_path / 'u_c0m.fits'
+    fits.HDUList([pri, chip1, chip2]).writeto(image)
+    # Chip 2 center. 1e-5 deg/pix * 40 pix = 0.0004 deg, so 10.05 is on chip 2
+    # and far off chip 1.
+    catalog = tmp_path / 'ref.txt'
+    catalog.write_text(
+        'ra dec mag\n'
+        '10.05 0.0 18.0\n'
+        '10.0501 0.0001 18.2\n'
+        '10.0499 -0.0001 18.4\n'
+    )
+    counts = _refcat_in_bounds_counts(image, catalog, border=5)
+    assert counts[0] == 0
+    assert counts[1] == 3
+    assert _refcat_sci_order(counts) == 1
 
 
 def test_ensure_wfpc2_jhat_patch_idempotent():
@@ -123,11 +168,11 @@ def test_post_jhat_skips_global_when_per_chip_updates(tmp_path):
 
     with (
         patch(
-            'st123.alignment.hst_jhat.refine_hst_wcs_per_chip_from_refcat',
+            'st123.stages.alignment.hst_jhat.refine_hst_wcs_per_chip_from_refcat',
             return_value={'n_updated': 2},
         ) as mock_chip,
         patch(
-            'st123.alignment.hst_jhat.refine_hst_wcs_from_refcat',
+            'st123.stages.alignment.hst_jhat.refine_hst_wcs_from_refcat',
             return_value={'applied': True},
         ) as mock_global,
     ):
@@ -149,11 +194,11 @@ def test_post_jhat_global_fallback_when_per_chip_updates_none(tmp_path):
 
     with (
         patch(
-            'st123.alignment.hst_jhat.refine_hst_wcs_per_chip_from_refcat',
+            'st123.stages.alignment.hst_jhat.refine_hst_wcs_per_chip_from_refcat',
             return_value={'n_updated': 0},
         ) as mock_chip,
         patch(
-            'st123.alignment.hst_jhat.refine_hst_wcs_from_refcat',
+            'st123.stages.alignment.hst_jhat.refine_hst_wcs_from_refcat',
             return_value={'applied': True},
         ) as mock_global,
     ):
@@ -175,10 +220,10 @@ def test_post_jhat_global_when_per_chip_disabled(tmp_path):
 
     with (
         patch(
-            'st123.alignment.hst_jhat.refine_hst_wcs_per_chip_from_refcat',
+            'st123.stages.alignment.hst_jhat.refine_hst_wcs_per_chip_from_refcat',
         ) as mock_chip,
         patch(
-            'st123.alignment.hst_jhat.refine_hst_wcs_from_refcat',
+            'st123.stages.alignment.hst_jhat.refine_hst_wcs_from_refcat',
             return_value={'applied': False},
         ) as mock_global,
     ):
@@ -189,3 +234,151 @@ def test_post_jhat_global_when_per_chip_disabled(tmp_path):
     mock_chip.assert_not_called()
     mock_global.assert_called_once()
     assert stats['global_ran'] is True
+
+
+def test_refcat_2dhist_recovers_a_six_arcsec_shift(tmp_path: Path):
+    """Chance neighbors at 0.4\" must not hide a coherent 6\" catalog offset."""
+    rng = np.random.default_rng(3)
+    ny = nx = 200
+    crpix = 100.0
+    # 1 arcsec/pixel, stars 40" apart, so a 6" match does not alias onto a neighbor.
+    header = _wcs_header(crval1=30.0, crval2=-20.0, crpix1=crpix, crpix2=crpix)
+    header['NAXIS1'] = nx
+    header['NAXIS2'] = ny
+    header['CD1_1'] = -1.0 / 3600.0
+    header['CD2_2'] = 1.0 / 3600.0
+    yy, xx = np.mgrid[0:ny, 0:nx]
+    data = rng.normal(10.0, 1.5, (ny, nx)).astype(np.float32)
+    wcs = WCS(header)
+    rows: list[tuple[float, float, float]] = []
+    for x0 in np.linspace(40, 160, 4):
+        for y0 in np.linspace(40, 160, 4):
+            data += (
+                400.0
+                * np.exp(-((xx - x0) ** 2 + (yy - y0) ** 2) / (2 * 1.4**2))
+            ).astype(np.float32)
+            ra, dec = wcs.pixel_to_world_values(float(x0), float(y0))
+            cosd = float(np.cos(np.radians(float(dec))))
+            rows.append((float(ra) - (6.0 / 3600.0) / cosd, float(dec), 18.0))
+    for ra, dec, _mag in rows[:4]:
+        cosd = float(np.cos(np.radians(dec)))
+        rows.append((ra + (5.6 / 3600.0) / cosd, dec, 18.0))
+
+    empty = _wcs_header(crval1=32.0, crval2=-20.0, crpix1=crpix, crpix2=crpix)
+    pri = fits.PrimaryHDU(header=fits.Header({'TELESCOP': 'HST', 'INSTRUME': 'WFPC2'}))
+    chip1 = fits.ImageHDU(np.ones((ny, nx), dtype=np.float32), header=empty, name='SCI')
+    chip2 = fits.ImageHDU(data, header=header, name='SCI')
+    chip1.header['EXTVER'] = 1
+    chip2.header['EXTVER'] = 2
+    image = tmp_path / 'wf_c0m.fits'
+    fits.HDUList([pri, chip1, chip2]).writeto(image)
+    catalog = tmp_path / 'ref.txt'
+    lines = ['ra dec mag']
+    lines.extend(f'{ra:.8f} {dec:.8f} {mag:.2f}' for ra, dec, mag in rows)
+    catalog.write_text('\n'.join(lines) + '\n')
+
+    off = measure_hst_refcat_offset_2dhist(image, catalog, sci_order=1)
+    assert off['ok'] is True
+    assert off['dra_arcsec'] == pytest.approx(6.0, abs=0.35)
+    assert abs(off['ddec_arcsec']) < 0.35
+    assert off['n_sources'] >= 12
+    assert off['search_radius_arcsec'] >= 10.0
+
+    prod = _align_hst_on_refcat_chip(
+        image,
+        tmp_path,
+        sci_order=1,
+        n_on_chip=16,
+        photfilename=str(catalog),
+        verbose=False,
+        jhat_params=None,
+        refine_refcat=True,
+        refine_per_chip=True,
+    )
+    with fits.open(image) as raw, fits.open(prod) as aligned:
+        assert aligned[0].header['ST123ALG'] == '2dhist'
+        assert int(aligned[0].header['ST123SCI']) == 2
+        for ext in (1, 2):
+            w0 = WCS(raw[ext].header, raw, naxis=2)
+            w1 = WCS(aligned[ext].header, aligned, naxis=2)
+            ra0, dec0 = w0.pixel_to_world_values(crpix, crpix)
+            ra1, dec1 = w1.pixel_to_world_values(crpix, crpix)
+            cosd = float(np.cos(np.radians(float(dec0))))
+            dra = (float(ra1) - float(ra0)) * 3600.0 * cosd
+            ddec = (float(dec1) - float(dec0)) * 3600.0
+            assert dra == pytest.approx(-6.0, abs=0.4)
+            assert abs(ddec) < 0.4
+
+
+def test_joint_pair_weight_prefers_a_tight_peak():
+    tight = _joint_pair_weight(
+        {
+            'ok': True,
+            'n_sources': 20,
+            'dispersion_arcsec': 0.05,
+            'abs_arcsec': 0.02,
+        }
+    )
+    broad = _joint_pair_weight(
+        {
+            'ok': True,
+            'n_sources': 40,
+            'dispersion_arcsec': 0.40,
+            'abs_arcsec': 0.10,
+        }
+    )
+    assert tight is not None and broad is not None
+    assert tight > broad
+    assert _joint_pair_weight(
+        {
+            'ok': False,
+            'n_sources': 100,
+            'dispersion_arcsec': 0.01,
+            'abs_arcsec': 0.0,
+        }
+    ) is None
+    assert _joint_pair_weight(
+        {
+            'ok': True,
+            'n_sources': 3,
+            'dispersion_arcsec': 0.01,
+            'abs_arcsec': 0.0,
+        }
+    ) is None
+
+
+def test_joint_translation_closes_a_consistent_shift():
+    """A frame 1" east of two that already agree moves onto their mean."""
+    shifts = solve_joint_sky_translations(
+        3,
+        [
+            (0, 1, 1.0, 0.0, 1.0),
+            (0, 2, 1.0, 0.0, 1.0),
+            (1, 2, 0.0, 0.0, 1.0),
+        ],
+    )
+    assert shifts[0][0] == pytest.approx(-2.0 / 3.0, abs=1e-6)
+    assert shifts[1][0] == pytest.approx(1.0 / 3.0, abs=1e-6)
+    assert shifts[2][0] == pytest.approx(1.0 / 3.0, abs=1e-6)
+    assert shifts[0][1] == pytest.approx(0.0, abs=1e-6)
+
+
+def test_joint_translation_splits_an_inconsistent_triangle():
+    """sn2017bzb group 0: the 0.055" pair falls to about 0.015"."""
+    pairs = [
+        (0, 1, 0.0104, 0.0125, 157.0),
+        (0, 2, -0.0142, -0.0327, 187.0),
+        (1, 2, 0.0123, -0.0536, 217.0),
+    ]
+    shifts = solve_joint_sky_translations(3, pairs)
+    assert sum(s[0] for s in shifts) == pytest.approx(0.0, abs=1e-6)
+    assert sum(s[1] for s in shifts) == pytest.approx(0.0, abs=1e-6)
+    worst = 0.0
+    for i, j, dra, ddec, _weight in pairs:
+        res_ra = dra + shifts[i][0] - shifts[j][0]
+        res_dec = ddec + shifts[i][1] - shifts[j][1]
+        worst = max(worst, float(np.hypot(res_ra, res_dec)))
+    assert worst < 0.02
+    # A frame with no pair is left alone.
+    alone = solve_joint_sky_translations(2, [(0, 0, 1.0, 0.0, 1.0)])
+    assert alone == [(0.0, 0.0), (0.0, 0.0)]

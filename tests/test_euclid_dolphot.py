@@ -1,0 +1,154 @@
+"""Euclid dolphot-prep: staging, mask/split/calcsky order, and param writing."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+from astropy.io import fits
+
+from st123.datamodels import EuclidDataModel
+from st123.scripts import dolphot as dolphot_cli
+from st123.scripts import run_dolphot as rd
+from st123.stages.photometry import dolphot as dolphot_mod
+from st123.stages.photometry import euclid_dolphot as ed
+
+RA, DEC = 359.4575, -32.591111
+
+
+def _wcs_cards(h, crval, scale_arcsec, n):
+    h['CTYPE1'], h['CTYPE2'] = 'RA---TAN', 'DEC--TAN'
+    h['CRVAL1'], h['CRVAL2'] = crval
+    h['CRPIX1'] = h['CRPIX2'] = n / 2.0
+    h['CDELT1'], h['CDELT2'] = -scale_arcsec / 3600.0, scale_arcsec / 3600.0
+
+
+def _write_coadd(path: Path):
+    n = 200
+    hdu = fits.PrimaryHDU(np.ones((n, n), dtype=np.float32))
+    _wcs_cards(hdu.header, (RA, DEC), 0.101, n)
+    hdu.header['DOL_VIS'] = -1  # already euclidprocmosaic-processed
+    hdu.writeto(path)
+
+
+def _write_mef(path: Path, *, inst: str, filt: str | None):
+    prim = fits.PrimaryHDU()
+    prim.header['TELESCOP'] = 'Euclid'
+    prim.header['INSTRUME'] = inst
+    if filt:
+        prim.header['FILTER'] = filt
+    hdus = [prim]
+    # DET11 sits on the target; DET12 is ~0.3 deg away (off the stamp).
+    for det, crval in (('DET11', (RA, DEC)), ('DET12', (RA, DEC + 0.3))):
+        hdu = fits.ImageHDU(np.ones((40, 40), dtype=np.float32), name=f'{det}.SCI')
+        _wcs_cards(hdu.header, crval, 0.3, 40)
+        hdus.append(hdu)
+    fits.HDUList(hdus).writeto(path)
+
+
+def _project(tmp_path: Path) -> Path:
+    project = tmp_path / 'ngc7793'
+    ref = project / 'reduction' / 'reference' / 'group_0' / 'ref_0'
+    ref.mkdir(parents=True)
+    _write_coadd(ref / 'coadd_vis_vis.fits')
+    jhat = project / 'reduction' / 'jhat_euclid'
+    jhat.mkdir()
+    _write_mef(jhat / 'EUC_VIS_frame1.fits', inst='VIS', filt=None)
+    _write_mef(jhat / 'EUC_NIR_frame2.fits', inst='NISP', filt='NIR_Y')
+    return project
+
+
+def _fake_runner(calls: list[tuple[str, str]]):
+    def fake(cmd, *, cwd=None, **_kwargs):
+        tool = Path(cmd[0]).name
+        calls.append((tool, cmd[1]))
+        if tool == 'splitgroups':
+            src = Path(cwd) / cmd[1]
+            stem = src.name[:-5]
+            with fits.open(src) as hdul:
+                for i, hdu in enumerate(hdul[1:], start=1):
+                    fits.PrimaryHDU(hdu.data, header=hdu.header).writeto(
+                        Path(cwd) / f'{stem}.chip{i}.fits'
+                    )
+
+    return fake
+
+
+def test_prepare_euclid_frames_stages_copies_and_writes_param(tmp_path, monkeypatch):
+    project = _project(tmp_path)
+    src = project / 'reduction' / 'jhat_euclid' / 'EUC_VIS_frame1.fits'
+    before = src.read_bytes()
+    bindir = tmp_path / 'bin'
+    bindir.mkdir()
+    calls: list[tuple[str, str]] = []
+    fake = _fake_runner(calls)
+    monkeypatch.setattr(ed, 'run_logged_subprocess', fake)
+    monkeypatch.setattr(dolphot_mod, 'run_logged_subprocess', fake)
+
+    out = project / 'dolphot' / 'euclid_0_0'
+    rc = ed.prepare_euclid_frames(
+        project, out, ncores=1, ra=RA, dec=DEC, dolphot_bin=bindir
+    )
+    assert rc == 0
+    tools = [t for t, _ in calls]
+    assert tools.count('vismask') == 1 and tools.count('nispmask') == 1
+    assert tools.count('splitgroups') == 2
+    # Only the on-stamp chip of each frame (+ the coadd) gets a sky map.
+    assert tools.count('calcsky') == 3
+    for mask, name in (('vismask', 'EUC_VIS_frame1.fits'), ('nispmask', 'EUC_NIR_frame2.fits')):
+        assert calls.index((mask, name)) < calls.index(('splitgroups', name))
+    assert tools.index('calcsky') > max(
+        i for i, t in enumerate(tools) if t == 'splitgroups'
+    )
+    assert src.read_bytes() == before  # jhat input never mutated
+
+    assert not list(out.glob('EUC_*frame?.fits'))  # intermediate MEF removed
+    chips = sorted(p.name for p in out.glob('*.chip*.fits'))
+    assert chips == ['EUC_NIR_frame2.chip1.fits', 'EUC_VIS_frame1.chip1.fits']
+
+    lines = (out / 'dolphot.param').read_text().splitlines()
+    assert 'Nimg = 2' in lines
+    assert 'img0_file = coadd_vis_vis' in lines
+    assert 'img1_file = EUC_NIR_frame2.chip1' in lines
+    assert 'img2_file = EUC_VIS_frame1.chip1' in lines
+    assert 'UseWCS = 2' in lines and 'NISPvega = 0' in lines
+    assert 'img1_raper = 2' in lines  # NISP per-image override
+    assert 'img2_raper' not in ' '.join(lines)  # VIS uses the img_ default
+
+
+def test_prepare_euclid_frames_dry_run_and_missing_coadd(tmp_path):
+    project = _project(tmp_path)
+    out = project / 'dolphot' / 'euclid_0_0'
+    assert ed.prepare_euclid_frames(project, out, dry_run=True, ra=RA, dec=DEC) == 0
+    assert not out.exists()
+    (project / 'reduction' / 'reference' / 'group_0' / 'ref_0' / 'coadd_vis_vis.fits').unlink()
+    assert ed.prepare_euclid_frames(project, out) == 1
+
+
+def test_euclid_params_and_wiring(tmp_path):
+    assert EuclidDataModel.DOLPHOT_BASE_PARAMS['UseWCS'] == '2'
+    assert EuclidDataModel.DOLPHOT_BASE_PARAMS['NISPvega'] == '0'
+    assert dolphot_mod.prepare_euclid_frames is ed.prepare_euclid_frames
+
+    out = tmp_path / 'SN' / 'dolphot' / 'euclid_0_0'
+    out.mkdir(parents=True)
+    (out / 'dolphot.param').write_text('Nimg = 1\n')
+    for inst in ('euclid', 'vis', 'nisp'):
+        runs = rd.discover_dolphot_runs(tmp_path / 'SN', instrument=inst)
+        assert [r.label for r in runs] == ['euclid_0_0']
+
+
+def test_dolphot_prep_cli_euclid_dispatch(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_prepare(base_dir, outdir, **kwargs):
+        seen.update(base_dir=base_dir, outdir=Path(outdir), **kwargs)
+        return 0
+
+    monkeypatch.setattr(dolphot_mod, 'prepare_euclid_frames', fake_prepare)
+    rc = dolphot_cli.main(
+        ['--base-dir', str(tmp_path), '--instruments', 'euclid', '--dry-run']
+    )
+    assert rc == 0
+    assert seen['outdir'] == tmp_path / 'dolphot' / 'euclid_0_0'
+    assert seen['dry_run'] is True
