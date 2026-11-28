@@ -84,3 +84,21 @@ def test_write_l3_fits_can_disable_compression(tmp_path: Path):
     with fits.open(path) as hdul:
         assert not any(isinstance(h, fits.CompImageHDU) for h in hdul)
         assert hdul[0].header.get('ST123CMP') is None
+
+
+def test_decompress_l3_file_expands_compimage(tmp_path: Path):
+    path = tmp_path / 'coadd_0_0_acs_f435w_drc.fits'
+    InstrumentDataModel.write_l3_fits(path, _sparse_coadd_hdul(), overwrite=True)
+    with fits.open(path) as hdul:
+        assert isinstance(hdul['SCI'], fits.CompImageHDU)
+        sci0 = np.asarray(hdul['SCI'].data).copy()
+    summary = InstrumentDataModel.decompress_l3_file(path)
+    assert summary['skipped'] is False
+    with fits.open(path) as hdul:
+        assert not any(isinstance(h, fits.CompImageHDU) for h in hdul)
+        assert isinstance(hdul['SCI'], fits.ImageHDU)
+        assert hdul[0].header.get('ST123CMP') is None
+        assert np.allclose(hdul['SCI'].data, sci0, rtol=0.05, atol=0.05)
+    again = InstrumentDataModel.decompress_l3_file(path)
+    assert again['skipped'] is True
+    assert again['reason'] == 'not_compressed'

@@ -380,13 +380,79 @@ _IMAGE_HDU_CARDS = frozenset({
     'PCOUNT',
     'GCOUNT',
     'TFIELDS',
+    'THEAP',
     'INHERIT',
     'EXTNAME',
     'EXTVER',
     'EXTLEVEL',
     'CHECKSUM',
     'DATASUM',
+    # CompImageHDU / cfitsio tile-compression (must not land on PRIMARY).
+    'ZIMAGE',
+    'ZCMPTYPE',
+    'ZBITPIX',
+    'ZNAXIS',
+    'ZQUANTIZ',
+    'ZDITHER0',
+    'ZBLANK',
+    'ZSCALE',
+    'ZZERO',
 })
+
+
+def _header_for_dolphot_primary(sci_header, primary_header=None):
+    """
+    Build a PRIMARY header from SCI (+ optional empty primary) cards.
+
+    Strips IMAGE/BINTABLE structural cards and CompImageHDU ``T*``/``Z*``
+    compression keywords so DOLPHOT sees a plain float image.
+    """
+    from st123.datamodels.instrument import InstrumentDataModel
+
+    hdr = InstrumentDataModel._header_without_compression_cards(sci_header)
+    if primary_header is not None:
+        for key, val in primary_header.items():
+            ku = str(key).upper()
+            if key in hdr or ku in (
+                'SIMPLE',
+                'BITPIX',
+                'NAXIS',
+                'NAXIS1',
+                'NAXIS2',
+                'NAXIS3',
+                'EXTEND',
+                'XTENSION',
+                'PCOUNT',
+                'GCOUNT',
+                'INHERIT',
+                'TFIELDS',
+                'THEAP',
+            ):
+                continue
+            if ku.startswith(
+                (
+                    'TTYPE',
+                    'TFORM',
+                    'TUNIT',
+                    'TDIM',
+                    'ZNAXIS',
+                    'ZTILE',
+                    'ZNAME',
+                    'ZVAL',
+                )
+            ):
+                continue
+            try:
+                hdr[key] = val
+            except Exception:
+                continue
+    for key in list(hdr.keys()):
+        ku = str(key).upper()
+        if ku in _IMAGE_HDU_CARDS or ku.startswith(
+            ('TTYPE', 'TFORM', 'TUNIT', 'TDIM', 'ZNAXIS', 'ZTILE', 'ZNAME', 'ZVAL')
+        ):
+            del hdr[key]
+    return hdr
 
 
 def flatten_dolphot_fits(path: PathLike) -> bool:
@@ -403,9 +469,15 @@ def flatten_dolphot_fits(path: PathLike) -> bool:
     header missing ``PCOUNT`` cannot abort via datamodel sanitize/verify.
     Writes via a temp file + :func:`os.replace` so hardlinked staged copies
     (warmstart) do not mutate the shared NIRCam/MIRI source inode.
+
+    Compressed L3 coadds (:class:`~astropy.io.fits.CompImageHDU`) are
+    supported: pixels are materialized and compression/table cards stripped
+    so the PRIMARY is a plain image DOLPHOT can ingest.
     """
     import os
     import tempfile
+
+    import numpy as np
 
     p = Path(path)
     with fits.open(p, mode='readonly', memmap=True) as hdul:
@@ -419,22 +491,8 @@ def flatten_dolphot_fits(path: PathLike) -> bool:
                 break
         if sci_hdu is None:
             raise ValueError(f'No image data to flatten in {p}')
-        hdr = sci_hdu.header.copy()
-        # Preserve useful primary cards (GAIN, INSTRUME, WCS fallbacks, ...).
-        for key, val in hdul[0].header.items():
-            if key in hdr or key in (
-                'SIMPLE', 'BITPIX', 'NAXIS', 'NAXIS1', 'NAXIS2', 'NAXIS3',
-                'EXTEND', 'XTENSION', 'PCOUNT', 'GCOUNT', 'INHERIT',
-            ):
-                continue
-            try:
-                hdr[key] = val
-            except Exception:
-                continue
-        data = sci_hdu.data.copy()
-    for key in list(hdr.keys()):
-        if str(key).upper() in _IMAGE_HDU_CARDS:
-            del hdr[key]
+        data = np.asarray(sci_hdu.data).copy()
+        hdr = _header_for_dolphot_primary(sci_hdu.header, hdul[0].header)
     fd, tmp_name = tempfile.mkstemp(
         prefix=f'.{p.name}.',
         suffix='.flatten_tmp',
@@ -2376,6 +2434,19 @@ def prepare_hst_frames(
                 ref_calc_inst = 'acs'
             else:
                 ref_calc_inst = 'wfc3'
+        # Rice CompImageHDU L3 coadds must be expanded before fill / *mask /
+        # calcsky: DOLPHOT C tools mis-parse tile-compressed BINTABLE images
+        # and can silently corrupt the staged img0 / .sky sidecars.
+        try:
+            from st123.datamodels.instrument import InstrumentDataModel
+
+            InstrumentDataModel.decompress_l3_file(staged_ref)
+        except Exception as exc:
+            logger.warning(
+                'Decompress L3 reference %s for DOLPHOT failed: %s',
+                staged_ref.name,
+                exc,
+            )
         if not skip_mask:
             try:
                 # Ensure uncovered SCI is sky-filled before mask rewrites DMIN.

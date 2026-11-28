@@ -766,6 +766,15 @@ def fill_drizzle_uncovered_with_sky(
     inpaint_bit = int(HSTDataModel.L3_DQ_INPAINT)
     unreliable_bit = int(HSTDataModel.L3_DQ_UNRELIABLE)
     max_inpaint = int(HSTDataModel.L3_INPAINT_MAX_PIX)
+    # Update-mode rewrite of CompImageHDU recompresses every tile (very slow
+    # on large coadds) and leaves a form DOLPHOT C tools cannot parse. Expand
+    # first when the on-disk product is still Rice-compressed.
+    try:
+        from st123.datamodels.instrument import InstrumentDataModel
+
+        InstrumentDataModel.decompress_l3_file(p)
+    except Exception as exc:
+        logger.warning('decompress before CTX/sky fill on %s failed: %s', p.name, exc)
     with as_datamodel(p).open(mode='update', memmap=False) as hdul:
         try:
             sci_hdu = hdul['SCI']

@@ -752,6 +752,157 @@ class InstrumentDataModel:
             'ratio': (before / after) if after else None,
         }
 
+    @staticmethod
+    def _header_without_compression_cards(header: fits.Header) -> fits.Header:
+        """
+        Copy *header* without cfitsio tile-compression / BINTABLE cards.
+
+        :class:`~astropy.io.fits.CompImageHDU` stores pixels as a binary
+        table; those ``T*`` / ``Z*`` cards must not ride onto a plain
+        :class:`~astropy.io.fits.ImageHDU` or DOLPHOT PRIMARY image.
+        """
+        skip_exact = {
+            'XTENSION',
+            'BITPIX',
+            'NAXIS',
+            'NAXIS1',
+            'NAXIS2',
+            'NAXIS3',
+            'PCOUNT',
+            'GCOUNT',
+            'TFIELDS',
+            'THEAP',
+            'ZIMAGE',
+            'ZCMPTYPE',
+            'ZBITPIX',
+            'ZNAXIS',
+            'ZTILE1',
+            'ZTILE2',
+            'ZTILE3',
+            'ZQUANTIZ',
+            'ZDITHER0',
+            'ZBLANK',
+            'ZSCALE',
+            'ZZERO',
+            'ZSIMPLE',
+            'ZTENSION',
+            'ZPCOUNT',
+            'ZGCOUNT',
+            'ZEXTEND',
+            'CHECKSUM',
+            'DATASUM',
+        }
+        out = fits.Header()
+        for key, val in header.items():
+            ku = str(key).upper()
+            if ku in skip_exact:
+                continue
+            if ku.startswith(
+                (
+                    'TTYPE',
+                    'TFORM',
+                    'TUNIT',
+                    'TDIM',
+                    'TNULL',
+                    'TDISP',
+                    'TBCOL',
+                    'ZNAXIS',
+                    'ZTILE',
+                    'ZNAME',
+                    'ZVAL',
+                )
+            ):
+                continue
+            try:
+                out[key] = val
+            except Exception:
+                continue
+        return out
+
+    @classmethod
+    def hdul_with_uncompressed_images(cls, hdul: fits.HDUList) -> fits.HDUList:
+        """
+        Return a copy of *hdul* with every :class:`~astropy.io.fits.CompImageHDU`
+        expanded to a plain :class:`~astropy.io.fits.ImageHDU` (or PRIMARY).
+
+        Tables and already-uncompressed image HDUs are copied through. Used
+        before DOLPHOT C tools (``*mask``, ``calcsky``) which cannot parse
+        tile-compressed BINTABLE image extensions.
+        """
+        out = fits.HDUList()
+        for idx, hdu in enumerate(hdul):
+            if isinstance(hdu, fits.CompImageHDU):
+                data = np.asarray(hdu.data)
+                hdr = cls._header_without_compression_cards(hdu.header)
+                name = str(getattr(hdu, 'name', '') or '').strip()
+                if idx == 0:
+                    out.append(fits.PrimaryHDU(data=data, header=hdr))
+                else:
+                    kwargs: dict[str, Any] = {
+                        'data': data,
+                        'header': hdr,
+                    }
+                    if name:
+                        kwargs['name'] = name
+                    out.append(fits.ImageHDU(**kwargs))
+                continue
+            if idx == 0 and isinstance(hdu, fits.PrimaryHDU):
+                data = None if hdu.data is None else np.asarray(hdu.data)
+                out.append(
+                    fits.PrimaryHDU(data=data, header=hdu.header.copy())
+                )
+                continue
+            out.append(hdu.copy())
+        return out
+
+    @classmethod
+    def decompress_l3_file(cls, path: PathLike) -> dict[str, Any]:
+        """
+        Expand on-disk CompImageHDU L3 extensions to plain ImageHDUs.
+
+        No-op when the file has no compressed image extensions. Returns a
+        summary with ``path``, ``before_mb``, ``after_mb``, and ``skipped``.
+        """
+        p = Path(path).expanduser().resolve()
+        before = p.stat().st_size
+        with fits.open(p, memmap=False) as hdul:
+            if not any(isinstance(h, fits.CompImageHDU) for h in hdul):
+                return {
+                    'path': str(p),
+                    'before_mb': before / 1.0e6,
+                    'after_mb': before / 1.0e6,
+                    'skipped': True,
+                    'reason': 'not_compressed',
+                }
+            out = cls.hdul_with_uncompressed_images(hdul)
+        prim = out[0].header
+        for key in ('ST123CMP', 'ST123CMT'):
+            if key in prim:
+                del prim[key]
+        tmp = p.with_suffix(p.suffix + '.decomp.tmp')
+        try:
+            out.writeto(tmp, overwrite=True)
+            tmp.replace(p)
+        finally:
+            if tmp.is_file() and tmp != p:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+        after = p.stat().st_size
+        logger.info(
+            'Decompressed L3 %s for DOLPHOT: %.1f MB -> %.1f MB',
+            p.name,
+            before / 1.0e6,
+            after / 1.0e6,
+        )
+        return {
+            'path': str(p),
+            'before_mb': before / 1.0e6,
+            'after_mb': after / 1.0e6,
+            'skipped': False,
+        }
+
     @classmethod
     def l3_instrument_token(cls) -> str:
         """Lowercase instrument token used in L3 coadd names (``nircam``, ``wfc3``)."""

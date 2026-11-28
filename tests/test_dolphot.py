@@ -317,6 +317,216 @@ def test_flatten_dolphot_fits_coadd_like(tmp_path: Path):
     assert flatten_dolphot_fits(path) is False
 
 
+def _compressed_acs_coadd(path: Path, ny: int = 64, nx: int = 64) -> Path:
+    """Write a Rice-compressed ACS-like L3 coadd MEF at *path*."""
+    from astropy.io import fits
+    import numpy as np
+
+    from st123.datamodels.hst.hst import HSTDataModel
+
+    sci = np.full((ny, nx), 0.02, dtype=np.float32)
+    sci[16:48, 16:48] = 1.2
+    wht = np.zeros((ny, nx), dtype=np.float32)
+    wht[16:48, 16:48] = 5.0
+    ctx = np.zeros((ny, nx), dtype=np.int32)
+    ctx[16:48, 16:48] = 3
+    dq = np.ones((ny, nx), dtype=np.int16)
+    dq[16:48, 16:48] = 0
+    # Uncovered border for fill/mask path.
+    sci[:4, :] = np.nan
+    wht[:4, :] = 0.0
+    ctx[:4, :] = 0
+    prim = fits.PrimaryHDU()
+    prim.header['INSTRUME'] = 'ACS'
+    prim.header['TELESCOP'] = 'HST'
+    prim.header['DETECTOR'] = 'WFC'
+    prim.header['FILTER'] = 'F555W'
+    prim.header['EXPTIME'] = 1000.0
+    sci_h = fits.ImageHDU(sci, name='SCI')
+    for key, val in (
+        ('CRVAL1', 10.0),
+        ('CRVAL2', -20.0),
+        ('CRPIX1', nx / 2.0),
+        ('CRPIX2', ny / 2.0),
+        ('CD1_1', -1.0e-5),
+        ('CD1_2', 0.0),
+        ('CD2_1', 0.0),
+        ('CD2_2', 1.0e-5),
+        ('CTYPE1', 'RA---TAN'),
+        ('CTYPE2', 'DEC--TAN'),
+        ('GAIN', 2.0),
+        ('FILTER', 'F555W'),
+    ):
+        sci_h.header[key] = val
+    HSTDataModel.write_l3_fits(
+        path,
+        fits.HDUList(
+            [
+                prim,
+                sci_h,
+                fits.ImageHDU(wht, name='WHT'),
+                fits.ImageHDU(ctx, name='CTX'),
+                fits.ImageHDU(dq, name='DQ'),
+            ]
+        ),
+        overwrite=True,
+        compress=True,
+    )
+    return path
+
+
+def test_flatten_dolphot_fits_compressed_l3_coadd(tmp_path: Path):
+    """CompImageHDU SCI must flatten to a plain PRIMARY image for img0."""
+    from astropy.io import fits
+
+    from st123.stages.photometry.dolphot import flatten_dolphot_fits
+
+    path = _compressed_acs_coadd(tmp_path / 'coadd_0_0_acs_f555w_drc.fits')
+    with fits.open(path) as hdul:
+        assert isinstance(hdul['SCI'], fits.CompImageHDU)
+    assert flatten_dolphot_fits(path) is True
+    with fits.open(path) as hdul:
+        assert len(hdul) == 1
+        assert hdul[0].data.shape == (64, 64)
+        assert 'ZIMAGE' not in hdul[0].header
+        assert 'TFIELDS' not in hdul[0].header
+        assert hdul[0].header['INSTRUME'] == 'ACS'
+        assert hdul[0].header['FILTER'] == 'F555W'
+
+
+def test_compressed_l3_fill_calcsky_flatten_img0(tmp_path: Path):
+    """
+    Reference img0 path on Rice L3: decompress -> fill -> calcsky -> flatten.
+
+    calcsky on CompImageHDU silently corrupts the MEF; decompress first is
+    required. Skip when the host has no DOLPHOT calcsky binary.
+    """
+    import shutil
+
+    from astropy.io import fits
+    import numpy as np
+
+    from st123.datamodels.instrument import InstrumentDataModel
+    from st123.stages.mosaic.hst_drizzle import fill_drizzle_uncovered_with_sky
+    from st123.stages.photometry.dolphot import (
+        calc_sky,
+        _companion_sky_path,
+        _flatten_dolphot_ref_and_sky,
+    )
+
+    if shutil.which('calcsky') is None and not Path(
+        '/data/software/dolphot/bin/calcsky'
+    ).is_file():
+        pytest.skip('calcsky binary not available')
+
+    path = _compressed_acs_coadd(tmp_path / 'coadd_0_0_acs_f555w_drc.fits')
+    with fits.open(path) as hdul:
+        assert isinstance(hdul['SCI'], fits.CompImageHDU)
+
+    summary = InstrumentDataModel.decompress_l3_file(path)
+    assert summary['skipped'] is False
+    fill = fill_drizzle_uncovered_with_sky(path)
+    assert fill.get('skipped') is False
+    assert int(fill.get('n_filled') or 0) > 0
+
+    dolphot_bin = None
+    if Path('/data/software/dolphot/bin/calcsky').is_file():
+        dolphot_bin = '/data/software/dolphot/bin'
+    calc_sky([path], instrument='acs', dolphot_bin=dolphot_bin, ncores=1, check=True)
+    sky = _companion_sky_path(path)
+    assert sky is not None and sky.is_file()
+    with fits.open(sky) as hdul:
+        assert not any(isinstance(h, fits.CompImageHDU) for h in hdul)
+
+    _flatten_dolphot_ref_and_sky(path)
+    with fits.open(path) as hdul:
+        assert len(hdul) == 1
+        assert hdul[0].data.ndim == 2
+        assert np.isfinite(hdul[0].data).all()
+    with fits.open(sky) as hdul:
+        assert len(hdul) == 1
+        assert hdul[0].data is not None and hdul[0].data.ndim == 2
+
+
+@mock.patch('st123.stages.photometry.dolphot.setup_paramfile')
+@mock.patch('st123.stages.photometry.dolphot.sanitize_dolphot_wcs')
+@mock.patch('st123.stages.photometry.dolphot.calc_sky')
+@mock.patch('st123.stages.photometry.dolphot.apply_hst_mask')
+@mock.patch('st123.stages.photometry.dolphot.apply_splitgroups')
+def test_prepare_hst_frames_decompresses_compressed_coadd_img0(
+    mock_split,
+    mock_mask,
+    mock_calc_sky,
+    mock_sanitize,
+    mock_setup,
+    tmp_path: Path,
+):
+    """Staged Rice L3 img0 must be expanded before fill/mask/calcsky."""
+    from astropy.io import fits
+    import numpy as np
+
+    from st123.stages.photometry.dolphot import prepare_hst_frames
+
+    src = tmp_path / 'src'
+    out = tmp_path / 'dolphot' / 'hst_0_0'
+    src.mkdir()
+    mef = src / 'j9_acs_jhat.fits'
+    # Large enough to pass the tiny-subarray gate (min side >= 256).
+    fits.HDUList(
+        [
+            fits.PrimaryHDU(header=fits.Header({'INSTRUME': 'ACS'})),
+            fits.ImageHDU(
+                data=np.ones((256, 256), dtype=np.float32),
+                name='SCI',
+            ),
+        ]
+    ).writeto(mef)
+    ref = _compressed_acs_coadd(src / 'coadd_0_0_acs_f555w_drc.fits')
+    chip = out / 'j9_acs_jhat.chip1.fits'
+    param = out / 'dolphot.param'
+    mock_setup.return_value = param
+
+    def _split_side_effect(files, **kwargs):
+        chip.parent.mkdir(parents=True, exist_ok=True)
+        fits.PrimaryHDU(data=np.ones((256, 256), dtype=np.float32)).writeto(
+            chip, overwrite=True
+        )
+        return [chip]
+
+    mock_split.side_effect = _split_side_effect
+    mock_mask.return_value = [chip]
+
+    with mock.patch(
+        'st123.stages.photometry.dolphot._classify_hst_science',
+        return_value='acs',
+    ), mock.patch(
+        'st123.stages.photometry.dolphot._flatten_dolphot_ref_and_sky'
+    ) as mock_flat:
+        prepare_hst_frames(
+            [mef],
+            out,
+            'acs',
+            refimage=ref,
+            skip_sky=False,
+            skip_mask=False,
+            ncores=1,
+        )
+
+    staged = out / ref.name
+    assert staged.is_file()
+    with fits.open(staged) as hdul:
+        assert not any(isinstance(h, fits.CompImageHDU) for h in hdul)
+        assert isinstance(hdul['SCI'], fits.ImageHDU)
+    mock_flat.assert_called()
+    # img0 should have been passed to mask/calcsky after decompress.
+    mask_paths = [Path(p).name for call in mock_mask.call_args_list for p in call.args[0]]
+    assert ref.name in mask_paths
+    calc_paths = [
+        Path(p).name for call in mock_calc_sky.call_args_list for p in call.args[0]
+    ]
+    assert ref.name in calc_paths
+
+
 def test_flatten_dolphot_fits_wfc3mask_missing_pcount(tmp_path: Path):
     """wfc3mask can leave SCI without PCOUNT; flatten must still rewrite img0."""
     from astropy.io import fits
