@@ -1,0 +1,376 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../../../../">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>st123.datamodels.hst.wfpc2 &mdash; st123 0.1.1.dev42+gc4e9bcfa1</title>
+      <link rel="stylesheet" type="text/css" href="../../../../_static/pygments.css?v=03e43079" />
+      <link rel="stylesheet" type="text/css" href="../../../../_static/css/theme.css?v=9edc463e" />
+      <link rel="stylesheet" href="../../../../_static/st123-docs.css" type="text/css" />
+
+  
+      <script src="../../../../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../../../../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../../../../_static/documentation_options.js?v=d4622c9e"></script>
+      <script src="../../../../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../../../../_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="../../../../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../../../../genindex.html" />
+    <link rel="search" title="Search" href="../../../../search.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../../../../index.html" class="icon icon-home">
+            st123
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../../../../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <p class="caption" role="heading"><span class="caption-text">Contents</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../../../../installation.html">Installation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../../user_guide.html">User guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../../changelog.html">Changelog</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../../api.html">API</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../../../../index.html">st123</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../../../../index.html" class="icon icon-home" aria-label="Home"></a></li>
+          <li class="breadcrumb-item"><a href="../../../index.html">Module code</a></li>
+          <li class="breadcrumb-item"><a href="../../datamodels.html">st123.datamodels</a></li>
+      <li class="breadcrumb-item active">st123.datamodels.hst.wfpc2</li>
+      <li class="wy-breadcrumbs-aside">
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <h1>Source code for st123.datamodels.hst.wfpc2</h1><div class="highlight"><pre>
+<span></span><span class="sd">"""HST WFPC2 science-product datamodel (``c0m`` science + ``c1m`` DQ)."""</span>
+
+<span class="kn">from</span><span class="w"> </span><span class="nn">__future__</span><span class="w"> </span><span class="kn">import</span> <span class="n">annotations</span>
+
+<span class="kn">from</span><span class="w"> </span><span class="nn">pathlib</span><span class="w"> </span><span class="kn">import</span> <span class="n">Path</span>
+
+<span class="kn">import</span><span class="w"> </span><span class="nn">numpy</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">np</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">astropy.io</span><span class="w"> </span><span class="kn">import</span> <span class="n">fits</span>
+
+<span class="kn">from</span><span class="w"> </span><span class="nn">st123.datamodels.hst.hst</span><span class="w"> </span><span class="kn">import</span> <span class="n">HSTDataModel</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">st123.datamodels.instrument</span><span class="w"> </span><span class="kn">import</span> <span class="n">FileIdentity</span><span class="p">,</span> <span class="n">PathLike</span><span class="p">,</span> <span class="n">read_file_identity</span>
+
+<span class="n">__all__</span> <span class="o">=</span> <span class="p">[</span><span class="s1">'WFPC2DataModel'</span><span class="p">]</span>
+
+
+<div class="viewcode-block" id="WFPC2DataModel">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.WFPC2DataModel">[docs]</a>
+<span class="k">class</span><span class="w"> </span><span class="nc">WFPC2DataModel</span><span class="p">(</span><span class="n">HSTDataModel</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""</span>
+<span class="sd">    One WFPC2 exposure: calibrated ``c0m`` (science) plus sibling ``c1m`` (DQ).</span>
+
+<span class="sd">    Opening either file yields this class. :attr:`path` is always the science</span>
+<span class="sd">    MEF when a ``c0m`` exists; :attr:`dq_path` is the DQ companion.</span>
+<span class="sd">    """</span>
+
+    <span class="n">instrument</span> <span class="o">=</span> <span class="s1">'WFPC2'</span>
+    <span class="n">L3_EXTENSION</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s1">'drz'</span>
+    <span class="n">science_suffixes</span> <span class="o">=</span> <span class="p">(</span><span class="s1">'_c0m.fits'</span><span class="p">,</span> <span class="s1">'_jhat.fits'</span><span class="p">)</span>
+    <span class="n">FILTERS</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="s1">'F122M'</span><span class="p">,</span> <span class="s1">'F160BW'</span><span class="p">,</span> <span class="s1">'F185W'</span><span class="p">,</span> <span class="s1">'F218W'</span><span class="p">,</span> <span class="s1">'F255W'</span><span class="p">,</span> <span class="s1">'F300W'</span><span class="p">,</span> <span class="s1">'F336W'</span><span class="p">,</span> <span class="s1">'F375N'</span><span class="p">,</span>
+        <span class="s1">'F380W'</span><span class="p">,</span> <span class="s1">'F390N'</span><span class="p">,</span> <span class="s1">'F437N'</span><span class="p">,</span> <span class="s1">'F439W'</span><span class="p">,</span> <span class="s1">'F450W'</span><span class="p">,</span> <span class="s1">'F467M'</span><span class="p">,</span> <span class="s1">'F469N'</span><span class="p">,</span> <span class="s1">'F487N'</span><span class="p">,</span>
+        <span class="s1">'F502N'</span><span class="p">,</span> <span class="s1">'F547M'</span><span class="p">,</span> <span class="s1">'F555W'</span><span class="p">,</span> <span class="s1">'F569W'</span><span class="p">,</span> <span class="s1">'F588N'</span><span class="p">,</span> <span class="s1">'F606W'</span><span class="p">,</span> <span class="s1">'F622W'</span><span class="p">,</span> <span class="s1">'F631N'</span><span class="p">,</span>
+        <span class="s1">'F656N'</span><span class="p">,</span> <span class="s1">'F658N'</span><span class="p">,</span> <span class="s1">'F673N'</span><span class="p">,</span> <span class="s1">'F675W'</span><span class="p">,</span> <span class="s1">'F702W'</span><span class="p">,</span> <span class="s1">'F785LP'</span><span class="p">,</span> <span class="s1">'F791W'</span><span class="p">,</span> <span class="s1">'F814W'</span><span class="p">,</span>
+        <span class="s1">'F850LP'</span><span class="p">,</span> <span class="s1">'F953N'</span><span class="p">,</span> <span class="s1">'F1042M'</span><span class="p">,</span>
+    <span class="p">)</span>
+    <span class="n">FILTER_HEADER_KEYS</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span><span class="s1">'FILTER'</span><span class="p">,</span> <span class="s1">'FILTNAM1'</span><span class="p">,</span> <span class="s1">'FILTNAM2'</span><span class="p">)</span>
+    <span class="n">DOLPHOT_IMAGE_PARAMS</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="p">{</span>
+        <span class="s1">'shift'</span><span class="p">:</span> <span class="s1">'0 0'</span><span class="p">,</span>
+        <span class="s1">'xform'</span><span class="p">:</span> <span class="s1">'1 0 0'</span><span class="p">,</span>
+        <span class="s1">'raper'</span><span class="p">:</span> <span class="s1">'3'</span><span class="p">,</span>
+        <span class="s1">'rchi'</span><span class="p">:</span> <span class="s1">'2.0'</span><span class="p">,</span>
+        <span class="s1">'rsky0'</span><span class="p">:</span> <span class="s1">'15'</span><span class="p">,</span>
+        <span class="s1">'rsky1'</span><span class="p">:</span> <span class="s1">'35'</span><span class="p">,</span>
+        <span class="s1">'rsky2'</span><span class="p">:</span> <span class="s1">'4 10'</span><span class="p">,</span>
+        <span class="s1">'rpsf'</span><span class="p">:</span> <span class="s1">'13'</span><span class="p">,</span>
+        <span class="s1">'apsky'</span><span class="p">:</span> <span class="s1">'15 25'</span><span class="p">,</span>
+    <span class="p">}</span>
+    <span class="n">CALCSKY_PARAMS</span><span class="p">:</span> <span class="nb">dict</span> <span class="o">=</span> <span class="p">{</span>
+        <span class="s1">'rin'</span><span class="p">:</span> <span class="mi">10</span><span class="p">,</span>
+        <span class="s1">'rout'</span><span class="p">:</span> <span class="mi">25</span><span class="p">,</span>
+        <span class="s1">'step'</span><span class="p">:</span> <span class="mi">2</span><span class="p">,</span>
+        <span class="s1">'sigma_low'</span><span class="p">:</span> <span class="mf">2.25</span><span class="p">,</span>
+        <span class="s1">'sigma_high'</span><span class="p">:</span> <span class="mf">2.00</span><span class="p">,</span>
+    <span class="p">}</span>
+    <span class="n">DRIZ_BITS</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">1032</span>
+    <span class="n">CRPARS</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">float</span><span class="p">]</span> <span class="o">=</span> <span class="p">{</span>
+        <span class="s1">'rdnoise'</span><span class="p">:</span> <span class="mf">10.0</span><span class="p">,</span>
+        <span class="s1">'gain'</span><span class="p">:</span> <span class="mf">7.0</span><span class="p">,</span>
+        <span class="s1">'saturate'</span><span class="p">:</span> <span class="mf">27000.0</span><span class="p">,</span>
+        <span class="s1">'sig_clip'</span><span class="p">:</span> <span class="mf">4.0</span><span class="p">,</span>
+        <span class="s1">'sig_frac'</span><span class="p">:</span> <span class="mf">0.3</span><span class="p">,</span>
+        <span class="s1">'obj_lim'</span><span class="p">:</span> <span class="mf">6.0</span><span class="p">,</span>
+    <span class="p">}</span>
+    <span class="n">OVERSCAN_EDGE_PIX</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">16</span>
+    <span class="n">OVERSCAN_LEFT_EXTRA</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">8</span>
+    <span class="n">OVERSCAN_DQ_BIT</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">256</span>
+    <span class="n">SCI_FLOOR</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="o">-</span><span class="mf">20.0</span>
+    <span class="n">BAD_GROW_PIX</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">2</span>
+    <span class="n">BAD_COL_FRAC</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">0.50</span>
+    <span class="n">VAR_EDGE_PIX</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">24</span>
+    <span class="n">VAR_SIGMA</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">5.0</span>
+    <span class="n">DROP_SINGLE_CTX_EDGE_PIX</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">16</span>
+    <span class="c1"># Selective PC keep/reject for mosaic drizzle (noise-like PC vs useful signal).</span>
+    <span class="c1"># Keep when SNR proxy is high, enough bright pixels, or a clean low-neg sparse</span>
+    <span class="c1"># PC; reject F658N-like empty/noisy PC that only add stack variance.</span>
+    <span class="n">PC_KEEP_SNR</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">5.0</span>
+    <span class="n">PC_KEEP_BRIGHT_FRAC</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">0.015</span>
+    <span class="n">PC_CLEAN_NEG_FRAC</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">0.25</span>
+    <span class="n">PC_CLEAN_MIN_SNR</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">3.0</span>
+    <span class="n">PC_REJECT_NEG_FRAC</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">0.28</span>
+    <span class="n">PC_REJECT_MAX_SNR</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">4.0</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span>
+        <span class="bp">self</span><span class="p">,</span>
+        <span class="n">path</span><span class="p">:</span> <span class="n">PathLike</span><span class="p">,</span>
+        <span class="o">*</span><span class="p">,</span>
+        <span class="n">dq_path</span><span class="p">:</span> <span class="n">PathLike</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+        <span class="n">telescope</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s1">''</span><span class="p">,</span>
+        <span class="n">instrument</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s1">''</span><span class="p">,</span>
+        <span class="n">detector</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s1">''</span><span class="p">,</span>
+        <span class="n">aperture</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s1">''</span><span class="p">,</span>
+        <span class="n">photmode</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s1">''</span><span class="p">,</span>
+    <span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">(</span>
+            <span class="n">path</span><span class="p">,</span>
+            <span class="n">telescope</span><span class="o">=</span><span class="n">telescope</span><span class="p">,</span>
+            <span class="n">instrument</span><span class="o">=</span><span class="n">instrument</span><span class="p">,</span>
+            <span class="n">detector</span><span class="o">=</span><span class="n">detector</span><span class="p">,</span>
+            <span class="n">aperture</span><span class="o">=</span><span class="n">aperture</span><span class="p">,</span>
+            <span class="n">photmode</span><span class="o">=</span><span class="n">photmode</span><span class="p">,</span>
+        <span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_dq_path</span> <span class="o">=</span> <span class="n">Path</span><span class="p">(</span><span class="n">dq_path</span><span class="p">)</span> <span class="k">if</span> <span class="n">dq_path</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span>
+
+<div class="viewcode-block" id="WFPC2DataModel.c1m_path_for">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.WFPC2DataModel.c1m_path_for">[docs]</a>
+    <span class="nd">@classmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">c1m_path_for</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">science</span><span class="p">:</span> <span class="n">PathLike</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Path</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Conventional sibling ``*_c1m.fits`` path for a ``c0m`` / JHAT file."""</span>
+        <span class="n">path</span> <span class="o">=</span> <span class="n">Path</span><span class="p">(</span><span class="n">science</span><span class="p">)</span>
+        <span class="n">name</span> <span class="o">=</span> <span class="n">path</span><span class="o">.</span><span class="n">name</span>
+        <span class="k">if</span> <span class="n">name</span><span class="o">.</span><span class="n">endswith</span><span class="p">(</span><span class="s1">'_c0m.fits'</span><span class="p">):</span>
+            <span class="k">return</span> <span class="n">path</span><span class="o">.</span><span class="n">with_name</span><span class="p">(</span><span class="n">name</span><span class="o">.</span><span class="n">replace</span><span class="p">(</span><span class="s1">'_c0m.fits'</span><span class="p">,</span> <span class="s1">'_c1m.fits'</span><span class="p">))</span>
+        <span class="k">if</span> <span class="n">name</span><span class="o">.</span><span class="n">endswith</span><span class="p">(</span><span class="s1">'c0m.fits'</span><span class="p">):</span>
+            <span class="k">return</span> <span class="n">path</span><span class="o">.</span><span class="n">with_name</span><span class="p">(</span><span class="n">name</span><span class="p">[:</span><span class="o">-</span><span class="mi">8</span><span class="p">]</span> <span class="o">+</span> <span class="s1">'c1m.fits'</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">name</span><span class="o">.</span><span class="n">endswith</span><span class="p">(</span><span class="s1">'_jhat.fits'</span><span class="p">):</span>
+            <span class="n">stem</span> <span class="o">=</span> <span class="n">name</span><span class="p">[:</span> <span class="o">-</span><span class="nb">len</span><span class="p">(</span><span class="s1">'_jhat.fits'</span><span class="p">)]</span>
+            <span class="k">return</span> <span class="n">path</span><span class="o">.</span><span class="n">with_name</span><span class="p">(</span><span class="sa">f</span><span class="s1">'</span><span class="si">{</span><span class="n">stem</span><span class="si">}</span><span class="s1">_c1m.fits'</span><span class="p">)</span>
+        <span class="n">stem</span> <span class="o">=</span> <span class="n">path</span><span class="o">.</span><span class="n">stem</span>
+        <span class="k">if</span> <span class="s1">'_c0m'</span> <span class="ow">in</span> <span class="n">stem</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">path</span><span class="o">.</span><span class="n">with_name</span><span class="p">(</span><span class="n">stem</span><span class="o">.</span><span class="n">replace</span><span class="p">(</span><span class="s1">'_c0m'</span><span class="p">,</span> <span class="s1">'_c1m'</span><span class="p">)</span> <span class="o">+</span> <span class="n">path</span><span class="o">.</span><span class="n">suffix</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">path</span><span class="o">.</span><span class="n">with_name</span><span class="p">(</span><span class="n">stem</span> <span class="o">+</span> <span class="s1">'_c1m.fits'</span><span class="p">)</span></div>
+
+
+<div class="viewcode-block" id="WFPC2DataModel.c0m_path_for">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.WFPC2DataModel.c0m_path_for">[docs]</a>
+    <span class="nd">@classmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">c0m_path_for</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">dq</span><span class="p">:</span> <span class="n">PathLike</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Path</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Conventional sibling ``*_c0m.fits`` path for a ``c1m`` DQ file."""</span>
+        <span class="n">path</span> <span class="o">=</span> <span class="n">Path</span><span class="p">(</span><span class="n">dq</span><span class="p">)</span>
+        <span class="n">name</span> <span class="o">=</span> <span class="n">path</span><span class="o">.</span><span class="n">name</span>
+        <span class="k">if</span> <span class="n">name</span><span class="o">.</span><span class="n">endswith</span><span class="p">(</span><span class="s1">'_c1m.fits'</span><span class="p">):</span>
+            <span class="k">return</span> <span class="n">path</span><span class="o">.</span><span class="n">with_name</span><span class="p">(</span><span class="n">name</span><span class="o">.</span><span class="n">replace</span><span class="p">(</span><span class="s1">'_c1m.fits'</span><span class="p">,</span> <span class="s1">'_c0m.fits'</span><span class="p">))</span>
+        <span class="k">if</span> <span class="n">name</span><span class="o">.</span><span class="n">endswith</span><span class="p">(</span><span class="s1">'c1m.fits'</span><span class="p">):</span>
+            <span class="k">return</span> <span class="n">path</span><span class="o">.</span><span class="n">with_name</span><span class="p">(</span><span class="n">name</span><span class="p">[:</span><span class="o">-</span><span class="mi">8</span><span class="p">]</span> <span class="o">+</span> <span class="s1">'c0m.fits'</span><span class="p">)</span>
+        <span class="n">stem</span> <span class="o">=</span> <span class="n">path</span><span class="o">.</span><span class="n">stem</span>
+        <span class="k">if</span> <span class="s1">'_c1m'</span> <span class="ow">in</span> <span class="n">stem</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">path</span><span class="o">.</span><span class="n">with_name</span><span class="p">(</span><span class="n">stem</span><span class="o">.</span><span class="n">replace</span><span class="p">(</span><span class="s1">'_c1m'</span><span class="p">,</span> <span class="s1">'_c0m'</span><span class="p">)</span> <span class="o">+</span> <span class="n">path</span><span class="o">.</span><span class="n">suffix</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">path</span><span class="o">.</span><span class="n">with_name</span><span class="p">(</span><span class="n">stem</span> <span class="o">+</span> <span class="s1">'_c0m.fits'</span><span class="p">)</span></div>
+
+
+<div class="viewcode-block" id="WFPC2DataModel.find_dq_beside">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.WFPC2DataModel.find_dq_beside">[docs]</a>
+    <span class="nd">@classmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">find_dq_beside</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">science</span><span class="p">:</span> <span class="n">PathLike</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Path</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Locate an on-disk ``c1m`` next to *science* (c0m, jhat, or MEF)."""</span>
+        <span class="n">science_path</span> <span class="o">=</span> <span class="n">Path</span><span class="p">(</span><span class="n">science</span><span class="p">)</span>
+        <span class="n">name</span> <span class="o">=</span> <span class="n">science_path</span><span class="o">.</span><span class="n">name</span>
+        <span class="n">candidates</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="n">Path</span><span class="p">]</span> <span class="o">=</span> <span class="p">[</span><span class="bp">cls</span><span class="o">.</span><span class="n">c1m_path_for</span><span class="p">(</span><span class="n">science_path</span><span class="p">)]</span>
+        <span class="k">if</span> <span class="n">name</span><span class="o">.</span><span class="n">endswith</span><span class="p">(</span><span class="s1">'_jhat.fits'</span><span class="p">):</span>
+            <span class="n">stem</span> <span class="o">=</span> <span class="n">name</span><span class="p">[:</span> <span class="o">-</span><span class="nb">len</span><span class="p">(</span><span class="s1">'_jhat.fits'</span><span class="p">)]</span>
+            <span class="n">candidates</span><span class="o">.</span><span class="n">append</span><span class="p">(</span>
+                <span class="n">science_path</span><span class="o">.</span><span class="n">with_name</span><span class="p">(</span><span class="sa">f</span><span class="s1">'</span><span class="si">{</span><span class="n">stem</span><span class="si">}</span><span class="s1">_c0m'</span><span class="o">.</span><span class="n">replace</span><span class="p">(</span><span class="s1">'_c0m'</span><span class="p">,</span> <span class="s1">''</span><span class="p">)</span> <span class="o">+</span> <span class="s1">'_c1m.fits'</span><span class="p">)</span>
+            <span class="p">)</span>
+            <span class="n">candidates</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">science_path</span><span class="o">.</span><span class="n">parent</span><span class="o">.</span><span class="n">parent</span> <span class="o">/</span> <span class="s1">'raw'</span> <span class="o">/</span> <span class="sa">f</span><span class="s1">'</span><span class="si">{</span><span class="n">stem</span><span class="si">}</span><span class="s1">_c1m.fits'</span><span class="p">)</span>
+            <span class="n">candidates</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">science_path</span><span class="o">.</span><span class="n">parent</span> <span class="o">/</span> <span class="sa">f</span><span class="s1">'</span><span class="si">{</span><span class="n">stem</span><span class="si">}</span><span class="s1">_c1m.fits'</span><span class="p">)</span>
+        <span class="n">seen</span><span class="p">:</span> <span class="nb">set</span><span class="p">[</span><span class="n">Path</span><span class="p">]</span> <span class="o">=</span> <span class="nb">set</span><span class="p">()</span>
+        <span class="k">for</span> <span class="n">cand</span> <span class="ow">in</span> <span class="n">candidates</span><span class="p">:</span>
+            <span class="n">key</span> <span class="o">=</span> <span class="n">cand</span><span class="o">.</span><span class="n">resolve</span><span class="p">()</span> <span class="k">if</span> <span class="n">cand</span><span class="o">.</span><span class="n">exists</span><span class="p">()</span> <span class="k">else</span> <span class="n">cand</span>
+            <span class="k">if</span> <span class="n">key</span> <span class="ow">in</span> <span class="n">seen</span><span class="p">:</span>
+                <span class="k">continue</span>
+            <span class="n">seen</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="n">key</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">cand</span><span class="o">.</span><span class="n">is_file</span><span class="p">():</span>
+                <span class="k">return</span> <span class="n">cand</span>
+        <span class="k">return</span> <span class="kc">None</span></div>
+
+
+<div class="viewcode-block" id="WFPC2DataModel.from_path">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.WFPC2DataModel.from_path">[docs]</a>
+    <span class="nd">@classmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">from_path</span><span class="p">(</span>
+        <span class="bp">cls</span><span class="p">,</span>
+        <span class="n">path</span><span class="p">:</span> <span class="n">PathLike</span><span class="p">,</span>
+        <span class="n">identity</span><span class="p">:</span> <span class="n">FileIdentity</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">WFPC2DataModel</span><span class="p">:</span>
+        <span class="n">p</span> <span class="o">=</span> <span class="n">Path</span><span class="p">(</span><span class="n">path</span><span class="p">)</span>
+        <span class="n">name</span> <span class="o">=</span> <span class="n">p</span><span class="o">.</span><span class="n">name</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span>
+        <span class="n">dq</span><span class="p">:</span> <span class="n">Path</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="n">sci</span> <span class="o">=</span> <span class="n">p</span>
+        <span class="k">if</span> <span class="n">name</span><span class="o">.</span><span class="n">endswith</span><span class="p">(</span><span class="s1">'c1m.fits'</span><span class="p">):</span>
+            <span class="n">dq</span> <span class="o">=</span> <span class="n">p</span>
+            <span class="n">cand</span> <span class="o">=</span> <span class="bp">cls</span><span class="o">.</span><span class="n">c0m_path_for</span><span class="p">(</span><span class="n">p</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">cand</span><span class="o">.</span><span class="n">is_file</span><span class="p">():</span>
+                <span class="n">sci</span> <span class="o">=</span> <span class="n">cand</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">dq</span> <span class="o">=</span> <span class="bp">cls</span><span class="o">.</span><span class="n">find_dq_beside</span><span class="p">(</span><span class="n">sci</span><span class="p">)</span>
+        <span class="n">ident</span> <span class="o">=</span> <span class="n">identity</span> <span class="k">if</span> <span class="n">identity</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="n">read_file_identity</span><span class="p">(</span><span class="n">sci</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">sci</span> <span class="o">!=</span> <span class="n">p</span><span class="p">:</span>
+            <span class="n">ident</span> <span class="o">=</span> <span class="n">read_file_identity</span><span class="p">(</span><span class="n">sci</span><span class="p">)</span>
+        <span class="k">return</span> <span class="bp">cls</span><span class="p">(</span>
+            <span class="n">sci</span><span class="p">,</span>
+            <span class="n">dq_path</span><span class="o">=</span><span class="n">dq</span><span class="p">,</span>
+            <span class="n">telescope</span><span class="o">=</span><span class="n">ident</span><span class="o">.</span><span class="n">telescope</span> <span class="ow">or</span> <span class="bp">cls</span><span class="o">.</span><span class="n">telescope</span><span class="p">,</span>
+            <span class="n">instrument</span><span class="o">=</span><span class="n">ident</span><span class="o">.</span><span class="n">instrument</span> <span class="ow">or</span> <span class="bp">cls</span><span class="o">.</span><span class="n">instrument</span><span class="p">,</span>
+            <span class="n">detector</span><span class="o">=</span><span class="n">ident</span><span class="o">.</span><span class="n">detector</span> <span class="ow">or</span> <span class="bp">cls</span><span class="o">.</span><span class="n">detector</span><span class="p">,</span>
+            <span class="n">aperture</span><span class="o">=</span><span class="n">ident</span><span class="o">.</span><span class="n">aperture</span><span class="p">,</span>
+            <span class="n">photmode</span><span class="o">=</span><span class="n">ident</span><span class="o">.</span><span class="n">photmode</span><span class="p">,</span>
+        <span class="p">)</span></div>
+
+
+    <span class="nd">@property</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">image_kind</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+        <span class="k">return</span> <span class="s1">'wfpc2'</span>
+
+    <span class="nd">@property</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">science_path</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Path</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Calibrated science MEF (``c0m`` or JHAT)."""</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">path</span>
+
+    <span class="nd">@property</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">dq_path</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Path</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""DQ companion path (``c1m``), even if the file is not on disk yet."""</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_dq_path</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_dq_path</span>
+        <span class="n">found</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">find_dq_beside</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">path</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">found</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">found</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">c1m_path_for</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">path</span><span class="p">)</span>
+
+<div class="viewcode-block" id="WFPC2DataModel.has_dq">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.WFPC2DataModel.has_dq">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">has_dq</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""True when the ``c1m`` companion exists on disk."""</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">dq_path</span><span class="o">.</span><span class="n">is_file</span><span class="p">()</span></div>
+
+
+<div class="viewcode-block" id="WFPC2DataModel.open_dq">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.WFPC2DataModel.open_dq">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">open_dq</span><span class="p">(</span>
+        <span class="bp">self</span><span class="p">,</span>
+        <span class="o">*</span><span class="p">,</span>
+        <span class="n">mode</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s1">'readonly'</span><span class="p">,</span>
+        <span class="n">memmap</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
+    <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">fits</span><span class="o">.</span><span class="n">HDUList</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Open the ``c1m`` DQ companion (same contract as ``fits.open``)."""</span>
+        <span class="n">dq</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">dq_path</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">dq</span><span class="o">.</span><span class="n">is_file</span><span class="p">():</span>
+            <span class="k">raise</span> <span class="ne">FileNotFoundError</span><span class="p">(</span><span class="n">dq</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">fits</span><span class="o">.</span><span class="n">open</span><span class="p">(</span><span class="n">dq</span><span class="p">,</span> <span class="n">mode</span><span class="o">=</span><span class="n">mode</span><span class="p">,</span> <span class="n">memmap</span><span class="o">=</span><span class="n">memmap</span><span class="p">)</span></div>
+
+
+<div class="viewcode-block" id="WFPC2DataModel.matching_dq_array">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.WFPC2DataModel.matching_dq_array">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">matching_dq_array</span><span class="p">(</span>
+        <span class="bp">self</span><span class="p">,</span>
+        <span class="n">hdul</span><span class="p">,</span>
+        <span class="n">sci_hdu</span><span class="p">,</span>
+        <span class="n">sci_index</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span>
+    <span class="p">):</span>
+<span class="w">        </span><span class="sd">"""DQ from the science MEF when present, else the sibling ``c1m``."""</span>
+        <span class="k">try</span><span class="p">:</span>
+            <span class="k">return</span> <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="n">matching_dq_array</span><span class="p">(</span><span class="n">hdul</span><span class="p">,</span> <span class="n">sci_hdu</span><span class="p">,</span> <span class="n">sci_index</span><span class="p">)</span>
+        <span class="k">except</span> <span class="ne">ValueError</span><span class="p">:</span>
+            <span class="k">pass</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">has_dq</span><span class="p">():</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s1">'No DQ extension with matching shape found in </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">path</span><span class="si">}</span><span class="s1"> '</span>
+                <span class="sa">f</span><span class="s1">'(no sibling </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">dq_path</span><span class="o">.</span><span class="n">name</span><span class="si">}</span><span class="s1">)'</span>
+            <span class="p">)</span>
+        <span class="k">with</span> <span class="bp">self</span><span class="o">.</span><span class="n">open_dq</span><span class="p">()</span> <span class="k">as</span> <span class="n">dq_hdul</span><span class="p">:</span>
+            <span class="n">shape</span> <span class="o">=</span> <span class="nb">tuple</span><span class="p">(</span><span class="n">sci_hdu</span><span class="o">.</span><span class="n">data</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span>
+            <span class="k">if</span> <span class="p">(</span>
+                <span class="mi">0</span> <span class="o">&lt;=</span> <span class="n">sci_index</span> <span class="o">&lt;</span> <span class="nb">len</span><span class="p">(</span><span class="n">dq_hdul</span><span class="p">)</span>
+                <span class="ow">and</span> <span class="n">dq_hdul</span><span class="p">[</span><span class="n">sci_index</span><span class="p">]</span><span class="o">.</span><span class="n">data</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+            <span class="p">):</span>
+                <span class="n">data</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">asarray</span><span class="p">(</span><span class="n">dq_hdul</span><span class="p">[</span><span class="n">sci_index</span><span class="p">]</span><span class="o">.</span><span class="n">data</span><span class="p">)</span>
+                <span class="k">if</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">data</span><span class="p">,</span> <span class="s1">'ndim'</span><span class="p">,</span> <span class="mi">0</span><span class="p">)</span> <span class="o">&gt;=</span> <span class="mi">2</span> <span class="ow">and</span> <span class="nb">tuple</span><span class="p">(</span><span class="n">data</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span> <span class="o">==</span> <span class="n">shape</span><span class="p">:</span>
+                    <span class="k">return</span> <span class="n">data</span>
+            <span class="k">return</span> <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="n">matching_dq_array</span><span class="p">(</span><span class="n">dq_hdul</span><span class="p">,</span> <span class="n">sci_hdu</span><span class="p">,</span> <span class="n">sci_index</span><span class="p">)</span></div>
+</div>
+
+</pre></div>
+
+           </div>
+          </div>
+          <footer>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2025-2026, C. D. Kilpatrick &amp; A. Suresh.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

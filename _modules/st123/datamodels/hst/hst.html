@@ -1,0 +1,1305 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../../../../">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>st123.datamodels.hst.hst &mdash; st123 0.1.1.dev42+gc4e9bcfa1</title>
+      <link rel="stylesheet" type="text/css" href="../../../../_static/pygments.css?v=03e43079" />
+      <link rel="stylesheet" type="text/css" href="../../../../_static/css/theme.css?v=9edc463e" />
+      <link rel="stylesheet" href="../../../../_static/st123-docs.css" type="text/css" />
+
+  
+      <script src="../../../../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../../../../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../../../../_static/documentation_options.js?v=d4622c9e"></script>
+      <script src="../../../../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../../../../_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="../../../../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../../../../genindex.html" />
+    <link rel="search" title="Search" href="../../../../search.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../../../../index.html" class="icon icon-home">
+            st123
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../../../../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <p class="caption" role="heading"><span class="caption-text">Contents</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../../../../installation.html">Installation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../../user_guide.html">User guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../../changelog.html">Changelog</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../../api.html">API</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../../../../index.html">st123</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../../../../index.html" class="icon icon-home" aria-label="Home"></a></li>
+          <li class="breadcrumb-item"><a href="../../../index.html">Module code</a></li>
+          <li class="breadcrumb-item"><a href="../../datamodels.html">st123.datamodels</a></li>
+      <li class="breadcrumb-item active">st123.datamodels.hst.hst</li>
+      <li class="wy-breadcrumbs-aside">
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <h1>Source code for st123.datamodels.hst.hst</h1><div class="highlight"><pre>
+<span></span><span class="sd">"""HST science-product datamodel (EXPFLAG / residual gates, header sanitize)."""</span>
+
+<span class="kn">from</span><span class="w"> </span><span class="nn">__future__</span><span class="w"> </span><span class="kn">import</span> <span class="n">annotations</span>
+
+<span class="kn">import</span><span class="w"> </span><span class="nn">logging</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">re</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">pathlib</span><span class="w"> </span><span class="kn">import</span> <span class="n">Path</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Sequence</span>
+
+<span class="kn">from</span><span class="w"> </span><span class="nn">st123.datamodels.instrument</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
+    <span class="n">InstrumentDataModel</span><span class="p">,</span>
+    <span class="n">PathLike</span><span class="p">,</span>
+    <span class="n">as_datamodel</span><span class="p">,</span>
+    <span class="n">log_rejected_frames</span><span class="p">,</span>
+    <span class="n">path_of</span><span class="p">,</span>
+<span class="p">)</span>
+
+<span class="n">logger</span> <span class="o">=</span> <span class="n">logging</span><span class="o">.</span><span class="n">getLogger</span><span class="p">(</span><span class="vm">__name__</span><span class="p">)</span>
+
+<span class="c1"># MAST / OPUS exposure quality. Blank / missing treated as good (legacy products).</span>
+<span class="n">GOOD_HST_EXPFLAGS</span> <span class="o">=</span> <span class="nb">frozenset</span><span class="p">({</span><span class="kc">None</span><span class="p">,</span> <span class="s1">''</span><span class="p">,</span> <span class="s1">'NORMAL'</span><span class="p">})</span>
+
+<span class="c1"># HST science product suffixes that carry EXPFLAG (and JHAT copies of them).</span>
+<span class="n">HST_SCIENCE_SUFFIXES</span> <span class="o">=</span> <span class="p">(</span>
+    <span class="s1">'_flc.fits'</span><span class="p">,</span>
+    <span class="s1">'_flt.fits'</span><span class="p">,</span>
+    <span class="s1">'_c0m.fits'</span><span class="p">,</span>
+    <span class="s1">'_jhat.fits'</span><span class="p">,</span>
+<span class="p">)</span>
+
+<span class="c1"># AstroDrizzle / calwf3 sidecars that must never enter a science frame list.</span>
+<span class="n">HST_CALIBRATION_NAME_MARKERS</span> <span class="o">=</span> <span class="p">(</span>
+    <span class="s1">'staticmask'</span><span class="p">,</span>
+    <span class="s1">'_sci_blt.fits'</span><span class="p">,</span>
+    <span class="s1">'_median.fits'</span><span class="p">,</span>
+    <span class="s1">'_crmask.fits'</span><span class="p">,</span>
+    <span class="s1">'_single_sci.fits'</span><span class="p">,</span>
+    <span class="s1">'_single_wht.fits'</span><span class="p">,</span>
+<span class="p">)</span>
+
+<span class="c1"># Catastrophic absolute residual ceiling (arcsec). ``ST123INT`` is a *group*</span>
+<span class="c1"># pairwise stamp and must not be used to reject individual frames -- a single</span>
+<span class="c1"># bad visit can pollute every frame's ST123INT (e.g. F160W after iejn02).</span>
+<span class="n">DEFAULT_MAX_ABS_ARCSEC</span> <span class="o">=</span> <span class="mf">0.50</span>
+<span class="c1"># Prefer leaving internal gating off.</span>
+<span class="n">DEFAULT_MAX_INTERNAL_ARCSEC</span> <span class="o">=</span> <span class="kc">None</span>
+
+<span class="c1"># WFC3/IR flt quality gate (malformed MEFs / tiny EXPTIME poison DOLPHOT).</span>
+<span class="n">WFC3_IR_MIN_NEXTEND</span> <span class="o">=</span> <span class="mi">5</span>
+<span class="n">WFC3_IR_MIN_EXPTIME_SEC</span> <span class="o">=</span> <span class="mf">10.0</span>
+<span class="n">WFC3_IR_MIN_EXPTIME_FRAC</span> <span class="o">=</span> <span class="mf">0.05</span>
+
+<span class="c1"># Slitless spectroscopy: skip for imaging-only align / mosaic / dolphot.</span>
+<span class="c1"># Aperture tokens (GRISM1024, IR-GRISM512, UVIS-GRISM, PRISM, ...).</span>
+<span class="c1"># Optical-element names for ACS G800L, WFC3/UVIS G280, WFC3/IR G102/G141.</span>
+<span class="n">HST_SPECTROSCOPIC_FILTERS</span> <span class="o">=</span> <span class="nb">frozenset</span><span class="p">(</span>
+    <span class="p">{</span>
+        <span class="s1">'G102'</span><span class="p">,</span>
+        <span class="s1">'G141'</span><span class="p">,</span>
+        <span class="s1">'G280'</span><span class="p">,</span>
+        <span class="s1">'G800L'</span><span class="p">,</span>
+        <span class="s1">'PRISM'</span><span class="p">,</span>
+    <span class="p">}</span>
+<span class="p">)</span>
+
+<span class="n">__all__</span> <span class="o">=</span> <span class="p">[</span>
+    <span class="s1">'DEFAULT_MAX_ABS_ARCSEC'</span><span class="p">,</span>
+    <span class="s1">'DEFAULT_MAX_INTERNAL_ARCSEC'</span><span class="p">,</span>
+    <span class="s1">'GOOD_HST_EXPFLAGS'</span><span class="p">,</span>
+    <span class="s1">'HSTDataModel'</span><span class="p">,</span>
+    <span class="s1">'HST_SCIENCE_SUFFIXES'</span><span class="p">,</span>
+    <span class="s1">'HST_CALIBRATION_NAME_MARKERS'</span><span class="p">,</span>
+    <span class="s1">'HST_SPECTROSCOPIC_FILTERS'</span><span class="p">,</span>
+    <span class="s1">'WFC3_IR_MIN_EXPTIME_FRAC'</span><span class="p">,</span>
+    <span class="s1">'WFC3_IR_MIN_EXPTIME_SEC'</span><span class="p">,</span>
+    <span class="s1">'WFC3_IR_MIN_NEXTEND'</span><span class="p">,</span>
+    <span class="s1">'filter_good_hst_frames'</span><span class="p">,</span>
+    <span class="s1">'filter_hst_imaging_for_stage'</span><span class="p">,</span>
+    <span class="s1">'filter_non_imaging_hst_frames'</span><span class="p">,</span>
+    <span class="s1">'filter_unusable_wfc3_ir_frames'</span><span class="p">,</span>
+    <span class="s1">'hst_non_imaging_reason'</span><span class="p">,</span>
+    <span class="s1">'is_good_hst_alignment'</span><span class="p">,</span>
+    <span class="s1">'is_good_hst_expflag'</span><span class="p">,</span>
+    <span class="s1">'is_hst_imaging_frame'</span><span class="p">,</span>
+    <span class="s1">'is_hst_science_path'</span><span class="p">,</span>
+    <span class="s1">'is_hst_spectroscopic_aperture'</span><span class="p">,</span>
+    <span class="s1">'is_hst_spectroscopic_filter'</span><span class="p">,</span>
+    <span class="s1">'is_rejected_coadd'</span><span class="p">,</span>
+    <span class="s1">'is_usable_hst_coadd'</span><span class="p">,</span>
+    <span class="s1">'is_usable_wfc3_ir_flt'</span><span class="p">,</span>
+    <span class="s1">'log_rejected_hst_frames'</span><span class="p">,</span>
+    <span class="s1">'pick_best_hst_coadd'</span><span class="p">,</span>
+    <span class="s1">'prune_bad_hst_expflag'</span><span class="p">,</span>
+    <span class="s1">'rank_hst_coadd'</span><span class="p">,</span>
+    <span class="s1">'read_expflag'</span><span class="p">,</span>
+    <span class="s1">'hst_lookup_tables_resolvable'</span><span class="p">,</span>
+    <span class="s1">'restore_hst_identity_cards'</span><span class="p">,</span>
+    <span class="s1">'restore_hst_lookup_tables'</span><span class="p">,</span>
+    <span class="s1">'wfc3_ir_unusable_reason'</span><span class="p">,</span>
+<span class="p">]</span>
+
+<span class="n">_LOOKUP_TABLE_NAMES</span> <span class="o">=</span> <span class="nb">frozenset</span><span class="p">({</span><span class="s1">'D2IMARR'</span><span class="p">,</span> <span class="s1">'WCSDVARR'</span><span class="p">})</span>
+
+
+<span class="c1"># Cards DOLPHOT mask tools and drizzle need on the primary header after JHAT.</span>
+<span class="n">_HST_IDENTITY_CARDS</span> <span class="o">=</span> <span class="p">(</span>
+    <span class="s1">'INSTRUME'</span><span class="p">,</span>
+    <span class="s1">'TELESCOP'</span><span class="p">,</span>
+    <span class="s1">'DETECTOR'</span><span class="p">,</span>
+    <span class="s1">'FILTER'</span><span class="p">,</span>
+    <span class="s1">'FILTNAM1'</span><span class="p">,</span>
+    <span class="s1">'PHOTMODE'</span><span class="p">,</span>
+<span class="p">)</span>
+<span class="c1"># Classic IPPPSSOOT roots: u=WFPC2, j=ACS, i=WFC3.</span>
+<span class="n">_IPPPSSOOT_INST</span> <span class="o">=</span> <span class="p">{</span>
+    <span class="s1">'u'</span><span class="p">:</span> <span class="s1">'WFPC2'</span><span class="p">,</span>
+    <span class="s1">'j'</span><span class="p">:</span> <span class="s1">'ACS'</span><span class="p">,</span>
+    <span class="s1">'i'</span><span class="p">:</span> <span class="s1">'WFC3'</span><span class="p">,</span>
+<span class="p">}</span>
+<span class="n">_IPPPSSOOT_RE</span> <span class="o">=</span> <span class="n">re</span><span class="o">.</span><span class="n">compile</span><span class="p">(</span><span class="sa">r</span><span class="s1">'^([uji])[a-z0-9]</span><span class="si">{8}</span><span class="s1">'</span><span class="p">,</span> <span class="n">re</span><span class="o">.</span><span class="n">I</span><span class="p">)</span>
+
+
+<div class="viewcode-block" id="infer_hst_instrument_from_name">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.infer_hst_instrument_from_name">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">infer_hst_instrument_from_name</span><span class="p">(</span><span class="n">path</span><span class="p">:</span> <span class="n">PathLike</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Guess ``ACS`` / ``WFC3`` / ``WFPC2`` from a filename when headers are empty."""</span>
+    <span class="n">name</span> <span class="o">=</span> <span class="n">Path</span><span class="p">(</span><span class="n">path</span><span class="p">)</span><span class="o">.</span><span class="n">name</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span>
+    <span class="k">if</span> <span class="s1">'wfpc2'</span> <span class="ow">in</span> <span class="n">name</span><span class="p">:</span>
+        <span class="k">return</span> <span class="s1">'WFPC2'</span>
+    <span class="k">if</span> <span class="s1">'acs'</span> <span class="ow">in</span> <span class="n">name</span><span class="p">:</span>
+        <span class="k">return</span> <span class="s1">'ACS'</span>
+    <span class="k">if</span> <span class="s1">'wfc3'</span> <span class="ow">in</span> <span class="n">name</span><span class="p">:</span>
+        <span class="k">return</span> <span class="s1">'WFC3'</span>
+    <span class="n">match</span> <span class="o">=</span> <span class="n">_IPPPSSOOT_RE</span><span class="o">.</span><span class="n">match</span><span class="p">(</span><span class="n">name</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">match</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">_IPPPSSOOT_INST</span><span class="p">[</span><span class="n">match</span><span class="o">.</span><span class="n">group</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">lower</span><span class="p">()]</span>
+    <span class="k">return</span> <span class="kc">None</span></div>
+
+
+
+<div class="viewcode-block" id="is_rejected_coadd">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.is_rejected_coadd">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">is_rejected_coadd</span><span class="p">(</span><span class="n">path</span><span class="p">:</span> <span class="n">PathLike</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""True when a mosaic product was sidelined as ``*.rejected.fits``."""</span>
+    <span class="k">return</span> <span class="s1">'rejected'</span> <span class="ow">in</span> <span class="n">Path</span><span class="p">(</span><span class="n">path</span><span class="p">)</span><span class="o">.</span><span class="n">name</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span></div>
+
+
+
+<div class="viewcode-block" id="is_usable_hst_coadd">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.is_usable_hst_coadd">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">is_usable_hst_coadd</span><span class="p">(</span><span class="n">path</span><span class="p">:</span> <span class="n">PathLike</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""True for an on-disk HST/JWST coadd that photometry may use as img0."""</span>
+    <span class="n">p</span> <span class="o">=</span> <span class="n">Path</span><span class="p">(</span><span class="n">path</span><span class="p">)</span>
+    <span class="n">name</span> <span class="o">=</span> <span class="n">p</span><span class="o">.</span><span class="n">name</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span>
+    <span class="k">if</span> <span class="n">is_rejected_coadd</span><span class="p">(</span><span class="n">p</span><span class="p">)</span> <span class="ow">or</span> <span class="ow">not</span> <span class="n">p</span><span class="o">.</span><span class="n">is_file</span><span class="p">():</span>
+        <span class="k">return</span> <span class="kc">False</span>
+    <span class="k">return</span> <span class="n">name</span><span class="o">.</span><span class="n">endswith</span><span class="p">((</span><span class="s1">'_drc.fits'</span><span class="p">,</span> <span class="s1">'_drz.fits'</span><span class="p">,</span> <span class="s1">'_i2d.fits'</span><span class="p">))</span></div>
+
+
+
+<div class="viewcode-block" id="rank_hst_coadd">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.rank_hst_coadd">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">rank_hst_coadd</span><span class="p">(</span><span class="n">path</span><span class="p">:</span> <span class="n">PathLike</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">int</span><span class="p">,</span> <span class="nb">str</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""Sort key: WFC3 then ACS then WFPC2, then :attr:`HSTDataModel.BEST_REFERENCE_FILTERS`."""</span>
+    <span class="n">name</span> <span class="o">=</span> <span class="n">Path</span><span class="p">(</span><span class="n">path</span><span class="p">)</span><span class="o">.</span><span class="n">name</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span>
+    <span class="k">if</span> <span class="s1">'wfc3'</span> <span class="ow">in</span> <span class="n">name</span><span class="p">:</span>
+        <span class="n">inst_rank</span> <span class="o">=</span> <span class="mi">0</span>
+    <span class="k">elif</span> <span class="s1">'acs'</span> <span class="ow">in</span> <span class="n">name</span><span class="p">:</span>
+        <span class="n">inst_rank</span> <span class="o">=</span> <span class="mi">1</span>
+    <span class="k">elif</span> <span class="s1">'wfpc2'</span> <span class="ow">in</span> <span class="n">name</span><span class="p">:</span>
+        <span class="n">inst_rank</span> <span class="o">=</span> <span class="mi">2</span>
+    <span class="k">else</span><span class="p">:</span>
+        <span class="n">inst_rank</span> <span class="o">=</span> <span class="mi">3</span>
+    <span class="n">filt_rank</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">HSTDataModel</span><span class="o">.</span><span class="n">BEST_REFERENCE_FILTERS</span><span class="p">)</span>
+    <span class="k">for</span> <span class="n">i</span><span class="p">,</span> <span class="n">filt</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">HSTDataModel</span><span class="o">.</span><span class="n">BEST_REFERENCE_FILTERS</span><span class="p">):</span>
+        <span class="k">if</span> <span class="sa">f</span><span class="s1">'_</span><span class="si">{</span><span class="n">filt</span><span class="si">}</span><span class="s1">_'</span> <span class="ow">in</span> <span class="n">name</span><span class="p">:</span>
+            <span class="n">filt_rank</span> <span class="o">=</span> <span class="n">i</span>
+            <span class="k">break</span>
+    <span class="k">return</span> <span class="p">(</span><span class="n">inst_rank</span><span class="p">,</span> <span class="n">filt_rank</span><span class="p">,</span> <span class="n">name</span><span class="p">)</span></div>
+
+
+
+<div class="viewcode-block" id="pick_best_hst_coadd">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.pick_best_hst_coadd">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">pick_best_hst_coadd</span><span class="p">(</span><span class="n">paths</span><span class="p">:</span> <span class="n">Sequence</span><span class="p">[</span><span class="n">PathLike</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="n">Path</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Return the preferred non-rejected coadd, or ``None`` when none are usable."""</span>
+    <span class="n">usable</span> <span class="o">=</span> <span class="p">[</span><span class="n">Path</span><span class="p">(</span><span class="n">p</span><span class="p">)</span> <span class="k">for</span> <span class="n">p</span> <span class="ow">in</span> <span class="n">paths</span> <span class="k">if</span> <span class="n">is_usable_hst_coadd</span><span class="p">(</span><span class="n">p</span><span class="p">)]</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">usable</span><span class="p">:</span>
+        <span class="k">return</span> <span class="kc">None</span>
+    <span class="k">return</span> <span class="nb">sorted</span><span class="p">(</span><span class="n">usable</span><span class="p">,</span> <span class="n">key</span><span class="o">=</span><span class="n">rank_hst_coadd</span><span class="p">)[</span><span class="mi">0</span><span class="p">]</span></div>
+
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_identity_cards_from</span><span class="p">(</span><span class="n">path</span><span class="p">:</span> <span class="n">PathLike</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">object</span><span class="p">]:</span>
+    <span class="n">cards</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">object</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
+    <span class="k">try</span><span class="p">:</span>
+        <span class="k">with</span> <span class="n">as_datamodel</span><span class="p">(</span><span class="n">path</span><span class="p">)</span><span class="o">.</span><span class="n">open</span><span class="p">(</span><span class="n">memmap</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span> <span class="k">as</span> <span class="n">hdul</span><span class="p">:</span>
+            <span class="n">hdr</span> <span class="o">=</span> <span class="n">hdul</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">header</span>
+            <span class="k">for</span> <span class="n">key</span> <span class="ow">in</span> <span class="n">_HST_IDENTITY_CARDS</span><span class="p">:</span>
+                <span class="n">val</span> <span class="o">=</span> <span class="n">hdr</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">key</span><span class="p">)</span>
+                <span class="k">if</span> <span class="n">val</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="nb">str</span><span class="p">(</span><span class="n">val</span><span class="p">)</span><span class="o">.</span><span class="n">strip</span><span class="p">():</span>
+                    <span class="n">cards</span><span class="p">[</span><span class="n">key</span><span class="p">]</span> <span class="o">=</span> <span class="n">val</span>
+    <span class="k">except</span> <span class="ne">Exception</span><span class="p">:</span>
+        <span class="k">pass</span>
+    <span class="k">return</span> <span class="n">cards</span>
+
+
+<div class="viewcode-block" id="restore_hst_identity_cards">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.restore_hst_identity_cards">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">restore_hst_identity_cards</span><span class="p">(</span>
+    <span class="n">path</span><span class="p">:</span> <span class="n">PathLike</span><span class="p">,</span>
+    <span class="n">source</span><span class="p">:</span> <span class="n">PathLike</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">object</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""</span>
+<span class="sd">    Copy missing ``INSTRUME`` / ``TELESCOP`` / ``DETECTOR`` (and filter) cards.</span>
+
+<span class="sd">    JHAT / tweakreg products often drop the primary identity cards that</span>
+<span class="sd">    ``wfpc2mask`` / ``wfc3mask`` / ``acsmask`` require. *source* is typically</span>
+<span class="sd">    the calibrated raw that JHAT aligned. When cards are still missing,</span>
+<span class="sd">    ``INSTRUME`` is inferred from the IPPPSSOOT / filename and ``TELESCOP``</span>
+<span class="sd">    defaults to ``HST``.</span>
+<span class="sd">    """</span>
+    <span class="n">dest</span> <span class="o">=</span> <span class="n">Path</span><span class="p">(</span><span class="n">path</span><span class="p">)</span>
+    <span class="n">src_cards</span> <span class="o">=</span> <span class="n">_identity_cards_from</span><span class="p">(</span><span class="n">source</span><span class="p">)</span> <span class="k">if</span> <span class="n">source</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="p">{}</span>
+    <span class="n">inferred</span> <span class="o">=</span> <span class="n">infer_hst_instrument_from_name</span><span class="p">(</span><span class="n">source</span> <span class="k">if</span> <span class="n">source</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="n">dest</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">inferred</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">inferred</span> <span class="o">=</span> <span class="n">infer_hst_instrument_from_name</span><span class="p">(</span><span class="n">dest</span><span class="p">)</span>
+    <span class="n">applied</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">object</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
+    <span class="k">try</span><span class="p">:</span>
+        <span class="k">with</span> <span class="n">as_datamodel</span><span class="p">(</span><span class="n">dest</span><span class="p">)</span><span class="o">.</span><span class="n">open</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s1">'update'</span><span class="p">,</span> <span class="n">memmap</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span> <span class="k">as</span> <span class="n">hdul</span><span class="p">:</span>
+            <span class="n">hdr</span> <span class="o">=</span> <span class="n">hdul</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">header</span>
+            <span class="k">for</span> <span class="n">key</span> <span class="ow">in</span> <span class="n">_HST_IDENTITY_CARDS</span><span class="p">:</span>
+                <span class="k">if</span> <span class="nb">str</span><span class="p">(</span><span class="n">hdr</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">key</span><span class="p">)</span> <span class="ow">or</span> <span class="s1">''</span><span class="p">)</span><span class="o">.</span><span class="n">strip</span><span class="p">():</span>
+                    <span class="k">continue</span>
+                <span class="k">if</span> <span class="n">key</span> <span class="ow">in</span> <span class="n">src_cards</span><span class="p">:</span>
+                    <span class="n">hdr</span><span class="p">[</span><span class="n">key</span><span class="p">]</span> <span class="o">=</span> <span class="n">src_cards</span><span class="p">[</span><span class="n">key</span><span class="p">]</span>
+                    <span class="n">applied</span><span class="p">[</span><span class="n">key</span><span class="p">]</span> <span class="o">=</span> <span class="n">src_cards</span><span class="p">[</span><span class="n">key</span><span class="p">]</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="nb">str</span><span class="p">(</span><span class="n">hdr</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'INSTRUME'</span><span class="p">)</span> <span class="ow">or</span> <span class="s1">''</span><span class="p">)</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span> <span class="ow">and</span> <span class="n">inferred</span><span class="p">:</span>
+                <span class="n">hdr</span><span class="p">[</span><span class="s1">'INSTRUME'</span><span class="p">]</span> <span class="o">=</span> <span class="n">inferred</span>
+                <span class="n">applied</span><span class="p">[</span><span class="s1">'INSTRUME'</span><span class="p">]</span> <span class="o">=</span> <span class="n">inferred</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="nb">str</span><span class="p">(</span><span class="n">hdr</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'TELESCOP'</span><span class="p">)</span> <span class="ow">or</span> <span class="s1">''</span><span class="p">)</span><span class="o">.</span><span class="n">strip</span><span class="p">():</span>
+                <span class="n">hdr</span><span class="p">[</span><span class="s1">'TELESCOP'</span><span class="p">]</span> <span class="o">=</span> <span class="s1">'HST'</span>
+                <span class="n">applied</span><span class="p">[</span><span class="s1">'TELESCOP'</span><span class="p">]</span> <span class="o">=</span> <span class="s1">'HST'</span>
+            <span class="k">if</span> <span class="n">applied</span><span class="p">:</span>
+                <span class="n">hdul</span><span class="o">.</span><span class="n">flush</span><span class="p">()</span>
+    <span class="k">except</span> <span class="ne">Exception</span> <span class="k">as</span> <span class="n">exc</span><span class="p">:</span>
+        <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="s1">'Could not restore HST identity cards on </span><span class="si">%s</span><span class="s1">: </span><span class="si">%s</span><span class="s1">'</span><span class="p">,</span> <span class="n">dest</span><span class="o">.</span><span class="n">name</span><span class="p">,</span> <span class="n">exc</span><span class="p">)</span>
+        <span class="k">return</span> <span class="p">{}</span>
+    <span class="k">if</span> <span class="n">applied</span><span class="p">:</span>
+        <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="s1">'Restored HST identity cards on </span><span class="si">%s</span><span class="s1">: </span><span class="si">%s</span><span class="s1">'</span><span class="p">,</span> <span class="n">dest</span><span class="o">.</span><span class="n">name</span><span class="p">,</span> <span class="n">applied</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">applied</span></div>
+
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_required_lookup_extvers</span><span class="p">(</span><span class="n">hdul</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">set</span><span class="p">[</span><span class="nb">int</span><span class="p">]]:</span>
+<span class="w">    </span><span class="sd">"""EXTVERs referenced by SCI ``D2IM*.EXTVER`` / ``DP*.EXTVER`` cards."""</span>
+    <span class="n">req</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">set</span><span class="p">[</span><span class="nb">int</span><span class="p">]]</span> <span class="o">=</span> <span class="p">{</span><span class="s1">'D2IMARR'</span><span class="p">:</span> <span class="nb">set</span><span class="p">(),</span> <span class="s1">'WCSDVARR'</span><span class="p">:</span> <span class="nb">set</span><span class="p">()}</span>
+    <span class="k">for</span> <span class="n">hdu</span> <span class="ow">in</span> <span class="n">hdul</span><span class="p">:</span>
+        <span class="k">if</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">hdu</span><span class="p">,</span> <span class="s1">'name'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span> <span class="o">!=</span> <span class="s1">'SCI'</span><span class="p">:</span>
+            <span class="k">continue</span>
+        <span class="n">hdr</span> <span class="o">=</span> <span class="n">hdu</span><span class="o">.</span><span class="n">header</span>
+        <span class="k">for</span> <span class="n">key</span> <span class="ow">in</span> <span class="n">hdr</span><span class="p">:</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="n">key</span><span class="o">.</span><span class="n">endswith</span><span class="p">(</span><span class="s1">'.EXTVER'</span><span class="p">):</span>
+                <span class="k">continue</span>
+            <span class="k">try</span><span class="p">:</span>
+                <span class="n">ver</span> <span class="o">=</span> <span class="nb">int</span><span class="p">(</span><span class="nb">float</span><span class="p">(</span><span class="n">hdr</span><span class="p">[</span><span class="n">key</span><span class="p">]))</span>
+            <span class="k">except</span> <span class="p">(</span><span class="ne">TypeError</span><span class="p">,</span> <span class="ne">ValueError</span><span class="p">):</span>
+                <span class="k">continue</span>
+            <span class="k">if</span> <span class="n">key</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s1">'D2IM'</span><span class="p">):</span>
+                <span class="n">req</span><span class="p">[</span><span class="s1">'D2IMARR'</span><span class="p">]</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="n">ver</span><span class="p">)</span>
+            <span class="k">elif</span> <span class="n">key</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s1">'DP'</span><span class="p">):</span>
+                <span class="n">req</span><span class="p">[</span><span class="s1">'WCSDVARR'</span><span class="p">]</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="n">ver</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">req</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_present_lookup_extvers</span><span class="p">(</span><span class="n">hdul</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">set</span><span class="p">[</span><span class="nb">int</span><span class="p">]]:</span>
+<span class="w">    </span><span class="sd">"""Integer EXTVERs present for ``D2IMARR`` / ``WCSDVARR`` (skip missing)."""</span>
+    <span class="n">out</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">set</span><span class="p">[</span><span class="nb">int</span><span class="p">]]</span> <span class="o">=</span> <span class="p">{</span><span class="s1">'D2IMARR'</span><span class="p">:</span> <span class="nb">set</span><span class="p">(),</span> <span class="s1">'WCSDVARR'</span><span class="p">:</span> <span class="nb">set</span><span class="p">()}</span>
+    <span class="k">for</span> <span class="n">hdu</span> <span class="ow">in</span> <span class="n">hdul</span><span class="p">:</span>
+        <span class="n">name</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">hdu</span><span class="p">,</span> <span class="s1">'name'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">name</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">_LOOKUP_TABLE_NAMES</span><span class="p">:</span>
+            <span class="k">continue</span>
+        <span class="n">ver</span> <span class="o">=</span> <span class="n">hdu</span><span class="o">.</span><span class="n">header</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'EXTVER'</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">ver</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">continue</span>
+        <span class="k">try</span><span class="p">:</span>
+            <span class="n">out</span><span class="p">[</span><span class="n">name</span><span class="p">]</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="nb">int</span><span class="p">(</span><span class="nb">float</span><span class="p">(</span><span class="n">ver</span><span class="p">)))</span>
+        <span class="k">except</span> <span class="p">(</span><span class="ne">TypeError</span><span class="p">,</span> <span class="ne">ValueError</span><span class="p">):</span>
+            <span class="k">continue</span>
+    <span class="k">return</span> <span class="n">out</span>
+
+
+<div class="viewcode-block" id="hst_lookup_tables_resolvable">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.hst_lookup_tables_resolvable">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">hst_lookup_tables_resolvable</span><span class="p">(</span><span class="n">hdul</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""True when every SCI-referenced D2IM/WCSDVARR EXTVER exists on *hdul*."""</span>
+    <span class="n">present</span> <span class="o">=</span> <span class="n">_present_lookup_extvers</span><span class="p">(</span><span class="n">hdul</span><span class="p">)</span>
+    <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">vers</span> <span class="ow">in</span> <span class="n">_required_lookup_extvers</span><span class="p">(</span><span class="n">hdul</span><span class="p">)</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
+        <span class="k">if</span> <span class="n">vers</span> <span class="o">-</span> <span class="n">present</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">name</span><span class="p">,</span> <span class="nb">set</span><span class="p">()):</span>
+            <span class="k">return</span> <span class="kc">False</span>
+    <span class="k">return</span> <span class="kc">True</span></div>
+
+
+
+<div class="viewcode-block" id="restore_hst_lookup_tables">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.restore_hst_lookup_tables">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">restore_hst_lookup_tables</span><span class="p">(</span>
+    <span class="n">path</span><span class="p">:</span> <span class="n">PathLike</span><span class="p">,</span>
+    <span class="n">source</span><span class="p">:</span> <span class="n">PathLike</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""</span>
+<span class="sd">    Restore ``D2IMARR`` / ``WCSDVARR`` HDUs from *source* when *path* is broken.</span>
+
+<span class="sd">    Some JHAT writes collapse distortion lookup tables into a single EXTVER-less</span>
+<span class="sd">    HDU while SCI headers still point at EXTVER 1..4. ``astropy.wcs.WCS(...,</span>
+<span class="sd">    fobj=hdul)`` then raises ``KeyError: Extension ('D2IMARR', 3.0) not found``</span>
+<span class="sd">    and visit harmonize fails. Copying the calibrated raw's lookup tables</span>
+<span class="sd">    restores a resolvable MEF without changing SCI CRVAL/CD.</span>
+<span class="sd">    """</span>
+    <span class="kn">import</span><span class="w"> </span><span class="nn">numpy</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">np</span>
+    <span class="kn">from</span><span class="w"> </span><span class="nn">astropy.io</span><span class="w"> </span><span class="kn">import</span> <span class="n">fits</span>
+
+    <span class="n">dest</span> <span class="o">=</span> <span class="n">Path</span><span class="p">(</span><span class="n">path</span><span class="p">)</span><span class="o">.</span><span class="n">expanduser</span><span class="p">()</span><span class="o">.</span><span class="n">resolve</span><span class="p">()</span>
+    <span class="n">src</span> <span class="o">=</span> <span class="n">Path</span><span class="p">(</span><span class="n">source</span><span class="p">)</span><span class="o">.</span><span class="n">expanduser</span><span class="p">()</span><span class="o">.</span><span class="n">resolve</span><span class="p">()</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">dest</span><span class="o">.</span><span class="n">is_file</span><span class="p">()</span> <span class="ow">or</span> <span class="ow">not</span> <span class="n">src</span><span class="o">.</span><span class="n">is_file</span><span class="p">():</span>
+        <span class="k">return</span> <span class="mi">0</span>
+
+    <span class="k">with</span> <span class="n">as_datamodel</span><span class="p">(</span><span class="n">dest</span><span class="p">)</span><span class="o">.</span><span class="n">open</span><span class="p">(</span><span class="n">memmap</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span> <span class="k">as</span> <span class="n">dest_hdul</span><span class="p">:</span>
+        <span class="k">if</span> <span class="n">hst_lookup_tables_resolvable</span><span class="p">(</span><span class="n">dest_hdul</span><span class="p">):</span>
+            <span class="k">return</span> <span class="mi">0</span>
+        <span class="n">needed</span> <span class="o">=</span> <span class="n">_required_lookup_extvers</span><span class="p">(</span><span class="n">dest_hdul</span><span class="p">)</span>
+
+    <span class="k">with</span> <span class="n">as_datamodel</span><span class="p">(</span><span class="n">src</span><span class="p">)</span><span class="o">.</span><span class="n">open</span><span class="p">(</span><span class="n">memmap</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span> <span class="k">as</span> <span class="n">src_hdul</span><span class="p">:</span>
+        <span class="n">snaps</span><span class="p">:</span> <span class="nb">list</span> <span class="o">=</span> <span class="p">[]</span>
+        <span class="k">for</span> <span class="n">hdu</span> <span class="ow">in</span> <span class="n">src_hdul</span><span class="p">:</span>
+            <span class="n">name</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">hdu</span><span class="p">,</span> <span class="s1">'name'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">name</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">_LOOKUP_TABLE_NAMES</span><span class="p">:</span>
+                <span class="k">continue</span>
+            <span class="n">snaps</span><span class="o">.</span><span class="n">append</span><span class="p">(</span>
+                <span class="n">fits</span><span class="o">.</span><span class="n">ImageHDU</span><span class="p">(</span>
+                    <span class="n">data</span><span class="o">=</span><span class="p">(</span>
+                        <span class="kc">None</span>
+                        <span class="k">if</span> <span class="n">hdu</span><span class="o">.</span><span class="n">data</span> <span class="ow">is</span> <span class="kc">None</span>
+                        <span class="k">else</span> <span class="n">np</span><span class="o">.</span><span class="n">array</span><span class="p">(</span><span class="n">hdu</span><span class="o">.</span><span class="n">data</span><span class="p">,</span> <span class="n">copy</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+                    <span class="p">),</span>
+                    <span class="n">header</span><span class="o">=</span><span class="n">hdu</span><span class="o">.</span><span class="n">header</span><span class="o">.</span><span class="n">copy</span><span class="p">(),</span>
+                    <span class="n">name</span><span class="o">=</span><span class="n">name</span><span class="p">,</span>
+                <span class="p">)</span>
+            <span class="p">)</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">snaps</span><span class="p">:</span>
+            <span class="c1"># Dest references tables but source has none -- cannot repair.</span>
+            <span class="k">if</span> <span class="nb">any</span><span class="p">(</span><span class="n">needed</span><span class="o">.</span><span class="n">values</span><span class="p">()):</span>
+                <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span>
+                    <span class="s1">'Cannot restore lookup tables for </span><span class="si">%s</span><span class="s1">: source </span><span class="si">%s</span><span class="s1"> has none'</span><span class="p">,</span>
+                    <span class="n">dest</span><span class="o">.</span><span class="n">name</span><span class="p">,</span>
+                    <span class="n">src</span><span class="o">.</span><span class="n">name</span><span class="p">,</span>
+                <span class="p">)</span>
+            <span class="k">return</span> <span class="mi">0</span>
+
+    <span class="k">with</span> <span class="n">as_datamodel</span><span class="p">(</span><span class="n">dest</span><span class="p">)</span><span class="o">.</span><span class="n">open</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s1">'update'</span><span class="p">,</span> <span class="n">memmap</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span> <span class="n">sanitize</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span> <span class="k">as</span> <span class="n">hdul</span><span class="p">:</span>
+        <span class="n">idxs</span> <span class="o">=</span> <span class="p">[</span>
+            <span class="n">i</span>
+            <span class="k">for</span> <span class="n">i</span><span class="p">,</span> <span class="n">hdu</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">hdul</span><span class="p">)</span>
+            <span class="k">if</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">hdu</span><span class="p">,</span> <span class="s1">'name'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span> <span class="ow">in</span> <span class="n">_LOOKUP_TABLE_NAMES</span>
+        <span class="p">]</span>
+        <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">reversed</span><span class="p">(</span><span class="n">idxs</span><span class="p">):</span>
+            <span class="k">del</span> <span class="n">hdul</span><span class="p">[</span><span class="n">i</span><span class="p">]</span>
+        <span class="k">for</span> <span class="n">snap</span> <span class="ow">in</span> <span class="n">snaps</span><span class="p">:</span>
+            <span class="n">hdul</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">snap</span><span class="o">.</span><span class="n">copy</span><span class="p">())</span>
+        <span class="n">hdul</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">header</span><span class="p">[</span><span class="s1">'ST123D2I'</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span>
+            <span class="kc">True</span><span class="p">,</span>
+            <span class="s1">'st123: restored D2IMARR/WCSDVARR from raw source'</span><span class="p">,</span>
+        <span class="p">)</span>
+        <span class="n">hdul</span><span class="o">.</span><span class="n">flush</span><span class="p">()</span>
+        <span class="n">ok</span> <span class="o">=</span> <span class="n">hst_lookup_tables_resolvable</span><span class="p">(</span><span class="n">hdul</span><span class="p">)</span>
+
+    <span class="k">if</span> <span class="n">ok</span><span class="p">:</span>
+        <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span>
+            <span class="s1">'Restored </span><span class="si">%d</span><span class="s1"> lookup-table HDU(s) on </span><span class="si">%s</span><span class="s1"> from </span><span class="si">%s</span><span class="s1">'</span><span class="p">,</span>
+            <span class="nb">len</span><span class="p">(</span><span class="n">snaps</span><span class="p">),</span>
+            <span class="n">dest</span><span class="o">.</span><span class="n">name</span><span class="p">,</span>
+            <span class="n">src</span><span class="o">.</span><span class="n">name</span><span class="p">,</span>
+        <span class="p">)</span>
+        <span class="k">return</span> <span class="nb">len</span><span class="p">(</span><span class="n">snaps</span><span class="p">)</span>
+    <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span>
+        <span class="s1">'Lookup-table restore on </span><span class="si">%s</span><span class="s1"> from </span><span class="si">%s</span><span class="s1"> still unresolved'</span><span class="p">,</span>
+        <span class="n">dest</span><span class="o">.</span><span class="n">name</span><span class="p">,</span>
+        <span class="n">src</span><span class="o">.</span><span class="n">name</span><span class="p">,</span>
+    <span class="p">)</span>
+    <span class="k">return</span> <span class="mi">0</span></div>
+
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_float_keyword_arcsec</span><span class="p">(</span><span class="n">model</span><span class="p">:</span> <span class="n">InstrumentDataModel</span><span class="p">,</span> <span class="n">key</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
+    <span class="n">val</span> <span class="o">=</span> <span class="n">model</span><span class="o">.</span><span class="n">keyword</span><span class="p">(</span><span class="n">key</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">val</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">return</span> <span class="kc">None</span>
+    <span class="k">try</span><span class="p">:</span>
+        <span class="n">out</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">val</span><span class="p">)</span>
+    <span class="k">except</span> <span class="p">(</span><span class="ne">TypeError</span><span class="p">,</span> <span class="ne">ValueError</span><span class="p">):</span>
+        <span class="k">return</span> <span class="kc">None</span>
+    <span class="k">if</span> <span class="n">out</span> <span class="o">!=</span> <span class="n">out</span><span class="p">:</span>
+        <span class="k">return</span> <span class="kc">None</span>
+    <span class="k">return</span> <span class="n">out</span>
+
+
+<div class="viewcode-block" id="read_expflag">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.read_expflag">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">read_expflag</span><span class="p">(</span><span class="n">image</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""</span>
+<span class="sd">    Return primary ``EXPFLAG`` as an uppercased string, or ``None`` if absent.</span>
+
+<span class="sd">    Non-FITS / unreadable paths return ``None`` (treated as good when</span>
+<span class="sd">    ``missing_ok`` is True).</span>
+<span class="sd">    """</span>
+    <span class="n">raw</span> <span class="o">=</span> <span class="n">as_datamodel</span><span class="p">(</span><span class="n">image</span><span class="p">)</span><span class="o">.</span><span class="n">keyword</span><span class="p">(</span><span class="s1">'EXPFLAG'</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">raw</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">return</span> <span class="kc">None</span>
+    <span class="n">text</span> <span class="o">=</span> <span class="nb">str</span><span class="p">(</span><span class="n">raw</span><span class="p">)</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span>
+    <span class="k">return</span> <span class="n">text</span><span class="o">.</span><span class="n">upper</span><span class="p">()</span> <span class="k">if</span> <span class="n">text</span> <span class="k">else</span> <span class="kc">None</span></div>
+
+
+
+<div class="viewcode-block" id="HSTDataModel">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.HSTDataModel">[docs]</a>
+<span class="k">class</span><span class="w"> </span><span class="nc">HSTDataModel</span><span class="p">(</span><span class="n">InstrumentDataModel</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""HST calibrated or JHAT product: ``EXPFLAG`` gates and WCS-card sanitize."""</span>
+
+    <span class="n">telescope</span> <span class="o">=</span> <span class="s1">'HST'</span>
+    <span class="n">science_suffixes</span> <span class="o">=</span> <span class="n">HST_SCIENCE_SUFFIXES</span>
+    <span class="n">L3_EXTENSION</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s1">'drc'</span>
+    <span class="n">INSTRUMENTS</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span><span class="s1">'ACS'</span><span class="p">,</span> <span class="s1">'WFC3'</span><span class="p">,</span> <span class="s1">'WFPC2'</span><span class="p">)</span>
+    <span class="n">DEFAULT_MAST_FILTERS</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
+    <span class="n">BEST_REFERENCE_FILTERS</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="s1">'f625w'</span><span class="p">,</span>
+        <span class="s1">'f606w'</span><span class="p">,</span>
+        <span class="s1">'f555w'</span><span class="p">,</span>
+        <span class="s1">'f814w'</span><span class="p">,</span>
+        <span class="s1">'f350lp'</span><span class="p">,</span>
+        <span class="s1">'f110w'</span><span class="p">,</span>
+        <span class="s1">'f105w'</span><span class="p">,</span>
+        <span class="s1">'f336w'</span><span class="p">,</span>
+    <span class="p">)</span>
+    <span class="n">MAST_PRODUCT_RULES</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">str</span><span class="p">],</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="p">(</span><span class="s1">'c0m.fits'</span><span class="p">,</span> <span class="s1">'WFPC2'</span><span class="p">),</span>
+        <span class="p">(</span><span class="s1">'c1m.fits'</span><span class="p">,</span> <span class="s1">'WFPC2'</span><span class="p">),</span>
+        <span class="p">(</span><span class="s1">'c0m.fits'</span><span class="p">,</span> <span class="s1">'PC/WFC'</span><span class="p">),</span>
+        <span class="p">(</span><span class="s1">'c1m.fits'</span><span class="p">,</span> <span class="s1">'PC/WFC'</span><span class="p">),</span>
+        <span class="p">(</span><span class="s1">'flc.fits'</span><span class="p">,</span> <span class="s1">'ACS/WFC'</span><span class="p">),</span>
+        <span class="p">(</span><span class="s1">'flt.fits'</span><span class="p">,</span> <span class="s1">'ACS/HRC'</span><span class="p">),</span>
+        <span class="p">(</span><span class="s1">'flt.fits'</span><span class="p">,</span> <span class="s1">'ACS/SBC'</span><span class="p">),</span>
+        <span class="p">(</span><span class="s1">'flc.fits'</span><span class="p">,</span> <span class="s1">'WFC3/UVIS'</span><span class="p">),</span>
+        <span class="p">(</span><span class="s1">'flt.fits'</span><span class="p">,</span> <span class="s1">'WFC3/IR'</span><span class="p">),</span>
+    <span class="p">)</span>
+    <span class="n">CR_DQ_BIT</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">4096</span>
+    <span class="c1"># CALACS / calwf3 hot-pixel flag. Included in ACS/UVIS DRIZ_BITS so 1-2</span>
+    <span class="c1"># frame stacks do not punch a hole at every hot pixel.</span>
+    <span class="n">HOT_DQ_BIT</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">16</span>
+    <span class="c1"># Drizzled coadd DQ (not CALACS input bits). SCI may be filled for</span>
+    <span class="c1"># cosmetics; photometry should ignore any nonzero L3 DQ.</span>
+    <span class="n">L3_DQ_NO_DATA</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">1</span>
+    <span class="n">L3_DQ_INPAINT</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">2</span>
+    <span class="n">L3_DQ_UNRELIABLE</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">4</span>
+    <span class="n">L3_INPAINT_MAX_PIX</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">2048</span>
+    <span class="n">DRIZZLE_DEFAULTS</span><span class="p">:</span> <span class="nb">dict</span> <span class="o">=</span> <span class="p">{</span>
+        <span class="s1">'final_pixfrac'</span><span class="p">:</span> <span class="mf">0.8</span><span class="p">,</span>
+        <span class="s1">'driz_sep_pixfrac'</span><span class="p">:</span> <span class="mf">0.8</span><span class="p">,</span>
+        <span class="s1">'combine_maskpt'</span><span class="p">:</span> <span class="mf">0.2</span><span class="p">,</span>
+        <span class="s1">'combine_nsigma'</span><span class="p">:</span> <span class="s1">'4 3'</span><span class="p">,</span>
+        <span class="s1">'driz_cr_snr'</span><span class="p">:</span> <span class="s1">'3.5 3.0'</span><span class="p">,</span>
+        <span class="s1">'driz_cr_grow'</span><span class="p">:</span> <span class="mi">1</span><span class="p">,</span>
+        <span class="s1">'driz_cr_scale'</span><span class="p">:</span> <span class="s1">'1.2 0.7'</span><span class="p">,</span>
+        <span class="s1">'num_cores'</span><span class="p">:</span> <span class="mi">4</span><span class="p">,</span>
+    <span class="p">}</span>
+    <span class="n">DOLPHOT_BASE_PARAMS</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="p">{</span>
+        <span class="s1">'FitSky'</span><span class="p">:</span> <span class="s1">'2'</span><span class="p">,</span>
+        <span class="s1">'SigPSF'</span><span class="p">:</span> <span class="s1">'5.0'</span><span class="p">,</span>
+        <span class="s1">'FlagMask'</span><span class="p">:</span> <span class="s1">'7'</span><span class="p">,</span>
+        <span class="s1">'SecondPass'</span><span class="p">:</span> <span class="s1">'5'</span><span class="p">,</span>
+        <span class="s1">'PSFPhotIt'</span><span class="p">:</span> <span class="s1">'2'</span><span class="p">,</span>
+        <span class="s1">'ApCor'</span><span class="p">:</span> <span class="s1">'1'</span><span class="p">,</span>
+        <span class="s1">'FSat'</span><span class="p">:</span> <span class="s1">'0.999'</span><span class="p">,</span>
+        <span class="s1">'NoiseMult'</span><span class="p">:</span> <span class="s1">'0.1'</span><span class="p">,</span>
+        <span class="s1">'RCombine'</span><span class="p">:</span> <span class="s1">'1.5'</span><span class="p">,</span>
+        <span class="s1">'CombineChi'</span><span class="p">:</span> <span class="s1">'0'</span><span class="p">,</span>
+        <span class="s1">'MaxIT'</span><span class="p">:</span> <span class="s1">'25'</span><span class="p">,</span>
+        <span class="s1">'InterpPSFlib'</span><span class="p">:</span> <span class="s1">'1'</span><span class="p">,</span>
+        <span class="s1">'SigFindMult'</span><span class="p">:</span> <span class="s1">'0.85'</span><span class="p">,</span>
+        <span class="s1">'PSFPhot'</span><span class="p">:</span> <span class="s1">'1'</span><span class="p">,</span>
+        <span class="s1">'Force1'</span><span class="p">:</span> <span class="s1">'1'</span><span class="p">,</span>
+        <span class="s1">'SkySig'</span><span class="p">:</span> <span class="s1">'2.25'</span><span class="p">,</span>
+        <span class="s1">'SkipSky'</span><span class="p">:</span> <span class="s1">'1'</span><span class="p">,</span>
+        <span class="s1">'UseWCS'</span><span class="p">:</span> <span class="s1">'2'</span><span class="p">,</span>
+        <span class="s1">'PSFres'</span><span class="p">:</span> <span class="s1">'0'</span><span class="p">,</span>
+        <span class="s1">'PosStep'</span><span class="p">:</span> <span class="s1">'0.25'</span><span class="p">,</span>
+        <span class="s1">'NIRCAMvega'</span><span class="p">:</span> <span class="s1">'0'</span><span class="p">,</span>
+        <span class="s1">'Align'</span><span class="p">:</span> <span class="s1">'0'</span><span class="p">,</span>
+        <span class="s1">'aligntol'</span><span class="p">:</span> <span class="s1">'0'</span><span class="p">,</span>
+        <span class="s1">'Rotate'</span><span class="p">:</span> <span class="s1">'0'</span><span class="p">,</span>
+        <span class="s1">'AlignStep'</span><span class="p">:</span> <span class="s1">'1'</span><span class="p">,</span>
+        <span class="s1">'AlignIter'</span><span class="p">:</span> <span class="s1">'2'</span><span class="p">,</span>
+        <span class="s1">'ACSuseCTE'</span><span class="p">:</span> <span class="s1">'0'</span><span class="p">,</span>
+        <span class="s1">'WFC3useCTE'</span><span class="p">:</span> <span class="s1">'0'</span><span class="p">,</span>
+        <span class="s1">'WFPC2useCTE'</span><span class="p">:</span> <span class="s1">'1'</span><span class="p">,</span>
+        <span class="s1">'RCentroid'</span><span class="p">:</span> <span class="s1">'2'</span><span class="p">,</span>
+    <span class="p">}</span>
+
+<div class="viewcode-block" id="HSTDataModel.drizzle_bits">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.HSTDataModel.drizzle_bits">[docs]</a>
+    <span class="nd">@classmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">drizzle_bits</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">kind</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""AstroDrizzle ``final_bits`` / ``driz_sep_bits`` for an image kind."""</span>
+        <span class="kn">from</span><span class="w"> </span><span class="nn">st123.datamodels.hst.acs</span><span class="w"> </span><span class="kn">import</span> <span class="n">ACSDataModel</span>
+        <span class="kn">from</span><span class="w"> </span><span class="nn">st123.datamodels.hst.wfc3_ir</span><span class="w"> </span><span class="kn">import</span> <span class="n">WFC3IRDataModel</span>
+        <span class="kn">from</span><span class="w"> </span><span class="nn">st123.datamodels.hst.wfc3_uvis</span><span class="w"> </span><span class="kn">import</span> <span class="n">WFC3UVISDataModel</span>
+        <span class="kn">from</span><span class="w"> </span><span class="nn">st123.datamodels.hst.wfpc2</span><span class="w"> </span><span class="kn">import</span> <span class="n">WFPC2DataModel</span>
+
+        <span class="n">table</span> <span class="o">=</span> <span class="p">{</span>
+            <span class="s1">'acs'</span><span class="p">:</span> <span class="n">ACSDataModel</span><span class="o">.</span><span class="n">DRIZ_BITS</span><span class="p">,</span>
+            <span class="s1">'wfc3'</span><span class="p">:</span> <span class="n">WFC3UVISDataModel</span><span class="o">.</span><span class="n">DRIZ_BITS</span><span class="p">,</span>
+            <span class="s1">'wfc3_uvis'</span><span class="p">:</span> <span class="n">WFC3UVISDataModel</span><span class="o">.</span><span class="n">DRIZ_BITS</span><span class="p">,</span>
+            <span class="s1">'wfc3_ir'</span><span class="p">:</span> <span class="n">WFC3IRDataModel</span><span class="o">.</span><span class="n">DRIZ_BITS</span><span class="p">,</span>
+            <span class="s1">'wfpc2'</span><span class="p">:</span> <span class="n">WFPC2DataModel</span><span class="o">.</span><span class="n">DRIZ_BITS</span><span class="p">,</span>
+        <span class="p">}</span>
+        <span class="k">return</span> <span class="nb">int</span><span class="p">(</span><span class="n">table</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="nb">str</span><span class="p">(</span><span class="n">kind</span> <span class="ow">or</span> <span class="s1">''</span><span class="p">)</span><span class="o">.</span><span class="n">lower</span><span class="p">(),</span> <span class="mi">0</span><span class="p">))</span></div>
+
+
+<div class="viewcode-block" id="HSTDataModel.crpars_for">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.HSTDataModel.crpars_for">[docs]</a>
+    <span class="nd">@classmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">crpars_for</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">instrument</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">float</span><span class="p">]:</span>
+<span class="w">        </span><span class="sd">"""astroscrappy CR parameters for ``acs`` / ``wfc3`` / ``wfpc2``."""</span>
+        <span class="kn">from</span><span class="w"> </span><span class="nn">st123.datamodels.hst.acs</span><span class="w"> </span><span class="kn">import</span> <span class="n">ACSDataModel</span>
+        <span class="kn">from</span><span class="w"> </span><span class="nn">st123.datamodels.hst.wfc3_uvis</span><span class="w"> </span><span class="kn">import</span> <span class="n">WFC3UVISDataModel</span>
+        <span class="kn">from</span><span class="w"> </span><span class="nn">st123.datamodels.hst.wfpc2</span><span class="w"> </span><span class="kn">import</span> <span class="n">WFPC2DataModel</span>
+
+        <span class="n">key</span> <span class="o">=</span> <span class="n">instrument</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="s1">'_'</span><span class="p">)[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span>
+        <span class="n">table</span> <span class="o">=</span> <span class="p">{</span>
+            <span class="s1">'acs'</span><span class="p">:</span> <span class="n">ACSDataModel</span><span class="o">.</span><span class="n">CRPARS</span><span class="p">,</span>
+            <span class="s1">'wfc3'</span><span class="p">:</span> <span class="n">WFC3UVISDataModel</span><span class="o">.</span><span class="n">CRPARS</span><span class="p">,</span>
+            <span class="s1">'wfpc2'</span><span class="p">:</span> <span class="n">WFPC2DataModel</span><span class="o">.</span><span class="n">CRPARS</span><span class="p">,</span>
+        <span class="p">}</span>
+        <span class="k">if</span> <span class="n">key</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">table</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s1">'No CRPARS for instrument=</span><span class="si">{</span><span class="n">instrument</span><span class="si">!r}</span><span class="s1">; '</span>
+                <span class="sa">f</span><span class="s1">'expected one of </span><span class="si">{</span><span class="nb">sorted</span><span class="p">(</span><span class="n">table</span><span class="p">)</span><span class="si">}</span><span class="s1">'</span>
+            <span class="p">)</span>
+        <span class="k">return</span> <span class="nb">dict</span><span class="p">(</span><span class="n">table</span><span class="p">[</span><span class="n">key</span><span class="p">])</span></div>
+
+
+<div class="viewcode-block" id="HSTDataModel.matches_science_filename">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.HSTDataModel.matches_science_filename">[docs]</a>
+    <span class="nd">@classmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">matches_science_filename</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="n">PathLike</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""True when *path* looks like an HST science MEF (not DQ / drizzle cal)."""</span>
+        <span class="n">name</span> <span class="o">=</span> <span class="n">Path</span><span class="p">(</span><span class="n">path</span><span class="p">)</span><span class="o">.</span><span class="n">name</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span>
+        <span class="k">if</span> <span class="n">name</span><span class="o">.</span><span class="n">endswith</span><span class="p">(</span><span class="s1">'c1m.fits'</span><span class="p">)</span> <span class="ow">or</span> <span class="n">name</span><span class="o">.</span><span class="n">endswith</span><span class="p">(</span><span class="s1">'.sky.fits'</span><span class="p">):</span>
+            <span class="k">return</span> <span class="kc">False</span>
+        <span class="k">if</span> <span class="nb">any</span><span class="p">(</span><span class="n">marker</span> <span class="ow">in</span> <span class="n">name</span> <span class="k">for</span> <span class="n">marker</span> <span class="ow">in</span> <span class="n">HST_CALIBRATION_NAME_MARKERS</span><span class="p">):</span>
+            <span class="k">return</span> <span class="kc">False</span>
+        <span class="k">return</span> <span class="nb">any</span><span class="p">(</span><span class="n">name</span><span class="o">.</span><span class="n">endswith</span><span class="p">(</span><span class="n">suf</span><span class="p">)</span> <span class="k">for</span> <span class="n">suf</span> <span class="ow">in</span> <span class="n">HST_SCIENCE_SUFFIXES</span><span class="p">)</span></div>
+
+
+<div class="viewcode-block" id="HSTDataModel.is_science_product">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.HSTDataModel.is_science_product">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">is_science_product</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">matches_science_filename</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">path</span><span class="p">)</span></div>
+
+
+    <span class="nd">@property</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">image_kind</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+        <span class="n">inst</span> <span class="o">=</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">instrument</span> <span class="ow">or</span> <span class="s1">''</span><span class="p">)</span><span class="o">.</span><span class="n">upper</span><span class="p">()</span>
+        <span class="n">phot</span> <span class="o">=</span> <span class="sa">f</span><span class="s1">' </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">photmode</span><span class="si">}</span><span class="s1"> '</span>
+        <span class="k">if</span> <span class="n">inst</span> <span class="o">==</span> <span class="s1">'ACS'</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">photmode</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s1">'ACS'</span><span class="p">)</span> <span class="ow">or</span> <span class="s1">',ACS'</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">photmode</span><span class="p">:</span>
+            <span class="k">return</span> <span class="s1">'acs'</span>
+        <span class="k">if</span> <span class="n">inst</span> <span class="o">==</span> <span class="s1">'WFPC2'</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">photmode</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s1">'WFPC2'</span><span class="p">)</span> <span class="ow">or</span> <span class="s1">'WFPC2,'</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">photmode</span><span class="p">:</span>
+            <span class="k">return</span> <span class="s1">'wfpc2'</span>
+        <span class="k">if</span> <span class="n">inst</span> <span class="o">==</span> <span class="s1">'WFC3'</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">photmode</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s1">'WFC3'</span><span class="p">):</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_looks_ir</span><span class="p">():</span>
+                <span class="k">return</span> <span class="s1">'wfc3_ir'</span>
+            <span class="k">return</span> <span class="s1">'wfc3'</span>
+        <span class="n">aper</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">aperture</span>
+        <span class="k">if</span> <span class="n">aper</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s1">'UVIS'</span><span class="p">):</span>
+            <span class="k">return</span> <span class="s1">'wfc3'</span>
+        <span class="k">if</span> <span class="n">aper</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s1">'IR'</span><span class="p">):</span>
+            <span class="k">return</span> <span class="s1">'wfc3_ir'</span>
+        <span class="k">if</span> <span class="n">aper</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s1">'WFC'</span><span class="p">)</span> <span class="ow">or</span> <span class="n">aper</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s1">'HRC'</span><span class="p">):</span>
+            <span class="k">return</span> <span class="s1">'acs'</span>
+        <span class="k">if</span> <span class="s1">' ACS'</span> <span class="ow">in</span> <span class="n">phot</span> <span class="ow">or</span> <span class="n">phot</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s1">'ACS'</span><span class="p">):</span>
+            <span class="k">return</span> <span class="s1">'acs'</span>
+        <span class="k">return</span> <span class="s1">''</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">_looks_ir</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+        <span class="n">det</span> <span class="o">=</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">detector</span> <span class="ow">or</span> <span class="s1">''</span><span class="p">)</span><span class="o">.</span><span class="n">upper</span><span class="p">()</span>
+        <span class="n">aper</span> <span class="o">=</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">aperture</span> <span class="ow">or</span> <span class="s1">''</span><span class="p">)</span><span class="o">.</span><span class="n">upper</span><span class="p">()</span>
+        <span class="n">phot</span> <span class="o">=</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">photmode</span> <span class="ow">or</span> <span class="s1">''</span><span class="p">)</span><span class="o">.</span><span class="n">upper</span><span class="p">()</span>
+        <span class="k">if</span> <span class="n">det</span> <span class="o">==</span> <span class="s1">'IR'</span> <span class="ow">or</span> <span class="n">det</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s1">'IR'</span><span class="p">):</span>
+            <span class="k">return</span> <span class="kc">True</span>
+        <span class="k">if</span> <span class="n">aper</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s1">'IR'</span><span class="p">):</span>
+            <span class="k">return</span> <span class="kc">True</span>
+        <span class="k">if</span> <span class="s1">'WFC3'</span> <span class="ow">in</span> <span class="n">phot</span> <span class="ow">and</span> <span class="s1">' IR'</span> <span class="ow">in</span> <span class="sa">f</span><span class="s1">' </span><span class="si">{</span><span class="n">phot</span><span class="si">}</span><span class="s1">'</span><span class="p">:</span>
+            <span class="k">return</span> <span class="kc">True</span>
+        <span class="k">return</span> <span class="kc">False</span>
+
+<div class="viewcode-block" id="HSTDataModel.read_expflag">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.HSTDataModel.read_expflag">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">read_expflag</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">raw</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">keyword</span><span class="p">(</span><span class="s1">'EXPFLAG'</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">raw</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">return</span> <span class="kc">None</span>
+        <span class="n">text</span> <span class="o">=</span> <span class="nb">str</span><span class="p">(</span><span class="n">raw</span><span class="p">)</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span>
+        <span class="k">return</span> <span class="n">text</span><span class="o">.</span><span class="n">upper</span><span class="p">()</span> <span class="k">if</span> <span class="n">text</span> <span class="k">else</span> <span class="kc">None</span></div>
+
+
+<div class="viewcode-block" id="HSTDataModel.is_good_exposure">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.HSTDataModel.is_good_exposure">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">is_good_exposure</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">missing_ok</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">matches_science_filename</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">path</span><span class="p">):</span>
+            <span class="k">return</span> <span class="kc">True</span>
+        <span class="n">flag</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">read_expflag</span><span class="p">()</span>
+        <span class="k">if</span> <span class="n">flag</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">return</span> <span class="nb">bool</span><span class="p">(</span><span class="n">missing_ok</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">flag</span> <span class="ow">in</span> <span class="n">GOOD_HST_EXPFLAGS</span></div>
+
+
+<div class="viewcode-block" id="HSTDataModel.is_imaging">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.HSTDataModel.is_imaging">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">is_imaging</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""False for grism / prism apertures or spectroscopic optical elements."""</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">matches_science_filename</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">path</span><span class="p">):</span>
+            <span class="k">return</span> <span class="kc">True</span>
+        <span class="k">return</span> <span class="n">hst_non_imaging_reason</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">path</span><span class="p">)</span> <span class="ow">is</span> <span class="kc">None</span></div>
+
+
+<div class="viewcode-block" id="HSTDataModel.is_good_alignment">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.HSTDataModel.is_good_alignment">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">is_good_alignment</span><span class="p">(</span>
+        <span class="bp">self</span><span class="p">,</span>
+        <span class="o">*</span><span class="p">,</span>
+        <span class="n">max_internal_arcsec</span><span class="p">:</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="n">DEFAULT_MAX_INTERNAL_ARCSEC</span><span class="p">,</span>
+        <span class="n">max_abs_arcsec</span><span class="p">:</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="n">DEFAULT_MAX_ABS_ARCSEC</span><span class="p">,</span>
+        <span class="n">missing_ok</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
+    <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">matches_science_filename</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">path</span><span class="p">):</span>
+            <span class="k">return</span> <span class="kc">True</span>
+        <span class="k">if</span> <span class="n">max_internal_arcsec</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">st_int</span> <span class="o">=</span> <span class="n">_float_keyword_arcsec</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'ST123INT'</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">st_int</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="k">if</span> <span class="ow">not</span> <span class="n">missing_ok</span><span class="p">:</span>
+                    <span class="k">return</span> <span class="kc">False</span>
+            <span class="k">elif</span> <span class="nb">float</span><span class="p">(</span><span class="n">st_int</span><span class="p">)</span> <span class="o">&gt;</span> <span class="nb">float</span><span class="p">(</span><span class="n">max_internal_arcsec</span><span class="p">):</span>
+                <span class="k">return</span> <span class="kc">False</span>
+        <span class="k">if</span> <span class="n">max_abs_arcsec</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">disp</span> <span class="o">=</span> <span class="n">_float_keyword_arcsec</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'JWDISPM'</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">disp</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="k">if</span> <span class="ow">not</span> <span class="n">missing_ok</span><span class="p">:</span>
+                    <span class="k">return</span> <span class="kc">False</span>
+            <span class="k">elif</span> <span class="nb">float</span><span class="p">(</span><span class="n">disp</span><span class="p">)</span> <span class="o">&gt;</span> <span class="nb">float</span><span class="p">(</span><span class="n">max_abs_arcsec</span><span class="p">):</span>
+                <span class="k">return</span> <span class="kc">False</span>
+        <span class="k">return</span> <span class="kc">True</span></div>
+
+
+<div class="viewcode-block" id="HSTDataModel.reject_detail">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.HSTDataModel.reject_detail">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">reject_detail</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+        <span class="n">extra</span> <span class="o">=</span> <span class="p">[]</span>
+        <span class="n">flag</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">read_expflag</span><span class="p">()</span>
+        <span class="n">st_int</span> <span class="o">=</span> <span class="n">_float_keyword_arcsec</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'ST123INT'</span><span class="p">)</span>
+        <span class="n">disp</span> <span class="o">=</span> <span class="n">_float_keyword_arcsec</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'JWDISPM'</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">flag</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">extra</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="sa">f</span><span class="s1">'EXPFLAG=</span><span class="si">{</span><span class="n">flag</span><span class="si">}</span><span class="s1">'</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">st_int</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">extra</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="sa">f</span><span class="s1">'ST123INT=</span><span class="si">{</span><span class="n">st_int</span><span class="si">:</span><span class="s1">.4f</span><span class="si">}</span><span class="s1">"'</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">disp</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">extra</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="sa">f</span><span class="s1">'JWDISPM=</span><span class="si">{</span><span class="n">disp</span><span class="si">:</span><span class="s1">.4f</span><span class="si">}</span><span class="s1">"'</span><span class="p">)</span>
+        <span class="k">return</span> <span class="s1">', '</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">extra</span><span class="p">)</span></div>
+</div>
+
+
+
+<div class="viewcode-block" id="is_hst_science_path">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.is_hst_science_path">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">is_hst_science_path</span><span class="p">(</span><span class="n">path</span><span class="p">:</span> <span class="n">PathLike</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""True when *path* looks like an HST science MEF (not DQ-only ``c1m``)."""</span>
+    <span class="k">return</span> <span class="n">HSTDataModel</span><span class="o">.</span><span class="n">matches_science_filename</span><span class="p">(</span><span class="n">path</span><span class="p">)</span></div>
+
+
+
+<div class="viewcode-block" id="is_good_hst_expflag">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.is_good_hst_expflag">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">is_good_hst_expflag</span><span class="p">(</span>
+    <span class="n">image</span><span class="p">,</span>
+    <span class="o">*</span><span class="p">,</span>
+    <span class="n">missing_ok</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""</span>
+<span class="sd">    True when *image* is acceptable under the EXPFLAG gate.</span>
+
+<span class="sd">    Non-HST science products always return True. Missing ``EXPFLAG`` is</span>
+<span class="sd">    accepted when *missing_ok* is True (default).</span>
+<span class="sd">    """</span>
+    <span class="k">return</span> <span class="n">as_datamodel</span><span class="p">(</span><span class="n">image</span><span class="p">)</span><span class="o">.</span><span class="n">is_good_exposure</span><span class="p">(</span><span class="n">missing_ok</span><span class="o">=</span><span class="n">missing_ok</span><span class="p">)</span></div>
+
+
+
+<div class="viewcode-block" id="is_good_hst_alignment">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.is_good_hst_alignment">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">is_good_hst_alignment</span><span class="p">(</span>
+    <span class="n">image</span><span class="p">,</span>
+    <span class="o">*</span><span class="p">,</span>
+    <span class="n">max_internal_arcsec</span><span class="p">:</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="n">DEFAULT_MAX_INTERNAL_ARCSEC</span><span class="p">,</span>
+    <span class="n">max_abs_arcsec</span><span class="p">:</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="n">DEFAULT_MAX_ABS_ARCSEC</span><span class="p">,</span>
+    <span class="n">missing_ok</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""True when stamped JHAT residuals are within optional ceilings."""</span>
+    <span class="k">return</span> <span class="n">as_datamodel</span><span class="p">(</span><span class="n">image</span><span class="p">)</span><span class="o">.</span><span class="n">is_good_alignment</span><span class="p">(</span>
+        <span class="n">max_internal_arcsec</span><span class="o">=</span><span class="n">max_internal_arcsec</span><span class="p">,</span>
+        <span class="n">max_abs_arcsec</span><span class="o">=</span><span class="n">max_abs_arcsec</span><span class="p">,</span>
+        <span class="n">missing_ok</span><span class="o">=</span><span class="n">missing_ok</span><span class="p">,</span>
+    <span class="p">)</span></div>
+
+
+
+<div class="viewcode-block" id="filter_good_hst_frames">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.filter_good_hst_frames">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">filter_good_hst_frames</span><span class="p">(</span>
+    <span class="n">paths</span><span class="p">:</span> <span class="n">Sequence</span><span class="p">[</span><span class="n">PathLike</span><span class="p">],</span>
+    <span class="o">*</span><span class="p">,</span>
+    <span class="n">missing_ok</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
+    <span class="n">require_expflag</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
+    <span class="n">max_internal_arcsec</span><span class="p">:</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">max_abs_arcsec</span><span class="p">:</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">list</span><span class="p">[</span><span class="n">Path</span><span class="p">],</span> <span class="nb">list</span><span class="p">[</span><span class="n">Path</span><span class="p">]]:</span>
+<span class="w">    </span><span class="sd">"""</span>
+<span class="sd">    Split *paths* into ``(kept, rejected)`` under EXPFLAG / optional residual gates.</span>
+
+<span class="sd">    Non-HST filenames always stay in *kept*. Alignment ceilings default to off</span>
+<span class="sd">    (``None``).</span>
+<span class="sd">    """</span>
+    <span class="n">kept</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="n">Path</span><span class="p">]</span> <span class="o">=</span> <span class="p">[]</span>
+    <span class="n">rejected</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="n">Path</span><span class="p">]</span> <span class="o">=</span> <span class="p">[]</span>
+    <span class="k">for</span> <span class="n">raw</span> <span class="ow">in</span> <span class="n">paths</span><span class="p">:</span>
+        <span class="n">p</span> <span class="o">=</span> <span class="n">path_of</span><span class="p">(</span><span class="n">raw</span><span class="p">)</span>
+        <span class="n">model</span> <span class="o">=</span> <span class="n">as_datamodel</span><span class="p">(</span><span class="n">raw</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">require_expflag</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">model</span><span class="o">.</span><span class="n">is_good_exposure</span><span class="p">(</span><span class="n">missing_ok</span><span class="o">=</span><span class="n">missing_ok</span><span class="p">):</span>
+            <span class="n">rejected</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">p</span><span class="p">)</span>
+            <span class="k">continue</span>
+        <span class="k">if</span> <span class="p">(</span>
+            <span class="n">max_internal_arcsec</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">or</span> <span class="n">max_abs_arcsec</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+        <span class="p">)</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">model</span><span class="o">.</span><span class="n">is_good_alignment</span><span class="p">(</span>
+            <span class="n">max_internal_arcsec</span><span class="o">=</span><span class="n">max_internal_arcsec</span><span class="p">,</span>
+            <span class="n">max_abs_arcsec</span><span class="o">=</span><span class="n">max_abs_arcsec</span><span class="p">,</span>
+            <span class="n">missing_ok</span><span class="o">=</span><span class="n">missing_ok</span><span class="p">,</span>
+        <span class="p">):</span>
+            <span class="n">rejected</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">p</span><span class="p">)</span>
+            <span class="k">continue</span>
+        <span class="n">kept</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">p</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">kept</span><span class="p">,</span> <span class="n">rejected</span></div>
+
+
+
+<div class="viewcode-block" id="is_hst_spectroscopic_aperture">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.is_hst_spectroscopic_aperture">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">is_hst_spectroscopic_aperture</span><span class="p">(</span><span class="n">aperture</span><span class="p">:</span> <span class="nb">object</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""True when *aperture* names a grism / prism (any HST instrument)."""</span>
+    <span class="n">text</span> <span class="o">=</span> <span class="nb">str</span><span class="p">(</span><span class="n">aperture</span> <span class="ow">or</span> <span class="s1">''</span><span class="p">)</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span><span class="o">.</span><span class="n">upper</span><span class="p">()</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">text</span><span class="p">:</span>
+        <span class="k">return</span> <span class="kc">False</span>
+    <span class="c1"># Tokens: GRISM1024, IR-GRISM512, UVIS-GRISM, WFCENTER-PRISM, PRISM, ...</span>
+    <span class="k">for</span> <span class="n">token</span> <span class="ow">in</span> <span class="n">re</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="sa">r</span><span class="s1">'[^A-Z0-9]+'</span><span class="p">,</span> <span class="n">text</span><span class="p">):</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">token</span><span class="p">:</span>
+            <span class="k">continue</span>
+        <span class="k">if</span> <span class="n">token</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s1">'GRISM'</span><span class="p">)</span> <span class="ow">or</span> <span class="n">token</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s1">'PRISM'</span><span class="p">):</span>
+            <span class="k">return</span> <span class="kc">True</span>
+    <span class="k">return</span> <span class="kc">False</span></div>
+
+
+
+<div class="viewcode-block" id="is_hst_spectroscopic_filter">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.is_hst_spectroscopic_filter">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">is_hst_spectroscopic_filter</span><span class="p">(</span><span class="n">name</span><span class="p">:</span> <span class="nb">object</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""True for ACS/WFC3 slitless-spectroscopy optical elements."""</span>
+    <span class="n">text</span> <span class="o">=</span> <span class="nb">str</span><span class="p">(</span><span class="n">name</span> <span class="ow">or</span> <span class="s1">''</span><span class="p">)</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span><span class="o">.</span><span class="n">upper</span><span class="p">()</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">text</span><span class="p">:</span>
+        <span class="k">return</span> <span class="kc">False</span>
+    <span class="k">if</span> <span class="n">text</span> <span class="ow">in</span> <span class="n">HST_SPECTROSCOPIC_FILTERS</span><span class="p">:</span>
+        <span class="k">return</span> <span class="kc">True</span>
+    <span class="c1"># Defensive: G### / G###L style grism names not in the frozenset yet.</span>
+    <span class="k">if</span> <span class="n">re</span><span class="o">.</span><span class="n">fullmatch</span><span class="p">(</span><span class="sa">r</span><span class="s1">'G\d{2,4}[A-Z]?'</span><span class="p">,</span> <span class="n">text</span><span class="p">):</span>
+        <span class="k">return</span> <span class="kc">True</span>
+    <span class="k">return</span> <span class="kc">False</span></div>
+
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_hst_header_filter_tokens</span><span class="p">(</span><span class="n">hdr</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""Collect optical-element name tokens from a primary / SCI header."""</span>
+    <span class="n">out</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="p">[]</span>
+    <span class="k">for</span> <span class="n">key</span> <span class="ow">in</span> <span class="p">(</span>
+        <span class="s1">'FILTER'</span><span class="p">,</span>
+        <span class="s1">'FILTER1'</span><span class="p">,</span>
+        <span class="s1">'FILTER2'</span><span class="p">,</span>
+        <span class="s1">'FILTNAM1'</span><span class="p">,</span>
+        <span class="s1">'FILTNAM2'</span><span class="p">,</span>
+        <span class="s1">'OPT_ELEM'</span><span class="p">,</span>
+    <span class="p">):</span>
+        <span class="n">raw</span> <span class="o">=</span> <span class="n">hdr</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">key</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">raw</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">continue</span>
+        <span class="n">text</span> <span class="o">=</span> <span class="nb">str</span><span class="p">(</span><span class="n">raw</span><span class="p">)</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span><span class="o">.</span><span class="n">upper</span><span class="p">()</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">text</span> <span class="ow">or</span> <span class="n">text</span> <span class="ow">in</span> <span class="p">{</span><span class="s1">'CLEAR'</span><span class="p">,</span> <span class="s1">'CLEAR1'</span><span class="p">,</span> <span class="s1">'CLEAR2'</span><span class="p">,</span> <span class="s1">'NONE'</span><span class="p">,</span> <span class="s1">'N/A'</span><span class="p">}:</span>
+            <span class="k">continue</span>
+        <span class="c1"># Numeric WFPC2 FILTER1 codes are not element names.</span>
+        <span class="k">try</span><span class="p">:</span>
+            <span class="nb">float</span><span class="p">(</span><span class="n">text</span><span class="p">)</span>
+            <span class="k">continue</span>
+        <span class="k">except</span> <span class="ne">ValueError</span><span class="p">:</span>
+            <span class="k">pass</span>
+        <span class="n">out</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">text</span><span class="p">)</span>
+    <span class="n">phot</span> <span class="o">=</span> <span class="nb">str</span><span class="p">(</span><span class="n">hdr</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'PHOTMODE'</span><span class="p">)</span> <span class="ow">or</span> <span class="s1">''</span><span class="p">)</span><span class="o">.</span><span class="n">upper</span><span class="p">()</span>
+    <span class="k">if</span> <span class="n">phot</span><span class="p">:</span>
+        <span class="k">for</span> <span class="n">match</span> <span class="ow">in</span> <span class="n">re</span><span class="o">.</span><span class="n">finditer</span><span class="p">(</span><span class="sa">r</span><span class="s1">'\b(G\d{2,4}[A-Z]?|PRISM)\b'</span><span class="p">,</span> <span class="n">phot</span><span class="p">):</span>
+            <span class="n">out</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">match</span><span class="o">.</span><span class="n">group</span><span class="p">(</span><span class="mi">1</span><span class="p">))</span>
+    <span class="k">return</span> <span class="n">out</span>
+
+
+<div class="viewcode-block" id="hst_non_imaging_reason">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.hst_non_imaging_reason">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">hst_non_imaging_reason</span><span class="p">(</span><span class="n">path</span><span class="p">:</span> <span class="n">PathLike</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""</span>
+<span class="sd">    Return a reason when *path* is slitless spectroscopy, else ``None``.</span>
+
+<span class="sd">    Imaging-only stages skip:</span>
+<span class="sd">    - any ``APERTURE`` containing a ``GRISM*`` / ``PRISM*`` token (including</span>
+<span class="sd">      short direct companions taken through ``GRISM1024``), and</span>
+<span class="sd">    - frames whose optical element is a grism / prism (``G102``, ``G141``,</span>
+<span class="sd">      ``G280``, ``G800L``, ...), even on an imaging aperture.</span>
+
+<span class="sd">    Non-HST science products always return ``None``.</span>
+<span class="sd">    """</span>
+    <span class="n">p</span> <span class="o">=</span> <span class="n">path_of</span><span class="p">(</span><span class="n">path</span><span class="p">)</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">is_hst_science_path</span><span class="p">(</span><span class="n">p</span><span class="p">):</span>
+        <span class="k">return</span> <span class="kc">None</span>
+    <span class="k">try</span><span class="p">:</span>
+        <span class="k">with</span> <span class="n">as_datamodel</span><span class="p">(</span><span class="n">p</span><span class="p">)</span><span class="o">.</span><span class="n">open</span><span class="p">(</span><span class="n">memmap</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">sanitize</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span> <span class="k">as</span> <span class="n">hdul</span><span class="p">:</span>
+            <span class="n">hdr0</span> <span class="o">=</span> <span class="n">hdul</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">header</span>
+            <span class="n">aper</span> <span class="o">=</span> <span class="nb">str</span><span class="p">(</span><span class="n">hdr0</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'APERTURE'</span><span class="p">)</span> <span class="ow">or</span> <span class="s1">''</span><span class="p">)</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span>
+            <span class="k">if</span> <span class="n">is_hst_spectroscopic_aperture</span><span class="p">(</span><span class="n">aper</span><span class="p">):</span>
+                <span class="k">return</span> <span class="sa">f</span><span class="s1">'APERTURE=</span><span class="si">{</span><span class="n">aper</span><span class="w"> </span><span class="ow">or</span><span class="w"> </span><span class="s2">"UNKNOWN"</span><span class="si">}</span><span class="s1"> (grism/prism)'</span>
+            <span class="n">obstype</span> <span class="o">=</span> <span class="nb">str</span><span class="p">(</span><span class="n">hdr0</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'OBSTYPE'</span><span class="p">)</span> <span class="ow">or</span> <span class="s1">''</span><span class="p">)</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span><span class="o">.</span><span class="n">upper</span><span class="p">()</span>
+            <span class="k">if</span> <span class="n">obstype</span> <span class="ow">in</span> <span class="p">{</span><span class="s1">'SPECTROSCOPIC'</span><span class="p">,</span> <span class="s1">'SPECTRUM'</span><span class="p">,</span> <span class="s1">'GRISM'</span><span class="p">,</span> <span class="s1">'PRISM'</span><span class="p">}:</span>
+                <span class="k">return</span> <span class="sa">f</span><span class="s1">'OBSTYPE=</span><span class="si">{</span><span class="n">obstype</span><span class="si">}</span><span class="s1">'</span>
+            <span class="n">tokens</span> <span class="o">=</span> <span class="n">_hst_header_filter_tokens</span><span class="p">(</span><span class="n">hdr0</span><span class="p">)</span>
+            <span class="k">if</span> <span class="s1">'SCI'</span> <span class="ow">in</span> <span class="n">hdul</span><span class="p">:</span>
+                <span class="n">tokens</span><span class="o">.</span><span class="n">extend</span><span class="p">(</span><span class="n">_hst_header_filter_tokens</span><span class="p">(</span><span class="n">hdul</span><span class="p">[</span><span class="s1">'SCI'</span><span class="p">]</span><span class="o">.</span><span class="n">header</span><span class="p">))</span>
+            <span class="k">for</span> <span class="n">tok</span> <span class="ow">in</span> <span class="n">tokens</span><span class="p">:</span>
+                <span class="k">if</span> <span class="n">is_hst_spectroscopic_filter</span><span class="p">(</span><span class="n">tok</span><span class="p">):</span>
+                    <span class="k">return</span> <span class="sa">f</span><span class="s1">'FILTER=</span><span class="si">{</span><span class="n">tok</span><span class="si">}</span><span class="s1"> (spectroscopic)'</span>
+    <span class="k">except</span> <span class="ne">Exception</span> <span class="k">as</span> <span class="n">exc</span><span class="p">:</span>
+        <span class="c1"># Unreadable products are not treated as spectroscopy here.</span>
+        <span class="n">logger</span><span class="o">.</span><span class="n">debug</span><span class="p">(</span><span class="s1">'hst_non_imaging_reason(</span><span class="si">%s</span><span class="s1">): </span><span class="si">%s</span><span class="s1">'</span><span class="p">,</span> <span class="n">p</span><span class="o">.</span><span class="n">name</span><span class="p">,</span> <span class="n">exc</span><span class="p">)</span>
+        <span class="k">return</span> <span class="kc">None</span>
+    <span class="k">return</span> <span class="kc">None</span></div>
+
+
+
+<div class="viewcode-block" id="is_hst_imaging_frame">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.is_hst_imaging_frame">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">is_hst_imaging_frame</span><span class="p">(</span><span class="n">path</span><span class="p">:</span> <span class="n">PathLike</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""True when *path* is acceptable imaging (or not an HST science product)."""</span>
+    <span class="k">return</span> <span class="n">hst_non_imaging_reason</span><span class="p">(</span><span class="n">path</span><span class="p">)</span> <span class="ow">is</span> <span class="kc">None</span></div>
+
+
+
+<div class="viewcode-block" id="filter_non_imaging_hst_frames">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.filter_non_imaging_hst_frames">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">filter_non_imaging_hst_frames</span><span class="p">(</span>
+    <span class="n">paths</span><span class="p">:</span> <span class="n">Sequence</span><span class="p">[</span><span class="n">PathLike</span><span class="p">],</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">list</span><span class="p">[</span><span class="n">Path</span><span class="p">],</span> <span class="nb">list</span><span class="p">[</span><span class="nb">tuple</span><span class="p">[</span><span class="n">Path</span><span class="p">,</span> <span class="nb">str</span><span class="p">]]]:</span>
+<span class="w">    </span><span class="sd">"""</span>
+<span class="sd">    Drop HST grism / prism frames from *paths*.</span>
+
+<span class="sd">    Returns ``(kept, dropped)`` where *dropped* is ``(path, reason)`` pairs.</span>
+<span class="sd">    Non-HST paths are always kept.</span>
+<span class="sd">    """</span>
+    <span class="n">kept</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="n">Path</span><span class="p">]</span> <span class="o">=</span> <span class="p">[]</span>
+    <span class="n">dropped</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">tuple</span><span class="p">[</span><span class="n">Path</span><span class="p">,</span> <span class="nb">str</span><span class="p">]]</span> <span class="o">=</span> <span class="p">[]</span>
+    <span class="k">for</span> <span class="n">raw</span> <span class="ow">in</span> <span class="n">paths</span><span class="p">:</span>
+        <span class="n">p</span> <span class="o">=</span> <span class="n">path_of</span><span class="p">(</span><span class="n">raw</span><span class="p">)</span>
+        <span class="n">reason</span> <span class="o">=</span> <span class="n">hst_non_imaging_reason</span><span class="p">(</span><span class="n">p</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">reason</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">kept</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">p</span><span class="p">)</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">dropped</span><span class="o">.</span><span class="n">append</span><span class="p">((</span><span class="n">p</span><span class="p">,</span> <span class="n">reason</span><span class="p">))</span>
+    <span class="k">return</span> <span class="n">kept</span><span class="p">,</span> <span class="n">dropped</span></div>
+
+
+
+<div class="viewcode-block" id="filter_hst_imaging_for_stage">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.filter_hst_imaging_for_stage">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">filter_hst_imaging_for_stage</span><span class="p">(</span>
+    <span class="n">paths</span><span class="p">:</span> <span class="n">Sequence</span><span class="p">[</span><span class="n">PathLike</span><span class="p">],</span>
+    <span class="o">*</span><span class="p">,</span>
+    <span class="n">stage</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span>
+    <span class="n">require_expflag</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
+    <span class="n">missing_ok</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
+    <span class="n">max_internal_arcsec</span><span class="p">:</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">max_abs_arcsec</span><span class="p">:</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">apply_wfc3_ir</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
+    <span class="n">log</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">list</span><span class="p">[</span><span class="n">Path</span><span class="p">],</span> <span class="nb">list</span><span class="p">[</span><span class="nb">dict</span><span class="p">]]:</span>
+<span class="w">    </span><span class="sd">"""</span>
+<span class="sd">    Shared HST imaging ingest gate for download/link/align/mosaic/dolphot.</span>
+
+<span class="sd">    Applies, in order:</span>
+<span class="sd">    1. EXPFLAG / optional residual stamps</span>
+<span class="sd">    2. grism / prism apertures and spectroscopic filters</span>
+<span class="sd">    3. WFC3/IR MEF / EXPTIME usability (when *apply_wfc3_ir*)</span>
+
+<span class="sd">    Returns ``(kept, dropped)`` where each *dropped* record has ``path``,</span>
+<span class="sd">    ``reason``, and ``code`` (``REJECTED_EXPFLAG``, ``REJECTED_SPECTROSCOPY``,</span>
+<span class="sd">    or ``REJECTED_WFC3_IR``). Non-HST paths are always kept.</span>
+<span class="sd">    """</span>
+    <span class="n">kept</span><span class="p">,</span> <span class="n">exp_rejected</span> <span class="o">=</span> <span class="n">filter_good_hst_frames</span><span class="p">(</span>
+        <span class="n">paths</span><span class="p">,</span>
+        <span class="n">require_expflag</span><span class="o">=</span><span class="n">require_expflag</span><span class="p">,</span>
+        <span class="n">missing_ok</span><span class="o">=</span><span class="n">missing_ok</span><span class="p">,</span>
+        <span class="n">max_internal_arcsec</span><span class="o">=</span><span class="n">max_internal_arcsec</span><span class="p">,</span>
+        <span class="n">max_abs_arcsec</span><span class="o">=</span><span class="n">max_abs_arcsec</span><span class="p">,</span>
+    <span class="p">)</span>
+    <span class="n">dropped</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">dict</span><span class="p">]</span> <span class="o">=</span> <span class="p">[]</span>
+    <span class="k">for</span> <span class="n">bad</span> <span class="ow">in</span> <span class="n">exp_rejected</span><span class="p">:</span>
+        <span class="n">flag</span> <span class="o">=</span> <span class="n">read_expflag</span><span class="p">(</span><span class="n">bad</span><span class="p">)</span> <span class="ow">or</span> <span class="s1">'UNKNOWN'</span>
+        <span class="n">dropped</span><span class="o">.</span><span class="n">append</span><span class="p">(</span>
+            <span class="p">{</span>
+                <span class="s1">'path'</span><span class="p">:</span> <span class="n">path_of</span><span class="p">(</span><span class="n">bad</span><span class="p">),</span>
+                <span class="s1">'reason'</span><span class="p">:</span> <span class="p">(</span>
+                    <span class="sa">f</span><span class="s1">'EXPFLAG=</span><span class="si">{</span><span class="n">flag</span><span class="si">}</span><span class="s1">; excluded from imaging stages'</span>
+                <span class="p">),</span>
+                <span class="s1">'code'</span><span class="p">:</span> <span class="s1">'REJECTED_EXPFLAG'</span><span class="p">,</span>
+            <span class="p">}</span>
+        <span class="p">)</span>
+    <span class="k">if</span> <span class="n">log</span> <span class="ow">and</span> <span class="n">exp_rejected</span><span class="p">:</span>
+        <span class="n">log_rejected_hst_frames</span><span class="p">(</span><span class="n">exp_rejected</span><span class="p">,</span> <span class="n">stage</span><span class="o">=</span><span class="n">stage</span><span class="p">)</span>
+        <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span>
+            <span class="s1">'</span><span class="si">%s</span><span class="s1">: dropped </span><span class="si">%d</span><span class="s1"> bad-EXPFLAG HST frame(s); </span><span class="si">%d</span><span class="s1"> remain'</span><span class="p">,</span>
+            <span class="n">stage</span><span class="p">,</span>
+            <span class="nb">len</span><span class="p">(</span><span class="n">exp_rejected</span><span class="p">),</span>
+            <span class="nb">len</span><span class="p">(</span><span class="n">kept</span><span class="p">),</span>
+        <span class="p">)</span>
+
+    <span class="n">kept</span><span class="p">,</span> <span class="n">spec_dropped</span> <span class="o">=</span> <span class="n">filter_non_imaging_hst_frames</span><span class="p">(</span><span class="n">kept</span><span class="p">)</span>
+    <span class="k">for</span> <span class="n">bad</span><span class="p">,</span> <span class="n">reason</span> <span class="ow">in</span> <span class="n">spec_dropped</span><span class="p">:</span>
+        <span class="n">dropped</span><span class="o">.</span><span class="n">append</span><span class="p">(</span>
+            <span class="p">{</span>
+                <span class="s1">'path'</span><span class="p">:</span> <span class="n">path_of</span><span class="p">(</span><span class="n">bad</span><span class="p">),</span>
+                <span class="s1">'reason'</span><span class="p">:</span> <span class="sa">f</span><span class="s1">'non-imaging HST: </span><span class="si">{</span><span class="n">reason</span><span class="si">}</span><span class="s1">'</span><span class="p">,</span>
+                <span class="s1">'code'</span><span class="p">:</span> <span class="s1">'REJECTED_SPECTROSCOPY'</span><span class="p">,</span>
+            <span class="p">}</span>
+        <span class="p">)</span>
+    <span class="k">if</span> <span class="n">log</span> <span class="ow">and</span> <span class="n">spec_dropped</span><span class="p">:</span>
+        <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span>
+            <span class="s1">'</span><span class="si">%s</span><span class="s1">: dropped </span><span class="si">%d</span><span class="s1"> HST spectroscopy frame(s); </span><span class="si">%d</span><span class="s1"> remain'</span><span class="p">,</span>
+            <span class="n">stage</span><span class="p">,</span>
+            <span class="nb">len</span><span class="p">(</span><span class="n">spec_dropped</span><span class="p">),</span>
+            <span class="nb">len</span><span class="p">(</span><span class="n">kept</span><span class="p">),</span>
+        <span class="p">)</span>
+
+    <span class="k">if</span> <span class="n">apply_wfc3_ir</span><span class="p">:</span>
+        <span class="n">kept</span><span class="p">,</span> <span class="n">ir_dropped</span> <span class="o">=</span> <span class="n">filter_unusable_wfc3_ir_frames</span><span class="p">(</span><span class="n">kept</span><span class="p">)</span>
+        <span class="k">for</span> <span class="n">bad</span><span class="p">,</span> <span class="n">reason</span> <span class="ow">in</span> <span class="n">ir_dropped</span><span class="p">:</span>
+            <span class="n">dropped</span><span class="o">.</span><span class="n">append</span><span class="p">(</span>
+                <span class="p">{</span>
+                    <span class="s1">'path'</span><span class="p">:</span> <span class="n">path_of</span><span class="p">(</span><span class="n">bad</span><span class="p">),</span>
+                    <span class="s1">'reason'</span><span class="p">:</span> <span class="sa">f</span><span class="s1">'unusable WFC3/IR: </span><span class="si">{</span><span class="n">reason</span><span class="si">}</span><span class="s1">'</span><span class="p">,</span>
+                    <span class="s1">'code'</span><span class="p">:</span> <span class="s1">'REJECTED_WFC3_IR'</span><span class="p">,</span>
+                <span class="p">}</span>
+            <span class="p">)</span>
+        <span class="k">if</span> <span class="n">log</span> <span class="ow">and</span> <span class="n">ir_dropped</span><span class="p">:</span>
+            <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span>
+                <span class="s1">'</span><span class="si">%s</span><span class="s1">: dropped </span><span class="si">%d</span><span class="s1"> unusable WFC3/IR frame(s); </span><span class="si">%d</span><span class="s1"> remain'</span><span class="p">,</span>
+                <span class="n">stage</span><span class="p">,</span>
+                <span class="nb">len</span><span class="p">(</span><span class="n">ir_dropped</span><span class="p">),</span>
+                <span class="nb">len</span><span class="p">(</span><span class="n">kept</span><span class="p">),</span>
+            <span class="p">)</span>
+    <span class="k">return</span> <span class="n">kept</span><span class="p">,</span> <span class="n">dropped</span></div>
+
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_looks_like_wfc3_ir_flt</span><span class="p">(</span><span class="n">path</span><span class="p">:</span> <span class="n">Path</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""True for WFC3/IR science flt / jhat products (not UVIS flc)."""</span>
+    <span class="n">name</span> <span class="o">=</span> <span class="n">path</span><span class="o">.</span><span class="n">name</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="p">(</span><span class="n">name</span><span class="o">.</span><span class="n">endswith</span><span class="p">(</span><span class="s1">'_flt.fits'</span><span class="p">)</span> <span class="ow">or</span> <span class="n">name</span><span class="o">.</span><span class="n">endswith</span><span class="p">(</span><span class="s1">'_jhat.fits'</span><span class="p">)):</span>
+        <span class="k">return</span> <span class="kc">False</span>
+    <span class="k">if</span> <span class="s1">'_flc'</span> <span class="ow">in</span> <span class="n">name</span><span class="p">:</span>
+        <span class="k">return</span> <span class="kc">False</span>
+    <span class="k">try</span><span class="p">:</span>
+        <span class="k">with</span> <span class="n">as_datamodel</span><span class="p">(</span><span class="n">path</span><span class="p">)</span><span class="o">.</span><span class="n">open</span><span class="p">(</span><span class="n">memmap</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span> <span class="k">as</span> <span class="n">hdul</span><span class="p">:</span>
+            <span class="n">hdr</span> <span class="o">=</span> <span class="n">hdul</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">header</span>
+            <span class="n">inst</span> <span class="o">=</span> <span class="nb">str</span><span class="p">(</span><span class="n">hdr</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'INSTRUME'</span><span class="p">)</span> <span class="ow">or</span> <span class="s1">''</span><span class="p">)</span><span class="o">.</span><span class="n">upper</span><span class="p">()</span>
+            <span class="n">det</span> <span class="o">=</span> <span class="nb">str</span><span class="p">(</span><span class="n">hdr</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'DETECTOR'</span><span class="p">)</span> <span class="ow">or</span> <span class="s1">''</span><span class="p">)</span><span class="o">.</span><span class="n">upper</span><span class="p">()</span>
+            <span class="k">if</span> <span class="n">inst</span> <span class="ow">and</span> <span class="s1">'WFC3'</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">inst</span><span class="p">:</span>
+                <span class="k">return</span> <span class="kc">False</span>
+            <span class="k">if</span> <span class="n">det</span> <span class="o">==</span> <span class="s1">'IR'</span><span class="p">:</span>
+                <span class="k">return</span> <span class="kc">True</span>
+            <span class="k">if</span> <span class="n">det</span> <span class="ow">and</span> <span class="n">det</span> <span class="o">!=</span> <span class="s1">'IR'</span><span class="p">:</span>
+                <span class="k">return</span> <span class="kc">False</span>
+            <span class="c1"># WFC3 with no DETECTOR: *_flt is the IR product convention.</span>
+            <span class="k">return</span> <span class="n">name</span><span class="o">.</span><span class="n">endswith</span><span class="p">(</span><span class="s1">'_flt.fits'</span><span class="p">)</span>
+    <span class="k">except</span> <span class="ne">Exception</span><span class="p">:</span>
+        <span class="c1"># Fall back to name heuristic for unreadable stubs in unit tests.</span>
+        <span class="k">return</span> <span class="n">name</span><span class="o">.</span><span class="n">endswith</span><span class="p">(</span><span class="s1">'_flt.fits'</span><span class="p">)</span> <span class="ow">and</span> <span class="s1">'uvis'</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">name</span>
+
+
+<div class="viewcode-block" id="wfc3_ir_unusable_reason">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.wfc3_ir_unusable_reason">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">wfc3_ir_unusable_reason</span><span class="p">(</span>
+    <span class="n">path</span><span class="p">:</span> <span class="n">PathLike</span><span class="p">,</span>
+    <span class="o">*</span><span class="p">,</span>
+    <span class="n">min_nextend</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="n">WFC3_IR_MIN_NEXTEND</span><span class="p">,</span>
+    <span class="n">min_exptime</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="n">WFC3_IR_MIN_EXPTIME_SEC</span><span class="p">,</span>
+    <span class="n">filter_median_exptime</span><span class="p">:</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">min_exptime_frac</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="n">WFC3_IR_MIN_EXPTIME_FRAC</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""</span>
+<span class="sd">    Return a short reason when a WFC3/IR flt is unusable, else ``None``.</span>
+
+<span class="sd">    Non-IR paths always return ``None`` (not filtered here).</span>
+<span class="sd">    """</span>
+    <span class="n">p</span> <span class="o">=</span> <span class="n">path_of</span><span class="p">(</span><span class="n">path</span><span class="p">)</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">_looks_like_wfc3_ir_flt</span><span class="p">(</span><span class="n">p</span><span class="p">):</span>
+        <span class="k">return</span> <span class="kc">None</span>
+    <span class="k">try</span><span class="p">:</span>
+        <span class="k">with</span> <span class="n">as_datamodel</span><span class="p">(</span><span class="n">p</span><span class="p">)</span><span class="o">.</span><span class="n">open</span><span class="p">(</span><span class="n">memmap</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span> <span class="k">as</span> <span class="n">hdul</span><span class="p">:</span>
+            <span class="n">hdr0</span> <span class="o">=</span> <span class="n">hdul</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">header</span>
+            <span class="n">nextend</span> <span class="o">=</span> <span class="n">hdr0</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'NEXTEND'</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">nextend</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="nb">int</span><span class="p">(</span><span class="n">nextend</span><span class="p">)</span> <span class="o">&lt;</span> <span class="nb">int</span><span class="p">(</span><span class="n">min_nextend</span><span class="p">):</span>
+                <span class="k">return</span> <span class="sa">f</span><span class="s1">'NEXTEND=</span><span class="si">{</span><span class="n">nextend</span><span class="si">}</span><span class="s1"> &lt; </span><span class="si">{</span><span class="n">min_nextend</span><span class="si">}</span><span class="s1">'</span>
+            <span class="k">if</span> <span class="n">nextend</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">and</span> <span class="nb">len</span><span class="p">(</span><span class="n">hdul</span><span class="p">)</span> <span class="o">&lt;</span> <span class="nb">int</span><span class="p">(</span><span class="n">min_nextend</span><span class="p">):</span>
+                <span class="k">return</span> <span class="sa">f</span><span class="s1">'n_ext=</span><span class="si">{</span><span class="nb">len</span><span class="p">(</span><span class="n">hdul</span><span class="p">)</span><span class="si">}</span><span class="s1"> &lt; </span><span class="si">{</span><span class="n">min_nextend</span><span class="si">}</span><span class="s1">'</span>
+            <span class="n">names</span> <span class="o">=</span> <span class="p">{</span>
+                <span class="nb">str</span><span class="p">(</span><span class="n">hdu</span><span class="o">.</span><span class="n">name</span> <span class="ow">or</span> <span class="s1">''</span><span class="p">)</span><span class="o">.</span><span class="n">upper</span><span class="p">()</span>
+                <span class="k">for</span> <span class="n">hdu</span> <span class="ow">in</span> <span class="n">hdul</span>
+                <span class="k">if</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">hdu</span><span class="p">,</span> <span class="s1">'name'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+            <span class="p">}</span>
+            <span class="n">has_samp</span> <span class="o">=</span> <span class="nb">any</span><span class="p">(</span><span class="n">n</span> <span class="o">==</span> <span class="s1">'SAMP'</span> <span class="ow">or</span> <span class="n">n</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s1">'SAMP'</span><span class="p">)</span> <span class="k">for</span> <span class="n">n</span> <span class="ow">in</span> <span class="n">names</span><span class="p">)</span>
+            <span class="n">has_time</span> <span class="o">=</span> <span class="nb">any</span><span class="p">(</span><span class="n">n</span> <span class="o">==</span> <span class="s1">'TIME'</span> <span class="ow">or</span> <span class="n">n</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s1">'TIME'</span><span class="p">)</span> <span class="k">for</span> <span class="n">n</span> <span class="ow">in</span> <span class="n">names</span><span class="p">)</span>
+            <span class="n">has_sci</span> <span class="o">=</span> <span class="nb">any</span><span class="p">(</span><span class="n">n</span> <span class="o">==</span> <span class="s1">'SCI'</span> <span class="ow">or</span> <span class="n">n</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s1">'SCI'</span><span class="p">)</span> <span class="k">for</span> <span class="n">n</span> <span class="ow">in</span> <span class="n">names</span><span class="p">)</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="p">(</span><span class="n">has_samp</span> <span class="ow">and</span> <span class="n">has_time</span> <span class="ow">and</span> <span class="n">has_sci</span><span class="p">):</span>
+                <span class="n">missing</span> <span class="o">=</span> <span class="p">[]</span>
+                <span class="k">if</span> <span class="ow">not</span> <span class="n">has_samp</span><span class="p">:</span>
+                    <span class="n">missing</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="s1">'SAMP'</span><span class="p">)</span>
+                <span class="k">if</span> <span class="ow">not</span> <span class="n">has_time</span><span class="p">:</span>
+                    <span class="n">missing</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="s1">'TIME'</span><span class="p">)</span>
+                <span class="k">if</span> <span class="ow">not</span> <span class="n">has_sci</span><span class="p">:</span>
+                    <span class="n">missing</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="s1">'SCI'</span><span class="p">)</span>
+                <span class="k">return</span> <span class="s1">'missing extension(s): '</span> <span class="o">+</span> <span class="s1">','</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">missing</span><span class="p">)</span>
+            <span class="n">exptime</span> <span class="o">=</span> <span class="n">hdr0</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'EXPTIME'</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">exptime</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="k">for</span> <span class="n">hdu</span> <span class="ow">in</span> <span class="n">hdul</span><span class="p">:</span>
+                    <span class="k">if</span> <span class="nb">str</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">hdu</span><span class="p">,</span> <span class="s1">'name'</span><span class="p">,</span> <span class="s1">''</span><span class="p">)</span> <span class="ow">or</span> <span class="s1">''</span><span class="p">)</span><span class="o">.</span><span class="n">upper</span><span class="p">()</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span>
+                        <span class="s1">'SCI'</span>
+                    <span class="p">):</span>
+                        <span class="n">exptime</span> <span class="o">=</span> <span class="n">hdu</span><span class="o">.</span><span class="n">header</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'EXPTIME'</span><span class="p">)</span>
+                        <span class="k">if</span> <span class="n">exptime</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                            <span class="k">break</span>
+            <span class="k">if</span> <span class="n">exptime</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="n">et</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">exptime</span><span class="p">)</span>
+                <span class="n">floor</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">min_exptime</span><span class="p">)</span>
+                <span class="k">if</span> <span class="n">filter_median_exptime</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                    <span class="n">floor</span> <span class="o">=</span> <span class="nb">max</span><span class="p">(</span>
+                        <span class="n">floor</span><span class="p">,</span>
+                        <span class="nb">float</span><span class="p">(</span><span class="n">min_exptime_frac</span><span class="p">)</span> <span class="o">*</span> <span class="nb">float</span><span class="p">(</span><span class="n">filter_median_exptime</span><span class="p">),</span>
+                    <span class="p">)</span>
+                <span class="k">if</span> <span class="n">et</span> <span class="o">&lt;</span> <span class="n">floor</span><span class="p">:</span>
+                    <span class="k">return</span> <span class="sa">f</span><span class="s1">'EXPTIME=</span><span class="si">{</span><span class="n">et</span><span class="si">:</span><span class="s1">.3g</span><span class="si">}</span><span class="s1">s &lt; </span><span class="si">{</span><span class="n">floor</span><span class="si">:</span><span class="s1">.3g</span><span class="si">}</span><span class="s1">s'</span>
+    <span class="k">except</span> <span class="ne">Exception</span> <span class="k">as</span> <span class="n">exc</span><span class="p">:</span>
+        <span class="k">return</span> <span class="sa">f</span><span class="s1">'unreadable: </span><span class="si">{</span><span class="n">exc</span><span class="si">}</span><span class="s1">'</span>
+    <span class="k">return</span> <span class="kc">None</span></div>
+
+
+
+<div class="viewcode-block" id="is_usable_wfc3_ir_flt">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.is_usable_wfc3_ir_flt">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">is_usable_wfc3_ir_flt</span><span class="p">(</span><span class="n">path</span><span class="p">:</span> <span class="n">PathLike</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""True when *path* is not a bad WFC3/IR flt (non-IR always True)."""</span>
+    <span class="k">return</span> <span class="n">wfc3_ir_unusable_reason</span><span class="p">(</span><span class="n">path</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span> <span class="ow">is</span> <span class="kc">None</span></div>
+
+
+
+<div class="viewcode-block" id="filter_unusable_wfc3_ir_frames">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.filter_unusable_wfc3_ir_frames">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">filter_unusable_wfc3_ir_frames</span><span class="p">(</span>
+    <span class="n">paths</span><span class="p">:</span> <span class="n">Sequence</span><span class="p">[</span><span class="n">PathLike</span><span class="p">],</span>
+    <span class="o">*</span><span class="p">,</span>
+    <span class="n">min_nextend</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="n">WFC3_IR_MIN_NEXTEND</span><span class="p">,</span>
+    <span class="n">min_exptime</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="n">WFC3_IR_MIN_EXPTIME_SEC</span><span class="p">,</span>
+    <span class="n">min_exptime_frac</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="n">WFC3_IR_MIN_EXPTIME_FRAC</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">list</span><span class="p">[</span><span class="n">Path</span><span class="p">],</span> <span class="nb">list</span><span class="p">[</span><span class="nb">tuple</span><span class="p">[</span><span class="n">Path</span><span class="p">,</span> <span class="nb">str</span><span class="p">]]]:</span>
+<span class="w">    </span><span class="sd">"""</span>
+<span class="sd">    Drop malformed / tiny-EXPTIME WFC3/IR flt frames from *paths*.</span>
+
+<span class="sd">    Returns ``(kept, dropped)`` where *dropped* is ``(path, reason)`` pairs.</span>
+<span class="sd">    Non-IR frames are always kept. Relative EXPTIME uses the median among</span>
+<span class="sd">    IR candidates in *paths* (when at least two have readable EXPTIME).</span>
+<span class="sd">    """</span>
+    <span class="n">resolved</span> <span class="o">=</span> <span class="p">[</span><span class="n">path_of</span><span class="p">(</span><span class="n">p</span><span class="p">)</span> <span class="k">for</span> <span class="n">p</span> <span class="ow">in</span> <span class="n">paths</span><span class="p">]</span>
+    <span class="n">ir_paths</span> <span class="o">=</span> <span class="p">[</span><span class="n">p</span> <span class="k">for</span> <span class="n">p</span> <span class="ow">in</span> <span class="n">resolved</span> <span class="k">if</span> <span class="n">_looks_like_wfc3_ir_flt</span><span class="p">(</span><span class="n">p</span><span class="p">)]</span>
+    <span class="n">median_exptime</span><span class="p">:</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
+    <span class="k">if</span> <span class="nb">len</span><span class="p">(</span><span class="n">ir_paths</span><span class="p">)</span> <span class="o">&gt;=</span> <span class="mi">2</span><span class="p">:</span>
+        <span class="n">exps</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">float</span><span class="p">]</span> <span class="o">=</span> <span class="p">[]</span>
+        <span class="k">for</span> <span class="n">p</span> <span class="ow">in</span> <span class="n">ir_paths</span><span class="p">:</span>
+            <span class="k">try</span><span class="p">:</span>
+                <span class="k">with</span> <span class="n">as_datamodel</span><span class="p">(</span><span class="n">p</span><span class="p">)</span><span class="o">.</span><span class="n">open</span><span class="p">(</span><span class="n">memmap</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span> <span class="k">as</span> <span class="n">hdul</span><span class="p">:</span>
+                    <span class="n">et</span> <span class="o">=</span> <span class="n">hdul</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">header</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'EXPTIME'</span><span class="p">)</span>
+                    <span class="k">if</span> <span class="n">et</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="nb">float</span><span class="p">(</span><span class="n">et</span><span class="p">)</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">:</span>
+                        <span class="n">exps</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="nb">float</span><span class="p">(</span><span class="n">et</span><span class="p">))</span>
+            <span class="k">except</span> <span class="ne">Exception</span><span class="p">:</span>
+                <span class="k">continue</span>
+        <span class="k">if</span> <span class="n">exps</span><span class="p">:</span>
+            <span class="n">exps</span><span class="o">.</span><span class="n">sort</span><span class="p">()</span>
+            <span class="n">median_exptime</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">exps</span><span class="p">[</span><span class="nb">len</span><span class="p">(</span><span class="n">exps</span><span class="p">)</span> <span class="o">//</span> <span class="mi">2</span><span class="p">])</span>
+    <span class="n">kept</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="n">Path</span><span class="p">]</span> <span class="o">=</span> <span class="p">[]</span>
+    <span class="n">dropped</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">tuple</span><span class="p">[</span><span class="n">Path</span><span class="p">,</span> <span class="nb">str</span><span class="p">]]</span> <span class="o">=</span> <span class="p">[]</span>
+    <span class="k">for</span> <span class="n">p</span> <span class="ow">in</span> <span class="n">resolved</span><span class="p">:</span>
+        <span class="n">reason</span> <span class="o">=</span> <span class="n">wfc3_ir_unusable_reason</span><span class="p">(</span>
+            <span class="n">p</span><span class="p">,</span>
+            <span class="n">min_nextend</span><span class="o">=</span><span class="n">min_nextend</span><span class="p">,</span>
+            <span class="n">min_exptime</span><span class="o">=</span><span class="n">min_exptime</span><span class="p">,</span>
+            <span class="n">filter_median_exptime</span><span class="o">=</span><span class="n">median_exptime</span><span class="p">,</span>
+            <span class="n">min_exptime_frac</span><span class="o">=</span><span class="n">min_exptime_frac</span><span class="p">,</span>
+        <span class="p">)</span>
+        <span class="k">if</span> <span class="n">reason</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">kept</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">p</span><span class="p">)</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">dropped</span><span class="o">.</span><span class="n">append</span><span class="p">((</span><span class="n">p</span><span class="p">,</span> <span class="n">reason</span><span class="p">))</span>
+            <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span>
+                <span class="s1">'Rejecting unusable WFC3/IR frame </span><span class="si">%s</span><span class="s1"> (</span><span class="si">%s</span><span class="s1">)'</span><span class="p">,</span>
+                <span class="n">p</span><span class="o">.</span><span class="n">name</span><span class="p">,</span>
+                <span class="n">reason</span><span class="p">,</span>
+            <span class="p">)</span>
+    <span class="k">return</span> <span class="n">kept</span><span class="p">,</span> <span class="n">dropped</span></div>
+
+
+
+<div class="viewcode-block" id="log_rejected_hst_frames">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.log_rejected_hst_frames">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">log_rejected_hst_frames</span><span class="p">(</span>
+    <span class="n">rejected</span><span class="p">:</span> <span class="n">Sequence</span><span class="p">[</span><span class="n">PathLike</span><span class="p">],</span>
+    <span class="o">*</span><span class="p">,</span>
+    <span class="n">stage</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Log each rejected path with EXPFLAG / residual keywords when present."""</span>
+    <span class="n">log_rejected_frames</span><span class="p">(</span><span class="n">rejected</span><span class="p">,</span> <span class="n">stage</span><span class="o">=</span><span class="n">stage</span><span class="p">)</span></div>
+
+
+
+<div class="viewcode-block" id="prune_bad_hst_expflag">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.prune_bad_hst_expflag">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">prune_bad_hst_expflag</span><span class="p">(</span>
+    <span class="n">root</span><span class="p">:</span> <span class="n">PathLike</span><span class="p">,</span>
+    <span class="o">*</span><span class="p">,</span>
+    <span class="n">remove</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
+    <span class="n">patterns</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="s1">'*_flc.fits'</span><span class="p">,</span>
+        <span class="s1">'*_flt.fits'</span><span class="p">,</span>
+        <span class="s1">'*_c0m.fits'</span><span class="p">,</span>
+        <span class="s1">'*_jhat.fits'</span><span class="p">,</span>
+    <span class="p">),</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""</span>
+<span class="sd">    Scan *root* for HST science products with bad ``EXPFLAG``.</span>
+
+<span class="sd">    When *remove* is True, unlink matching files (and dangling symlinks).</span>
+<span class="sd">    Returns the rejected path strings.</span>
+<span class="sd">    """</span>
+    <span class="n">root_path</span> <span class="o">=</span> <span class="n">Path</span><span class="p">(</span><span class="n">root</span><span class="p">)</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">root_path</span><span class="o">.</span><span class="n">is_dir</span><span class="p">():</span>
+        <span class="k">return</span> <span class="p">[]</span>
+    <span class="n">rejected</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="p">[]</span>
+    <span class="n">seen</span><span class="p">:</span> <span class="nb">set</span><span class="p">[</span><span class="n">Path</span><span class="p">]</span> <span class="o">=</span> <span class="nb">set</span><span class="p">()</span>
+    <span class="k">for</span> <span class="n">pat</span> <span class="ow">in</span> <span class="n">patterns</span><span class="p">:</span>
+        <span class="k">for</span> <span class="n">path</span> <span class="ow">in</span> <span class="n">root_path</span><span class="o">.</span><span class="n">rglob</span><span class="p">(</span><span class="n">pat</span><span class="p">):</span>
+            <span class="n">key</span> <span class="o">=</span> <span class="n">path</span><span class="o">.</span><span class="n">resolve</span><span class="p">()</span> <span class="k">if</span> <span class="n">path</span><span class="o">.</span><span class="n">exists</span><span class="p">()</span> <span class="k">else</span> <span class="n">path</span>
+            <span class="k">if</span> <span class="n">key</span> <span class="ow">in</span> <span class="n">seen</span><span class="p">:</span>
+                <span class="k">continue</span>
+            <span class="n">seen</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="n">key</span><span class="p">)</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="n">is_hst_science_path</span><span class="p">(</span><span class="n">path</span><span class="p">):</span>
+                <span class="k">continue</span>
+            <span class="k">if</span> <span class="n">is_good_hst_expflag</span><span class="p">(</span><span class="n">path</span><span class="p">,</span> <span class="n">missing_ok</span><span class="o">=</span><span class="kc">True</span><span class="p">):</span>
+                <span class="k">continue</span>
+            <span class="n">rejected</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="nb">str</span><span class="p">(</span><span class="n">path</span><span class="p">))</span>
+            <span class="n">log_rejected_hst_frames</span><span class="p">([</span><span class="n">path</span><span class="p">],</span> <span class="n">stage</span><span class="o">=</span><span class="s1">'prune'</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">remove</span><span class="p">:</span>
+                <span class="k">try</span><span class="p">:</span>
+                    <span class="n">path</span><span class="o">.</span><span class="n">unlink</span><span class="p">()</span>
+                <span class="k">except</span> <span class="ne">OSError</span> <span class="k">as</span> <span class="n">exc</span><span class="p">:</span>
+                    <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="s1">'could not remove </span><span class="si">%s</span><span class="s1">: </span><span class="si">%s</span><span class="s1">'</span><span class="p">,</span> <span class="n">path</span><span class="p">,</span> <span class="n">exc</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">rejected</span></div>
+
+</pre></div>
+
+           </div>
+          </div>
+          <footer>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2025-2026, C. D. Kilpatrick &amp; A. Suresh.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

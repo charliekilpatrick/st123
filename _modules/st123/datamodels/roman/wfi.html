@@ -1,0 +1,251 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../../../../">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>st123.datamodels.roman.wfi &mdash; st123 0.1.1.dev42+gc4e9bcfa1</title>
+      <link rel="stylesheet" type="text/css" href="../../../../_static/pygments.css?v=03e43079" />
+      <link rel="stylesheet" type="text/css" href="../../../../_static/css/theme.css?v=9edc463e" />
+      <link rel="stylesheet" href="../../../../_static/st123-docs.css" type="text/css" />
+
+  
+      <script src="../../../../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../../../../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../../../../_static/documentation_options.js?v=d4622c9e"></script>
+      <script src="../../../../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../../../../_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="../../../../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../../../../genindex.html" />
+    <link rel="search" title="Search" href="../../../../search.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../../../../index.html" class="icon icon-home">
+            st123
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../../../../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <p class="caption" role="heading"><span class="caption-text">Contents</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../../../../installation.html">Installation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../../user_guide.html">User guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../../changelog.html">Changelog</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../../api.html">API</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../../../../index.html">st123</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../../../../index.html" class="icon icon-home" aria-label="Home"></a></li>
+          <li class="breadcrumb-item"><a href="../../../index.html">Module code</a></li>
+          <li class="breadcrumb-item"><a href="../../datamodels.html">st123.datamodels</a></li>
+      <li class="breadcrumb-item active">st123.datamodels.roman.wfi</li>
+      <li class="wy-breadcrumbs-aside">
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <h1>Source code for st123.datamodels.roman.wfi</h1><div class="highlight"><pre>
+<span></span><span class="sd">"""Roman WFI science-product datamodel."""</span>
+
+<span class="kn">from</span><span class="w"> </span><span class="nn">__future__</span><span class="w"> </span><span class="kn">import</span> <span class="n">annotations</span>
+
+<span class="kn">import</span><span class="w"> </span><span class="nn">re</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">pathlib</span><span class="w"> </span><span class="kn">import</span> <span class="n">Path</span>
+
+<span class="kn">from</span><span class="w"> </span><span class="nn">st123.datamodels.roman.roman</span><span class="w"> </span><span class="kn">import</span> <span class="n">RomanDataModel</span>
+
+<span class="n">__all__</span> <span class="o">=</span> <span class="p">[</span><span class="s1">'RomanWFIDataModel'</span><span class="p">]</span>
+
+<span class="n">_FILENAME_FILTER</span> <span class="o">=</span> <span class="n">re</span><span class="o">.</span><span class="n">compile</span><span class="p">(</span><span class="sa">r</span><span class="s1">'_(f\d</span><span class="si">{3}</span><span class="s1">|g150|p127)_'</span><span class="p">,</span> <span class="n">re</span><span class="o">.</span><span class="n">IGNORECASE</span><span class="p">)</span>
+
+
+<div class="viewcode-block" id="RomanWFIDataModel">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.RomanWFIDataModel">[docs]</a>
+<span class="k">class</span><span class="w"> </span><span class="nc">RomanWFIDataModel</span><span class="p">(</span><span class="n">RomanDataModel</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""</span>
+<span class="sd">    Roman Wide Field Instrument (WFI) calibrated detector image.</span>
+
+<span class="sd">    18 H4RG-10 SCAs (``WFI01``-``WFI18``), 0.11 arcsec/pix, ~0.281 deg2</span>
+<span class="sd">    active FOV. Imaging filters F062..F213 plus the ultrawide F146.</span>
+<span class="sd">    Element-wheel spectroscopy (G150 grism, P127 prism) is listed for</span>
+<span class="sd">    identity only -- mosaic / DOLPHOT use imaging filters.</span>
+
+<span class="sd">    L2 filenames look like</span>
+<span class="sd">    ``r0012301008002013005_0005_wfi06_f184_cal.asdf``. Metadata lives</span>
+<span class="sd">    under ``meta.instrument.optical_element`` / ``detector`` in</span>
+<span class="sd">    ``roman_datamodels``, not FITS ``FILTER`` / ``INSTRUME`` cards.</span>
+<span class="sd">    """</span>
+
+    <span class="n">instrument</span> <span class="o">=</span> <span class="s1">'WFI'</span>
+    <span class="n">FILTERS</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="s1">'F062'</span><span class="p">,</span> <span class="s1">'F087'</span><span class="p">,</span> <span class="s1">'F106'</span><span class="p">,</span> <span class="s1">'F129'</span><span class="p">,</span> <span class="s1">'F146'</span><span class="p">,</span> <span class="s1">'F158'</span><span class="p">,</span> <span class="s1">'F184'</span><span class="p">,</span> <span class="s1">'F213'</span><span class="p">,</span>
+    <span class="p">)</span>
+    <span class="n">FILTER_HEADER_KEYS</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span><span class="s1">'FILTER'</span><span class="p">,)</span>
+    <span class="n">MOSAIC_FILTERS</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="s1">'F062'</span><span class="p">,</span> <span class="s1">'F087'</span><span class="p">,</span> <span class="s1">'F106'</span><span class="p">,</span> <span class="s1">'F129'</span><span class="p">,</span> <span class="s1">'F146'</span><span class="p">,</span> <span class="s1">'F158'</span><span class="p">,</span> <span class="s1">'F184'</span><span class="p">,</span> <span class="s1">'F213'</span><span class="p">,</span>
+    <span class="p">)</span>
+    <span class="c1"># NASA GSFC WFI Technical: element center wavelength (microns).</span>
+    <span class="n">FILTER_WAVELENGTH_UM</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">float</span><span class="p">]</span> <span class="o">=</span> <span class="p">{</span>
+        <span class="s1">'F062'</span><span class="p">:</span> <span class="mf">0.620</span><span class="p">,</span>
+        <span class="s1">'F087'</span><span class="p">:</span> <span class="mf">0.869</span><span class="p">,</span>
+        <span class="s1">'F106'</span><span class="p">:</span> <span class="mf">1.060</span><span class="p">,</span>
+        <span class="s1">'F129'</span><span class="p">:</span> <span class="mf">1.293</span><span class="p">,</span>
+        <span class="s1">'F146'</span><span class="p">:</span> <span class="mf">1.464</span><span class="p">,</span>
+        <span class="s1">'F158'</span><span class="p">:</span> <span class="mf">1.577</span><span class="p">,</span>
+        <span class="s1">'F184'</span><span class="p">:</span> <span class="mf">1.842</span><span class="p">,</span>
+        <span class="s1">'F213'</span><span class="p">:</span> <span class="mf">2.125</span><span class="p">,</span>
+    <span class="p">}</span>
+    <span class="n">SPECTROSCOPIC_ELEMENTS</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span><span class="s1">'G150'</span><span class="p">,</span> <span class="s1">'P127'</span><span class="p">,</span> <span class="s1">'GRISM'</span><span class="p">,</span> <span class="s1">'PRISM'</span><span class="p">)</span>
+    <span class="n">PIXEL_SCALE_ARCSEC</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">0.11</span>
+    <span class="n">DETECTOR_COUNT</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">18</span>
+    <span class="n">DETECTOR_SHAPE</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span><span class="mi">4096</span><span class="p">,</span> <span class="mi">4096</span><span class="p">)</span>
+    <span class="n">FIELD_OF_VIEW_DEG2</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">0.281</span>
+    <span class="n">science_suffixes</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span><span class="s1">'_cal.asdf'</span><span class="p">,</span> <span class="s1">'_i2d.asdf'</span><span class="p">)</span>
+
+<div class="viewcode-block" id="RomanWFIDataModel.matches">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.RomanWFIDataModel.matches">[docs]</a>
+    <span class="nd">@classmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">matches</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">value</span><span class="p">:</span> <span class="nb">object</span> <span class="o">|</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+        <span class="k">if</span> <span class="n">value</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">return</span> <span class="kc">False</span>
+        <span class="n">text</span> <span class="o">=</span> <span class="nb">str</span><span class="p">(</span><span class="n">value</span><span class="p">)</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">text</span><span class="p">:</span>
+            <span class="k">return</span> <span class="kc">False</span>
+        <span class="n">upper</span> <span class="o">=</span> <span class="n">text</span><span class="o">.</span><span class="n">upper</span><span class="p">()</span>
+        <span class="k">if</span> <span class="s1">'ROMAN'</span> <span class="ow">in</span> <span class="n">upper</span> <span class="ow">or</span> <span class="n">upper</span> <span class="o">==</span> <span class="s1">'RST'</span><span class="p">:</span>
+            <span class="k">return</span> <span class="kc">True</span>
+        <span class="k">if</span> <span class="n">upper</span> <span class="o">==</span> <span class="s1">'WFI'</span> <span class="ow">or</span> <span class="s1">'/WFI/'</span> <span class="ow">in</span> <span class="n">upper</span> <span class="ow">or</span> <span class="s1">'_WFI'</span> <span class="ow">in</span> <span class="n">upper</span><span class="p">:</span>
+            <span class="k">return</span> <span class="kc">True</span>
+        <span class="n">name</span> <span class="o">=</span> <span class="n">Path</span><span class="p">(</span><span class="n">text</span><span class="p">)</span><span class="o">.</span><span class="n">name</span><span class="o">.</span><span class="n">upper</span><span class="p">()</span>
+        <span class="k">if</span> <span class="n">name</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s1">'WFI'</span><span class="p">)</span> <span class="ow">and</span> <span class="p">(</span><span class="nb">len</span><span class="p">(</span><span class="n">name</span><span class="p">)</span> <span class="o">==</span> <span class="mi">3</span> <span class="ow">or</span> <span class="n">name</span><span class="p">[</span><span class="mi">3</span><span class="p">:</span><span class="mi">5</span><span class="p">]</span><span class="o">.</span><span class="n">isdigit</span><span class="p">()):</span>
+            <span class="k">return</span> <span class="kc">True</span>
+        <span class="k">if</span> <span class="n">name</span><span class="o">.</span><span class="n">endswith</span><span class="p">(</span><span class="s1">'.ASDF'</span><span class="p">)</span> <span class="ow">and</span> <span class="n">name</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s1">'R'</span><span class="p">):</span>
+            <span class="k">return</span> <span class="kc">True</span>
+        <span class="k">return</span> <span class="kc">False</span></div>
+
+
+<div class="viewcode-block" id="RomanWFIDataModel.detector_ids">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.RomanWFIDataModel.detector_ids">[docs]</a>
+    <span class="nd">@classmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">detector_ids</span><span class="p">(</span><span class="bp">cls</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]:</span>
+<span class="w">        </span><span class="sd">"""SCA ids ``WFI01`` .. ``WFI18``."""</span>
+        <span class="k">return</span> <span class="nb">tuple</span><span class="p">(</span><span class="sa">f</span><span class="s1">'WFI</span><span class="si">{</span><span class="n">i</span><span class="si">:</span><span class="s1">02d</span><span class="si">}</span><span class="s1">'</span> <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">19</span><span class="p">))</span></div>
+
+
+<div class="viewcode-block" id="RomanWFIDataModel.filter_from_filename">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.RomanWFIDataModel.filter_from_filename">[docs]</a>
+    <span class="nd">@classmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">filter_from_filename</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="n">Path</span> <span class="o">|</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Parse ``_f184_`` / ``_g150_`` from a Roman L2 basename."""</span>
+        <span class="n">match</span> <span class="o">=</span> <span class="n">_FILENAME_FILTER</span><span class="o">.</span><span class="n">search</span><span class="p">(</span><span class="n">Path</span><span class="p">(</span><span class="n">path</span><span class="p">)</span><span class="o">.</span><span class="n">name</span><span class="p">)</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">match</span><span class="p">:</span>
+            <span class="k">return</span> <span class="kc">None</span>
+        <span class="k">return</span> <span class="n">match</span><span class="o">.</span><span class="n">group</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">upper</span><span class="p">()</span></div>
+
+
+    <span class="nd">@property</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">image_kind</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+        <span class="k">return</span> <span class="s1">'wfi'</span>
+
+    <span class="nd">@property</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">module_name</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+        <span class="n">chip</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">filename_chip</span>
+        <span class="k">if</span> <span class="n">chip</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">chip</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span>
+        <span class="n">det</span> <span class="o">=</span> <span class="nb">str</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">detector</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">keyword</span><span class="p">(</span><span class="s1">'DETECTOR'</span><span class="p">)</span> <span class="ow">or</span> <span class="s1">''</span><span class="p">)</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span>
+        <span class="k">if</span> <span class="n">det</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">det</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span>
+        <span class="k">return</span> <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="n">module_name</span>
+
+    <span class="nd">@property</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">filter_name</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+        <span class="n">from_name</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">filter_from_filename</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">path</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">from_name</span> <span class="ow">and</span> <span class="n">from_name</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">FILTERS</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">from_name</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span>
+        <span class="k">try</span><span class="p">:</span>
+            <span class="k">return</span> <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="n">filter_name</span>
+        <span class="k">except</span> <span class="ne">Exception</span><span class="p">:</span>
+            <span class="k">if</span> <span class="n">from_name</span><span class="p">:</span>
+                <span class="k">return</span> <span class="n">from_name</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span>
+            <span class="k">raise</span>
+
+<div class="viewcode-block" id="RomanWFIDataModel.is_imaging">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.RomanWFIDataModel.is_imaging">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">is_imaging</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""False for grism / prism element-wheel positions."""</span>
+        <span class="k">try</span><span class="p">:</span>
+            <span class="n">name</span> <span class="o">=</span> <span class="nb">str</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">filter_name</span> <span class="ow">or</span> <span class="s1">''</span><span class="p">)</span><span class="o">.</span><span class="n">upper</span><span class="p">()</span>
+        <span class="k">except</span> <span class="ne">Exception</span><span class="p">:</span>
+            <span class="n">name</span> <span class="o">=</span> <span class="s1">''</span>
+        <span class="k">if</span> <span class="n">name</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">SPECTROSCOPIC_ELEMENTS</span><span class="p">:</span>
+            <span class="k">return</span> <span class="kc">False</span>
+        <span class="n">token</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">filter_from_filename</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">path</span><span class="p">)</span> <span class="ow">or</span> <span class="s1">''</span>
+        <span class="k">return</span> <span class="n">token</span> <span class="ow">not</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">SPECTROSCOPIC_ELEMENTS</span></div>
+
+
+<div class="viewcode-block" id="RomanWFIDataModel.is_full_frame">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.RomanWFIDataModel.is_full_frame">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">is_full_frame</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""L2 WFI files are one full SCA (no imaging subarrays)."""</span>
+        <span class="k">return</span> <span class="kc">True</span></div>
+</div>
+
+</pre></div>
+
+           </div>
+          </div>
+          <footer>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2025-2026, C. D. Kilpatrick &amp; A. Suresh.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

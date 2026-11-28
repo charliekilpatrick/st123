@@ -1,0 +1,244 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../../">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>st123.datamodels &mdash; st123 0.1.1.dev42+gc4e9bcfa1</title>
+      <link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=03e43079" />
+      <link rel="stylesheet" type="text/css" href="../../_static/css/theme.css?v=9edc463e" />
+      <link rel="stylesheet" href="../../_static/st123-docs.css" type="text/css" />
+
+  
+      <script src="../../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../../_static/documentation_options.js?v=d4622c9e"></script>
+      <script src="../../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../../_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="../../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../../genindex.html" />
+    <link rel="search" title="Search" href="../../search.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../../index.html" class="icon icon-home">
+            st123
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <p class="caption" role="heading"><span class="caption-text">Contents</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../../installation.html">Installation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../user_guide.html">User guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../changelog.html">Changelog</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../api.html">API</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../../index.html">st123</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../../index.html" class="icon icon-home" aria-label="Home"></a></li>
+          <li class="breadcrumb-item"><a href="../index.html">Module code</a></li>
+      <li class="breadcrumb-item active">st123.datamodels</li>
+      <li class="wy-breadcrumbs-aside">
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <h1>Source code for st123.datamodels</h1><div class="highlight"><pre>
+<span></span><span class="sd">"""</span>
+<span class="sd">On-disk science-product datamodels for st123.</span>
+
+<span class="sd">:class:`InstrumentDataModel` is the common FITS-path handle. Telescope</span>
+<span class="sd">subclasses (:class:`JWSTDataModel`, :class:`HSTDataModel`,</span>
+<span class="sd">:class:`EuclidDataModel`, :class:`RomanDataModel`) own shared sanitize</span>
+<span class="sd">and quality behavior. Instrument classes (NIRCam, MIRI, WFPC2, ACS/WFC,</span>
+<span class="sd">ACS/HRC, WFC3/UVIS, WFC3/IR, Euclid VIS / NIR, Roman WFI) only override</span>
+<span class="sd">identity and instrument-specific cues.</span>
+
+<span class="sd">Use :func:`open_datamodel` / :func:`as_datamodel` to construct the most</span>
+<span class="sd">specific class for a file. Instrument, filter, header keywords, WCS /</span>
+<span class="sd">geometric distortion, and quality gates are methods on that handle::</span>
+
+<span class="sd">    from st123.datamodels import as_datamodel</span>
+<span class="sd">    frame = as_datamodel('jwst_nircam_cal.fits')</span>
+<span class="sd">    frame.filter_name</span>
+<span class="sd">    frame.wavelength_um</span>
+<span class="sd">    frame.keyword('INSTRUME')</span>
+<span class="sd">    with frame.open() as hdul:  # sanitizes, then yields the FITS handle</span>
+<span class="sd">        ...</span>
+<span class="sd">    frame.sci_wcs()</span>
+<span class="sd">    frame.distortion_keywords()</span>
+
+<span class="sd">WFPC2 ``c0m`` science and ``c1m`` DQ are one :class:`WFPC2DataModel`</span>
+<span class="sd">(opening either file yields the pair).</span>
+<span class="sd">"""</span>
+
+<span class="kn">from</span><span class="w"> </span><span class="nn">__future__</span><span class="w"> </span><span class="kn">import</span> <span class="n">annotations</span>
+
+<span class="kn">from</span><span class="w"> </span><span class="nn">st123.datamodels.euclid</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
+    <span class="n">EuclidDataModel</span><span class="p">,</span>
+    <span class="n">EuclidNIRDataModel</span><span class="p">,</span>
+    <span class="n">EuclidVISDataModel</span><span class="p">,</span>
+<span class="p">)</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">st123.datamodels.hst</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
+    <span class="n">ACSDataModel</span><span class="p">,</span>
+    <span class="n">ACSHRCDataModel</span><span class="p">,</span>
+    <span class="n">ACSWFCDataModel</span><span class="p">,</span>
+    <span class="n">HSTDataModel</span><span class="p">,</span>
+    <span class="n">WFC3IRDataModel</span><span class="p">,</span>
+    <span class="n">WFC3UVISDataModel</span><span class="p">,</span>
+    <span class="n">WFPC2DataModel</span><span class="p">,</span>
+    <span class="n">filter_good_hst_frames</span><span class="p">,</span>
+    <span class="n">filter_hst_imaging_for_stage</span><span class="p">,</span>
+    <span class="n">infer_hst_instrument_from_name</span><span class="p">,</span>
+    <span class="n">is_good_hst_alignment</span><span class="p">,</span>
+    <span class="n">is_good_hst_expflag</span><span class="p">,</span>
+    <span class="n">is_hst_science_path</span><span class="p">,</span>
+    <span class="n">is_rejected_coadd</span><span class="p">,</span>
+    <span class="n">is_usable_hst_coadd</span><span class="p">,</span>
+    <span class="n">log_rejected_hst_frames</span><span class="p">,</span>
+    <span class="n">pick_best_hst_coadd</span><span class="p">,</span>
+    <span class="n">prune_bad_hst_expflag</span><span class="p">,</span>
+    <span class="n">rank_hst_coadd</span><span class="p">,</span>
+    <span class="n">read_expflag</span><span class="p">,</span>
+    <span class="n">restore_hst_identity_cards</span><span class="p">,</span>
+    <span class="n">restore_hst_lookup_tables</span><span class="p">,</span>
+<span class="p">)</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">st123.datamodels.detection_cache</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
+    <span class="n">ensure_pixel_detections</span><span class="p">,</span>
+    <span class="n">has_pixel_detections</span><span class="p">,</span>
+    <span class="n">skycoord_from_cache</span><span class="p">,</span>
+    <span class="n">warm_detection_caches</span><span class="p">,</span>
+<span class="p">)</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">st123.datamodels.instrument</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
+    <span class="n">DataModelLike</span><span class="p">,</span>
+    <span class="n">InstrumentDataModel</span><span class="p">,</span>
+    <span class="n">as_datamodel</span><span class="p">,</span>
+    <span class="n">as_datamodels</span><span class="p">,</span>
+    <span class="n">classify_image_kind</span><span class="p">,</span>
+    <span class="n">filter_paths_for_stage</span><span class="p">,</span>
+    <span class="n">materialize_fits_wcs_keywords</span><span class="p">,</span>
+    <span class="n">open_datamodel</span><span class="p">,</span>
+    <span class="n">path_of</span><span class="p">,</span>
+<span class="p">)</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">st123.datamodels.jwst</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
+    <span class="n">JWSTDataModel</span><span class="p">,</span>
+    <span class="n">MIRIDataModel</span><span class="p">,</span>
+    <span class="n">NIRCamDataModel</span><span class="p">,</span>
+    <span class="n">sanitize_jwst_l2</span><span class="p">,</span>
+<span class="p">)</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">st123.datamodels.roman</span><span class="w"> </span><span class="kn">import</span> <span class="n">RomanDataModel</span><span class="p">,</span> <span class="n">RomanWFIDataModel</span>
+
+<span class="n">__all__</span> <span class="o">=</span> <span class="p">[</span>
+    <span class="s1">'ACSDataModel'</span><span class="p">,</span>
+    <span class="s1">'ACSHRCDataModel'</span><span class="p">,</span>
+    <span class="s1">'ACSWFCDataModel'</span><span class="p">,</span>
+    <span class="s1">'EuclidDataModel'</span><span class="p">,</span>
+    <span class="s1">'EuclidNIRDataModel'</span><span class="p">,</span>
+    <span class="s1">'EuclidVISDataModel'</span><span class="p">,</span>
+    <span class="s1">'HSTDataModel'</span><span class="p">,</span>
+    <span class="s1">'InstrumentDataModel'</span><span class="p">,</span>
+    <span class="s1">'JWSTDataModel'</span><span class="p">,</span>
+    <span class="s1">'MIRIDataModel'</span><span class="p">,</span>
+    <span class="s1">'NIRCamDataModel'</span><span class="p">,</span>
+    <span class="s1">'RomanDataModel'</span><span class="p">,</span>
+    <span class="s1">'RomanWFIDataModel'</span><span class="p">,</span>
+    <span class="s1">'WFC3IRDataModel'</span><span class="p">,</span>
+    <span class="s1">'WFC3UVISDataModel'</span><span class="p">,</span>
+    <span class="s1">'WFPC2DataModel'</span><span class="p">,</span>
+    <span class="s1">'DataModelLike'</span><span class="p">,</span>
+    <span class="s1">'as_datamodel'</span><span class="p">,</span>
+    <span class="s1">'as_datamodels'</span><span class="p">,</span>
+    <span class="s1">'classify_image_kind'</span><span class="p">,</span>
+    <span class="s1">'ensure_pixel_detections'</span><span class="p">,</span>
+    <span class="s1">'filter_good_hst_frames'</span><span class="p">,</span>
+    <span class="s1">'filter_hst_imaging_for_stage'</span><span class="p">,</span>
+    <span class="s1">'filter_paths_for_stage'</span><span class="p">,</span>
+    <span class="s1">'has_pixel_detections'</span><span class="p">,</span>
+    <span class="s1">'infer_hst_instrument_from_name'</span><span class="p">,</span>
+    <span class="s1">'is_good_hst_alignment'</span><span class="p">,</span>
+    <span class="s1">'is_good_hst_expflag'</span><span class="p">,</span>
+    <span class="s1">'is_hst_science_path'</span><span class="p">,</span>
+    <span class="s1">'is_rejected_coadd'</span><span class="p">,</span>
+    <span class="s1">'is_usable_hst_coadd'</span><span class="p">,</span>
+    <span class="s1">'log_rejected_hst_frames'</span><span class="p">,</span>
+    <span class="s1">'materialize_fits_wcs_keywords'</span><span class="p">,</span>
+    <span class="s1">'open_datamodel'</span><span class="p">,</span>
+    <span class="s1">'path_of'</span><span class="p">,</span>
+    <span class="s1">'pick_best_hst_coadd'</span><span class="p">,</span>
+    <span class="s1">'rank_hst_coadd'</span><span class="p">,</span>
+    <span class="s1">'restore_hst_identity_cards'</span><span class="p">,</span>
+    <span class="s1">'restore_hst_lookup_tables'</span><span class="p">,</span>
+    <span class="s1">'prune_bad_hst_expflag'</span><span class="p">,</span>
+    <span class="s1">'read_expflag'</span><span class="p">,</span>
+    <span class="s1">'sanitize_jwst_l2'</span><span class="p">,</span>
+    <span class="s1">'sanitize_science_fits'</span><span class="p">,</span>
+    <span class="s1">'skycoord_from_cache'</span><span class="p">,</span>
+    <span class="s1">'warm_detection_caches'</span><span class="p">,</span>
+<span class="p">]</span>
+
+
+<div class="viewcode-block" id="sanitize_science_fits">
+<a class="viewcode-back" href="../../api.html#st123.datamodels.sanitize_science_fits">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">sanitize_science_fits</span><span class="p">(</span><span class="n">image</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">materialize_headers</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""Dispatch sanitization by telescope via :func:`as_datamodel`."""</span>
+    <span class="k">return</span> <span class="n">as_datamodel</span><span class="p">(</span><span class="n">image</span><span class="p">)</span><span class="o">.</span><span class="n">sanitize</span><span class="p">(</span><span class="n">materialize_headers</span><span class="o">=</span><span class="n">materialize_headers</span><span class="p">)</span></div>
+
+</pre></div>
+
+           </div>
+          </div>
+          <footer>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2025-2026, C. D. Kilpatrick &amp; A. Suresh.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

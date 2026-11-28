@@ -1,0 +1,453 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../../../../">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>st123.datamodels.jwst.jwst &mdash; st123 0.1.1.dev42+gc4e9bcfa1</title>
+      <link rel="stylesheet" type="text/css" href="../../../../_static/pygments.css?v=03e43079" />
+      <link rel="stylesheet" type="text/css" href="../../../../_static/css/theme.css?v=9edc463e" />
+      <link rel="stylesheet" href="../../../../_static/st123-docs.css" type="text/css" />
+
+  
+      <script src="../../../../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../../../../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../../../../_static/documentation_options.js?v=d4622c9e"></script>
+      <script src="../../../../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../../../../_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="../../../../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../../../../genindex.html" />
+    <link rel="search" title="Search" href="../../../../search.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../../../../index.html" class="icon icon-home">
+            st123
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../../../../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <p class="caption" role="heading"><span class="caption-text">Contents</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../../../../installation.html">Installation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../../user_guide.html">User guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../../changelog.html">Changelog</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../../api.html">API</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../../../../index.html">st123</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../../../../index.html" class="icon icon-home" aria-label="Home"></a></li>
+          <li class="breadcrumb-item"><a href="../../../index.html">Module code</a></li>
+          <li class="breadcrumb-item"><a href="../../datamodels.html">st123.datamodels</a></li>
+      <li class="breadcrumb-item active">st123.datamodels.jwst.jwst</li>
+      <li class="wy-breadcrumbs-aside">
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <h1>Source code for st123.datamodels.jwst.jwst</h1><div class="highlight"><pre>
+<span></span><span class="sd">"""JWST science-product datamodel (array sanitize + WCS cards)."""</span>
+
+<span class="kn">from</span><span class="w"> </span><span class="nn">__future__</span><span class="w"> </span><span class="kn">import</span> <span class="n">annotations</span>
+
+<span class="kn">from</span><span class="w"> </span><span class="nn">pathlib</span><span class="w"> </span><span class="kn">import</span> <span class="n">Path</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Any</span>
+
+<span class="kn">import</span><span class="w"> </span><span class="nn">numpy</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">np</span>
+
+<span class="kn">from</span><span class="w"> </span><span class="nn">st123.datamodels.instrument</span><span class="w"> </span><span class="kn">import</span> <span class="n">InstrumentDataModel</span><span class="p">,</span> <span class="n">PathLike</span>
+
+<span class="c1"># JWST DQ bit: do not use pixel in science.</span>
+<span class="n">_JWST_DO_NOT_USE</span> <span class="o">=</span> <span class="mi">1</span>
+
+<span class="n">__all__</span> <span class="o">=</span> <span class="p">[</span><span class="s1">'JWSTDataModel'</span><span class="p">,</span> <span class="s1">'sanitize_jwst_l2'</span><span class="p">]</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_sky_fill_value</span><span class="p">(</span><span class="n">sci</span><span class="p">:</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">,</span> <span class="n">good</span><span class="p">:</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">float</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Sigma-clipped median of illuminated finite SCI, else 0."""</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">np</span><span class="o">.</span><span class="n">any</span><span class="p">(</span><span class="n">good</span><span class="p">):</span>
+        <span class="k">return</span> <span class="mf">0.0</span>
+    <span class="k">try</span><span class="p">:</span>
+        <span class="kn">from</span><span class="w"> </span><span class="nn">astropy.stats</span><span class="w"> </span><span class="kn">import</span> <span class="n">sigma_clipped_stats</span>
+
+        <span class="n">_</span><span class="p">,</span> <span class="n">med</span><span class="p">,</span> <span class="n">_</span> <span class="o">=</span> <span class="n">sigma_clipped_stats</span><span class="p">(</span><span class="n">sci</span><span class="p">[</span><span class="n">good</span><span class="p">],</span> <span class="n">sigma</span><span class="o">=</span><span class="mf">3.0</span><span class="p">,</span> <span class="n">maxiters</span><span class="o">=</span><span class="mi">5</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">med</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">np</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">med</span><span class="p">):</span>
+            <span class="k">return</span> <span class="nb">float</span><span class="p">(</span><span class="n">med</span><span class="p">)</span>
+    <span class="k">except</span> <span class="ne">Exception</span><span class="p">:</span>
+        <span class="k">pass</span>
+    <span class="k">return</span> <span class="nb">float</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">nanmedian</span><span class="p">(</span><span class="n">sci</span><span class="p">[</span><span class="n">good</span><span class="p">]))</span>
+
+
+<div class="viewcode-block" id="JWSTDataModel">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.JWSTDataModel">[docs]</a>
+<span class="k">class</span><span class="w"> </span><span class="nc">JWSTDataModel</span><span class="p">(</span><span class="n">InstrumentDataModel</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""JWST L2/L3 product: finite SCI/ERR, DQ ``DO_NOT_USE``, WHT consistency."""</span>
+
+    <span class="n">telescope</span> <span class="o">=</span> <span class="s1">'JWST'</span>
+    <span class="n">dq_do_not_use</span> <span class="o">=</span> <span class="n">_JWST_DO_NOT_USE</span>
+    <span class="n">L3_EXTENSION</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s1">'i2d'</span>
+    <span class="n">INSTRUMENTS</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span><span class="s1">'NIRCAM'</span><span class="p">,</span> <span class="s1">'MIRI'</span><span class="p">)</span>
+    <span class="n">DOLPHOT_BASE_PARAMS</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="p">{</span>
+        <span class="s1">'FitSky'</span><span class="p">:</span> <span class="s1">'2'</span><span class="p">,</span>
+        <span class="s1">'SigPSF'</span><span class="p">:</span> <span class="s1">'5.0'</span><span class="p">,</span>
+        <span class="s1">'FlagMask'</span><span class="p">:</span> <span class="s1">'4'</span><span class="p">,</span>
+        <span class="s1">'SecondPass'</span><span class="p">:</span> <span class="s1">'5'</span><span class="p">,</span>
+        <span class="s1">'PSFPhotIt'</span><span class="p">:</span> <span class="s1">'2'</span><span class="p">,</span>
+        <span class="s1">'ApCor'</span><span class="p">:</span> <span class="s1">'1'</span><span class="p">,</span>
+        <span class="s1">'FSat'</span><span class="p">:</span> <span class="s1">'0.999'</span><span class="p">,</span>
+        <span class="s1">'NoiseMult'</span><span class="p">:</span> <span class="s1">'0.1'</span><span class="p">,</span>
+        <span class="s1">'RCombine'</span><span class="p">:</span> <span class="s1">'1.5'</span><span class="p">,</span>
+        <span class="s1">'CombineChi'</span><span class="p">:</span> <span class="s1">'0'</span><span class="p">,</span>
+        <span class="s1">'MaxIT'</span><span class="p">:</span> <span class="s1">'25'</span><span class="p">,</span>
+        <span class="s1">'InterpPSFlib'</span><span class="p">:</span> <span class="s1">'1'</span><span class="p">,</span>
+        <span class="s1">'SigFindMult'</span><span class="p">:</span> <span class="s1">'0.85'</span><span class="p">,</span>
+        <span class="s1">'PSFPhot'</span><span class="p">:</span> <span class="s1">'1'</span><span class="p">,</span>
+        <span class="s1">'Force1'</span><span class="p">:</span> <span class="s1">'0'</span><span class="p">,</span>
+        <span class="s1">'SkySig'</span><span class="p">:</span> <span class="s1">'2.25'</span><span class="p">,</span>
+        <span class="s1">'SkipSky'</span><span class="p">:</span> <span class="s1">'1'</span><span class="p">,</span>
+        <span class="s1">'UseWCS'</span><span class="p">:</span> <span class="s1">'2'</span><span class="p">,</span>
+        <span class="s1">'PSFres'</span><span class="p">:</span> <span class="s1">'1'</span><span class="p">,</span>
+        <span class="s1">'PosStep'</span><span class="p">:</span> <span class="s1">'0.25'</span><span class="p">,</span>
+        <span class="s1">'NIRCAMvega'</span><span class="p">:</span> <span class="s1">'0'</span><span class="p">,</span>
+        <span class="s1">'Align'</span><span class="p">:</span> <span class="s1">'4'</span><span class="p">,</span>
+        <span class="s1">'aligntol'</span><span class="p">:</span> <span class="s1">'0'</span><span class="p">,</span>
+        <span class="s1">'Rotate'</span><span class="p">:</span> <span class="s1">'1'</span><span class="p">,</span>
+    <span class="p">}</span>
+    <span class="n">JHAT_STRICT</span><span class="p">:</span> <span class="nb">dict</span> <span class="o">=</span> <span class="p">{</span>
+        <span class="s1">'telescope'</span><span class="p">:</span> <span class="s1">'jwst'</span><span class="p">,</span>
+        <span class="s1">'refcat_racol'</span><span class="p">:</span> <span class="s1">'ra'</span><span class="p">,</span>
+        <span class="s1">'refcat_deccol'</span><span class="p">:</span> <span class="s1">'dec'</span><span class="p">,</span>
+        <span class="s1">'refcat_magcol'</span><span class="p">:</span> <span class="s1">'mag'</span><span class="p">,</span>
+        <span class="s1">'refcat_magerrcol'</span><span class="p">:</span> <span class="s1">'dmag'</span><span class="p">,</span>
+        <span class="s1">'overwrite'</span><span class="p">:</span> <span class="kc">True</span><span class="p">,</span>
+        <span class="s1">'d2d_max'</span><span class="p">:</span> <span class="mf">0.5</span><span class="p">,</span>
+        <span class="s1">'showplots'</span><span class="p">:</span> <span class="mi">0</span><span class="p">,</span>
+        <span class="s1">'find_stars_threshold'</span><span class="p">:</span> <span class="mi">5</span><span class="p">,</span>
+        <span class="s1">'iterate_with_xyshifts'</span><span class="p">:</span> <span class="kc">True</span><span class="p">,</span>
+        <span class="s1">'histocut_order'</span><span class="p">:</span> <span class="s1">'dxdy'</span><span class="p">,</span>
+        <span class="s1">'sharpness_lim'</span><span class="p">:</span> <span class="p">(</span><span class="mf">0.3</span><span class="p">,</span> <span class="mf">0.95</span><span class="p">),</span>
+        <span class="s1">'roundness1_lim'</span><span class="p">:</span> <span class="p">(</span><span class="o">-</span><span class="mf">0.7</span><span class="p">,</span> <span class="mf">0.7</span><span class="p">),</span>
+        <span class="s1">'SNR_min'</span><span class="p">:</span> <span class="mi">5</span><span class="p">,</span>
+        <span class="s1">'dmag_max'</span><span class="p">:</span> <span class="mf">0.1</span><span class="p">,</span>
+        <span class="s1">'objmag_lim'</span><span class="p">:</span> <span class="p">(</span><span class="mi">15</span><span class="p">,</span> <span class="mi">25</span><span class="p">),</span>
+        <span class="s1">'slope_min'</span><span class="p">:</span> <span class="o">-</span><span class="mi">20</span> <span class="o">/</span> <span class="mi">2048</span><span class="p">,</span>
+        <span class="s1">'binsize_px'</span><span class="p">:</span> <span class="mf">1.0</span><span class="p">,</span>
+        <span class="s1">'savephottable'</span><span class="p">:</span> <span class="mi">0</span><span class="p">,</span>
+    <span class="p">}</span>
+    <span class="n">JHAT_RELAXED</span><span class="p">:</span> <span class="nb">dict</span> <span class="o">=</span> <span class="p">{</span>
+        <span class="s1">'telescope'</span><span class="p">:</span> <span class="s1">'jwst'</span><span class="p">,</span>
+        <span class="s1">'refcat_racol'</span><span class="p">:</span> <span class="s1">'ra'</span><span class="p">,</span>
+        <span class="s1">'refcat_deccol'</span><span class="p">:</span> <span class="s1">'dec'</span><span class="p">,</span>
+        <span class="s1">'refcat_magcol'</span><span class="p">:</span> <span class="s1">'mag'</span><span class="p">,</span>
+        <span class="s1">'refcat_magerrcol'</span><span class="p">:</span> <span class="s1">'dmag'</span><span class="p">,</span>
+        <span class="s1">'overwrite'</span><span class="p">:</span> <span class="kc">True</span><span class="p">,</span>
+        <span class="s1">'d2d_max'</span><span class="p">:</span> <span class="mf">2.0</span><span class="p">,</span>
+        <span class="s1">'showplots'</span><span class="p">:</span> <span class="mi">0</span><span class="p">,</span>
+        <span class="s1">'find_stars_threshold'</span><span class="p">:</span> <span class="mi">3</span><span class="p">,</span>
+        <span class="s1">'iterate_with_xyshifts'</span><span class="p">:</span> <span class="kc">False</span><span class="p">,</span>
+        <span class="s1">'histocut_order'</span><span class="p">:</span> <span class="s1">'dxdy'</span><span class="p">,</span>
+        <span class="s1">'sharpness_lim'</span><span class="p">:</span> <span class="p">(</span><span class="mf">0.3</span><span class="p">,</span> <span class="mf">0.95</span><span class="p">),</span>
+        <span class="s1">'roundness1_lim'</span><span class="p">:</span> <span class="p">(</span><span class="o">-</span><span class="mf">0.7</span><span class="p">,</span> <span class="mf">0.7</span><span class="p">),</span>
+        <span class="s1">'SNR_min'</span><span class="p">:</span> <span class="mi">3</span><span class="p">,</span>
+        <span class="s1">'dmag_max'</span><span class="p">:</span> <span class="mf">0.1</span><span class="p">,</span>
+        <span class="s1">'slope_min'</span><span class="p">:</span> <span class="o">-</span><span class="mi">20</span> <span class="o">/</span> <span class="mi">2048</span><span class="p">,</span>
+        <span class="s1">'binsize_px'</span><span class="p">:</span> <span class="mf">1.0</span><span class="p">,</span>
+        <span class="s1">'savephottable'</span><span class="p">:</span> <span class="mi">0</span><span class="p">,</span>
+    <span class="p">}</span>
+    <span class="n">JHAT_GAIA_STRICT</span><span class="p">:</span> <span class="nb">dict</span> <span class="o">=</span> <span class="p">{</span>
+        <span class="s1">'telescope'</span><span class="p">:</span> <span class="s1">'jwst'</span><span class="p">,</span>
+        <span class="s1">'overwrite'</span><span class="p">:</span> <span class="kc">True</span><span class="p">,</span>
+        <span class="s1">'d2d_max'</span><span class="p">:</span> <span class="mf">0.5</span><span class="p">,</span>
+        <span class="s1">'showplots'</span><span class="p">:</span> <span class="mi">0</span><span class="p">,</span>
+        <span class="s1">'find_stars_threshold'</span><span class="p">:</span> <span class="mi">5</span><span class="p">,</span>
+        <span class="s1">'iterate_with_xyshifts'</span><span class="p">:</span> <span class="kc">True</span><span class="p">,</span>
+        <span class="s1">'histocut_order'</span><span class="p">:</span> <span class="s1">'dxdy'</span><span class="p">,</span>
+        <span class="s1">'sharpness_lim'</span><span class="p">:</span> <span class="p">(</span><span class="mf">0.3</span><span class="p">,</span> <span class="mf">0.95</span><span class="p">),</span>
+        <span class="s1">'roundness1_lim'</span><span class="p">:</span> <span class="p">(</span><span class="o">-</span><span class="mf">0.7</span><span class="p">,</span> <span class="mf">0.7</span><span class="p">),</span>
+        <span class="s1">'SNR_min'</span><span class="p">:</span> <span class="mi">5</span><span class="p">,</span>
+        <span class="s1">'dmag_max'</span><span class="p">:</span> <span class="mf">0.1</span><span class="p">,</span>
+        <span class="s1">'objmag_lim'</span><span class="p">:</span> <span class="p">(</span><span class="mi">15</span><span class="p">,</span> <span class="mi">25</span><span class="p">),</span>
+        <span class="s1">'slope_min'</span><span class="p">:</span> <span class="o">-</span><span class="mi">20</span> <span class="o">/</span> <span class="mi">2048</span><span class="p">,</span>
+        <span class="s1">'binsize_px'</span><span class="p">:</span> <span class="mf">1.0</span><span class="p">,</span>
+        <span class="s1">'savephottable'</span><span class="p">:</span> <span class="mi">0</span><span class="p">,</span>
+    <span class="p">}</span>
+    <span class="n">JHAT_GAIA_RELAXED</span><span class="p">:</span> <span class="nb">dict</span> <span class="o">=</span> <span class="p">{</span>
+        <span class="s1">'telescope'</span><span class="p">:</span> <span class="s1">'jwst'</span><span class="p">,</span>
+        <span class="s1">'overwrite'</span><span class="p">:</span> <span class="kc">True</span><span class="p">,</span>
+        <span class="s1">'d2d_max'</span><span class="p">:</span> <span class="mf">2.0</span><span class="p">,</span>
+        <span class="s1">'showplots'</span><span class="p">:</span> <span class="mi">0</span><span class="p">,</span>
+        <span class="s1">'find_stars_threshold'</span><span class="p">:</span> <span class="mi">3</span><span class="p">,</span>
+        <span class="s1">'iterate_with_xyshifts'</span><span class="p">:</span> <span class="kc">False</span><span class="p">,</span>
+        <span class="s1">'histocut_order'</span><span class="p">:</span> <span class="s1">'dxdy'</span><span class="p">,</span>
+        <span class="s1">'sharpness_lim'</span><span class="p">:</span> <span class="p">(</span><span class="mf">0.3</span><span class="p">,</span> <span class="mf">0.95</span><span class="p">),</span>
+        <span class="s1">'roundness1_lim'</span><span class="p">:</span> <span class="p">(</span><span class="o">-</span><span class="mf">0.7</span><span class="p">,</span> <span class="mf">0.7</span><span class="p">),</span>
+        <span class="s1">'SNR_min'</span><span class="p">:</span> <span class="mi">3</span><span class="p">,</span>
+        <span class="s1">'dmag_max'</span><span class="p">:</span> <span class="mf">0.1</span><span class="p">,</span>
+        <span class="s1">'slope_min'</span><span class="p">:</span> <span class="o">-</span><span class="mi">20</span> <span class="o">/</span> <span class="mi">2048</span><span class="p">,</span>
+        <span class="s1">'binsize_px'</span><span class="p">:</span> <span class="mf">1.0</span><span class="p">,</span>
+        <span class="s1">'savephottable'</span><span class="p">:</span> <span class="mi">0</span><span class="p">,</span>
+    <span class="p">}</span>
+    <span class="n">JHAT_CROWDED</span><span class="p">:</span> <span class="nb">dict</span> <span class="o">=</span> <span class="p">{</span>
+        <span class="s1">'telescope'</span><span class="p">:</span> <span class="s1">'jwst'</span><span class="p">,</span>
+        <span class="s1">'refcat_racol'</span><span class="p">:</span> <span class="s1">'ra'</span><span class="p">,</span>
+        <span class="s1">'refcat_deccol'</span><span class="p">:</span> <span class="s1">'dec'</span><span class="p">,</span>
+        <span class="s1">'refcat_magcol'</span><span class="p">:</span> <span class="s1">'mag'</span><span class="p">,</span>
+        <span class="s1">'refcat_magerrcol'</span><span class="p">:</span> <span class="s1">'dmag'</span><span class="p">,</span>
+        <span class="s1">'overwrite'</span><span class="p">:</span> <span class="kc">True</span><span class="p">,</span>
+        <span class="s1">'d2d_max'</span><span class="p">:</span> <span class="mf">0.35</span><span class="p">,</span>
+        <span class="s1">'showplots'</span><span class="p">:</span> <span class="mi">0</span><span class="p">,</span>
+        <span class="s1">'find_stars_threshold'</span><span class="p">:</span> <span class="mi">8</span><span class="p">,</span>
+        <span class="s1">'iterate_with_xyshifts'</span><span class="p">:</span> <span class="kc">True</span><span class="p">,</span>
+        <span class="s1">'histocut_order'</span><span class="p">:</span> <span class="s1">'dxdy'</span><span class="p">,</span>
+        <span class="s1">'sharpness_lim'</span><span class="p">:</span> <span class="p">(</span><span class="mf">0.35</span><span class="p">,</span> <span class="mf">0.90</span><span class="p">),</span>
+        <span class="s1">'roundness1_lim'</span><span class="p">:</span> <span class="p">(</span><span class="o">-</span><span class="mf">0.55</span><span class="p">,</span> <span class="mf">0.55</span><span class="p">),</span>
+        <span class="s1">'SNR_min'</span><span class="p">:</span> <span class="mi">8</span><span class="p">,</span>
+        <span class="s1">'dmag_max'</span><span class="p">:</span> <span class="mf">0.08</span><span class="p">,</span>
+        <span class="s1">'objmag_lim'</span><span class="p">:</span> <span class="p">(</span><span class="mi">12</span><span class="p">,</span> <span class="mi">20</span><span class="p">),</span>
+        <span class="s1">'slope_min'</span><span class="p">:</span> <span class="o">-</span><span class="mi">20</span> <span class="o">/</span> <span class="mi">2048</span><span class="p">,</span>
+        <span class="s1">'binsize_px'</span><span class="p">:</span> <span class="mf">1.0</span><span class="p">,</span>
+        <span class="s1">'savephottable'</span><span class="p">:</span> <span class="mi">0</span><span class="p">,</span>
+    <span class="p">}</span>
+    <span class="n">CROWDED_JHAT_NBRIGHT</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">100</span>
+
+<div class="viewcode-block" id="JWSTDataModel.matches">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.JWSTDataModel.matches">[docs]</a>
+    <span class="nd">@classmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">matches</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">value</span><span class="p">:</span> <span class="nb">object</span> <span class="o">|</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""True when a MAST name, ``INSTRUME`` card, or path is this instrument."""</span>
+        <span class="n">inst</span> <span class="o">=</span> <span class="p">(</span><span class="bp">cls</span><span class="o">.</span><span class="n">instrument</span> <span class="ow">or</span> <span class="s1">''</span><span class="p">)</span><span class="o">.</span><span class="n">upper</span><span class="p">()</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">inst</span> <span class="ow">or</span> <span class="n">value</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">return</span> <span class="kc">False</span>
+        <span class="n">text</span> <span class="o">=</span> <span class="nb">str</span><span class="p">(</span><span class="n">value</span><span class="p">)</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span><span class="o">.</span><span class="n">upper</span><span class="p">()</span>
+        <span class="k">return</span> <span class="nb">bool</span><span class="p">(</span><span class="n">text</span><span class="p">)</span> <span class="ow">and</span> <span class="n">inst</span> <span class="ow">in</span> <span class="n">text</span></div>
+
+
+<div class="viewcode-block" id="JWSTDataModel.coverage_under">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.JWSTDataModel.coverage_under">[docs]</a>
+    <span class="nd">@classmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">coverage_under</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="o">*</span><span class="n">roots</span><span class="p">:</span> <span class="n">PathLike</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">int</span><span class="p">]:</span>
+<span class="w">        </span><span class="sd">"""Return ``(n_nircam, n_miri)`` science FITS counts under *roots*."""</span>
+        <span class="kn">from</span><span class="w"> </span><span class="nn">st123.datamodels.jwst.miri</span><span class="w"> </span><span class="kn">import</span> <span class="n">MIRIDataModel</span>
+        <span class="kn">from</span><span class="w"> </span><span class="nn">st123.datamodels.jwst.nircam</span><span class="w"> </span><span class="kn">import</span> <span class="n">NIRCamDataModel</span>
+
+        <span class="n">n_nrc</span> <span class="o">=</span> <span class="mi">0</span>
+        <span class="n">n_miri</span> <span class="o">=</span> <span class="mi">0</span>
+        <span class="n">seen</span><span class="p">:</span> <span class="nb">set</span><span class="p">[</span><span class="n">Path</span><span class="p">]</span> <span class="o">=</span> <span class="nb">set</span><span class="p">()</span>
+        <span class="k">for</span> <span class="n">root</span> <span class="ow">in</span> <span class="n">roots</span><span class="p">:</span>
+            <span class="n">base</span> <span class="o">=</span> <span class="n">Path</span><span class="p">(</span><span class="n">root</span><span class="p">)</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="n">base</span><span class="o">.</span><span class="n">is_dir</span><span class="p">():</span>
+                <span class="k">continue</span>
+            <span class="k">for</span> <span class="n">path</span> <span class="ow">in</span> <span class="n">base</span><span class="o">.</span><span class="n">rglob</span><span class="p">(</span><span class="s1">'*.fits'</span><span class="p">):</span>
+                <span class="k">if</span> <span class="ow">not</span> <span class="n">path</span><span class="o">.</span><span class="n">is_file</span><span class="p">():</span>
+                    <span class="k">continue</span>
+                <span class="n">resolved</span> <span class="o">=</span> <span class="n">path</span><span class="o">.</span><span class="n">resolve</span><span class="p">()</span>
+                <span class="k">if</span> <span class="n">resolved</span> <span class="ow">in</span> <span class="n">seen</span><span class="p">:</span>
+                    <span class="k">continue</span>
+                <span class="n">seen</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="n">resolved</span><span class="p">)</span>
+                <span class="k">if</span> <span class="n">NIRCamDataModel</span><span class="o">.</span><span class="n">matches</span><span class="p">(</span><span class="n">resolved</span><span class="p">):</span>
+                    <span class="n">n_nrc</span> <span class="o">+=</span> <span class="mi">1</span>
+                <span class="k">elif</span> <span class="n">MIRIDataModel</span><span class="o">.</span><span class="n">matches</span><span class="p">(</span><span class="n">resolved</span><span class="p">):</span>
+                    <span class="n">n_miri</span> <span class="o">+=</span> <span class="mi">1</span>
+        <span class="k">return</span> <span class="n">n_nrc</span><span class="p">,</span> <span class="n">n_miri</span></div>
+
+
+<div class="viewcode-block" id="JWSTDataModel.sanitize">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.JWSTDataModel.sanitize">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">sanitize</span><span class="p">(</span>
+        <span class="bp">self</span><span class="p">,</span>
+        <span class="o">*</span><span class="p">,</span>
+        <span class="n">materialize_headers</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
+        <span class="n">force</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
+    <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]:</span>
+<span class="w">        </span><span class="sd">"""</span>
+<span class="sd">        Enforce finite SCI/ERR and consistent DQ/WHT on a JWST L2/L3 product.</span>
+
+<span class="sd">        Non-finite SCI (or ERR) pixels are filled with a robust sky estimate and</span>
+<span class="sd">        flagged ``DO_NOT_USE`` in DQ. When a ``WHT`` extension exists (i2d), those</span>
+<span class="sd">        pixels are set to weight 0 - same spirit as HST drizzle SCI fill.</span>
+
+<span class="sd">        Optionally materializes DATE-* / OBSGEO-L/B/H on headers that carry MJD /</span>
+<span class="sd">        OBSGEO-XYZ so later WCS opens stay quiet.</span>
+
+<span class="sd">        Idempotent for already-clean products.</span>
+<span class="sd">        """</span>
+        <span class="n">p</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">path</span>
+        <span class="n">report</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]</span> <span class="o">=</span> <span class="p">{</span>
+            <span class="s1">'path'</span><span class="p">:</span> <span class="nb">str</span><span class="p">(</span><span class="n">p</span><span class="p">),</span>
+            <span class="s1">'ok'</span><span class="p">:</span> <span class="kc">True</span><span class="p">,</span>
+            <span class="s1">'skipped'</span><span class="p">:</span> <span class="kc">False</span><span class="p">,</span>
+            <span class="s1">'n_sci_filled'</span><span class="p">:</span> <span class="mi">0</span><span class="p">,</span>
+            <span class="s1">'n_err_fixed'</span><span class="p">:</span> <span class="mi">0</span><span class="p">,</span>
+            <span class="s1">'n_wht_zeroed'</span><span class="p">:</span> <span class="mi">0</span><span class="p">,</span>
+            <span class="s1">'headers'</span><span class="p">:</span> <span class="p">{},</span>
+            <span class="s1">'telescope'</span><span class="p">:</span> <span class="s1">'JWST'</span><span class="p">,</span>
+            <span class="s1">'instrument'</span><span class="p">:</span> <span class="bp">self</span><span class="o">.</span><span class="n">instrument</span><span class="p">,</span>
+        <span class="p">}</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">force</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_sanitized</span><span class="p">:</span>
+            <span class="n">report</span><span class="p">[</span><span class="s1">'skipped'</span><span class="p">]</span> <span class="o">=</span> <span class="kc">True</span>
+            <span class="n">report</span><span class="p">[</span><span class="s1">'reason'</span><span class="p">]</span> <span class="o">=</span> <span class="s1">'already sanitized'</span>
+            <span class="k">return</span> <span class="n">report</span>
+        <span class="n">hdul</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_open_update</span><span class="p">(</span><span class="n">report</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">hdul</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">report</span>
+
+        <span class="k">with</span> <span class="n">hdul</span><span class="p">:</span>
+            <span class="n">pri</span> <span class="o">=</span> <span class="n">hdul</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">header</span>
+            <span class="n">report</span><span class="p">[</span><span class="s1">'instrument'</span><span class="p">]</span> <span class="o">=</span> <span class="nb">str</span><span class="p">(</span>
+                <span class="n">pri</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'INSTRUME'</span><span class="p">)</span> <span class="ow">or</span> <span class="n">pri</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'INSTRUMENT'</span><span class="p">)</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">instrument</span> <span class="ow">or</span> <span class="s1">''</span>
+            <span class="p">)</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span><span class="o">.</span><span class="n">upper</span><span class="p">()</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="n">force</span> <span class="ow">and</span> <span class="n">pri</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'ST123SAN'</span><span class="p">):</span>
+                <span class="k">if</span> <span class="n">materialize_headers</span><span class="p">:</span>
+                    <span class="n">report</span><span class="p">[</span><span class="s1">'headers'</span><span class="p">]</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_materialize_open_headers</span><span class="p">(</span><span class="n">hdul</span><span class="p">)</span>
+                <span class="n">report</span><span class="p">[</span><span class="s1">'skipped'</span><span class="p">]</span> <span class="o">=</span> <span class="kc">True</span>
+                <span class="n">report</span><span class="p">[</span><span class="s1">'reason'</span><span class="p">]</span> <span class="o">=</span> <span class="s1">'already sanitized'</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_sanitized</span> <span class="o">=</span> <span class="kc">True</span>
+                <span class="k">return</span> <span class="n">report</span>
+            <span class="k">try</span><span class="p">:</span>
+                <span class="n">sci_hdu</span> <span class="o">=</span> <span class="n">hdul</span><span class="p">[</span><span class="s1">'SCI'</span><span class="p">]</span>
+            <span class="k">except</span> <span class="ne">KeyError</span><span class="p">:</span>
+                <span class="n">report</span><span class="p">[</span><span class="s1">'skipped'</span><span class="p">]</span> <span class="o">=</span> <span class="kc">True</span>
+                <span class="n">report</span><span class="p">[</span><span class="s1">'reason'</span><span class="p">]</span> <span class="o">=</span> <span class="s1">'no SCI'</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_sanitized</span> <span class="o">=</span> <span class="kc">True</span>
+                <span class="k">return</span> <span class="n">report</span>
+
+            <span class="n">sci</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">asarray</span><span class="p">(</span><span class="n">sci_hdu</span><span class="o">.</span><span class="n">data</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span>
+            <span class="n">err_hdu</span> <span class="o">=</span> <span class="n">hdul</span><span class="p">[</span><span class="s1">'ERR'</span><span class="p">]</span> <span class="k">if</span> <span class="s1">'ERR'</span> <span class="ow">in</span> <span class="n">hdul</span> <span class="k">else</span> <span class="kc">None</span>
+            <span class="n">dq_hdu</span> <span class="o">=</span> <span class="n">hdul</span><span class="p">[</span><span class="s1">'DQ'</span><span class="p">]</span> <span class="k">if</span> <span class="s1">'DQ'</span> <span class="ow">in</span> <span class="n">hdul</span> <span class="k">else</span> <span class="kc">None</span>
+            <span class="n">wht_hdu</span> <span class="o">=</span> <span class="n">hdul</span><span class="p">[</span><span class="s1">'WHT'</span><span class="p">]</span> <span class="k">if</span> <span class="s1">'WHT'</span> <span class="ow">in</span> <span class="n">hdul</span> <span class="k">else</span> <span class="kc">None</span>
+
+            <span class="n">err</span> <span class="o">=</span> <span class="p">(</span>
+                <span class="n">np</span><span class="o">.</span><span class="n">asarray</span><span class="p">(</span><span class="n">err_hdu</span><span class="o">.</span><span class="n">data</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span>
+                <span class="k">if</span> <span class="n">err_hdu</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">err_hdu</span><span class="o">.</span><span class="n">data</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                <span class="k">else</span> <span class="kc">None</span>
+            <span class="p">)</span>
+            <span class="n">bad</span> <span class="o">=</span> <span class="o">~</span><span class="n">np</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">sci</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">err</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">err</span><span class="o">.</span><span class="n">shape</span> <span class="o">==</span> <span class="n">sci</span><span class="o">.</span><span class="n">shape</span><span class="p">:</span>
+                <span class="n">bad</span> <span class="o">|=</span> <span class="o">~</span><span class="n">np</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">err</span><span class="p">)</span>
+
+            <span class="k">if</span> <span class="n">np</span><span class="o">.</span><span class="n">any</span><span class="p">(</span><span class="n">bad</span><span class="p">):</span>
+                <span class="n">good</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">sci</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="o">~</span><span class="n">bad</span><span class="p">)</span>
+                <span class="k">if</span> <span class="n">err</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">err</span><span class="o">.</span><span class="n">shape</span> <span class="o">==</span> <span class="n">sci</span><span class="o">.</span><span class="n">shape</span><span class="p">:</span>
+                    <span class="n">good</span> <span class="o">&amp;=</span> <span class="n">np</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">err</span><span class="p">)</span>
+                <span class="n">sky</span> <span class="o">=</span> <span class="n">_sky_fill_value</span><span class="p">(</span><span class="n">sci</span><span class="p">,</span> <span class="n">good</span><span class="p">)</span>
+                <span class="n">n_fill</span> <span class="o">=</span> <span class="nb">int</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">count_nonzero</span><span class="p">(</span><span class="n">bad</span><span class="p">))</span>
+                <span class="n">sci</span><span class="p">[</span><span class="n">bad</span><span class="p">]</span> <span class="o">=</span> <span class="n">sky</span>
+                <span class="n">sci_hdu</span><span class="o">.</span><span class="n">data</span> <span class="o">=</span> <span class="n">sci</span>
+                <span class="n">report</span><span class="p">[</span><span class="s1">'n_sci_filled'</span><span class="p">]</span> <span class="o">=</span> <span class="n">n_fill</span>
+
+                <span class="k">if</span> <span class="n">err</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">err</span><span class="o">.</span><span class="n">shape</span> <span class="o">==</span> <span class="n">sci</span><span class="o">.</span><span class="n">shape</span><span class="p">:</span>
+                    <span class="n">fill_err</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">nanmedian</span><span class="p">(</span><span class="n">err</span><span class="p">[</span><span class="n">np</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">err</span><span class="p">)])</span> <span class="k">if</span> <span class="n">np</span><span class="o">.</span><span class="n">any</span><span class="p">(</span>
+                        <span class="n">np</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">err</span><span class="p">)</span>
+                    <span class="p">)</span> <span class="k">else</span> <span class="mf">1.0</span>
+                    <span class="k">if</span> <span class="ow">not</span> <span class="n">np</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">fill_err</span><span class="p">)</span> <span class="ow">or</span> <span class="n">fill_err</span> <span class="o">&lt;=</span> <span class="mi">0</span><span class="p">:</span>
+                        <span class="n">fill_err</span> <span class="o">=</span> <span class="mf">1.0</span>
+                    <span class="n">n_err</span> <span class="o">=</span> <span class="nb">int</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">count_nonzero</span><span class="p">(</span><span class="o">~</span><span class="n">np</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">err</span><span class="p">)</span> <span class="o">|</span> <span class="n">bad</span><span class="p">))</span>
+                    <span class="n">err</span><span class="p">[</span><span class="o">~</span><span class="n">np</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">err</span><span class="p">)</span> <span class="o">|</span> <span class="n">bad</span><span class="p">]</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">fill_err</span><span class="p">)</span>
+                    <span class="n">err_hdu</span><span class="o">.</span><span class="n">data</span> <span class="o">=</span> <span class="n">err</span>
+                    <span class="n">report</span><span class="p">[</span><span class="s1">'n_err_fixed'</span><span class="p">]</span> <span class="o">=</span> <span class="n">n_err</span>
+
+                <span class="k">if</span> <span class="n">dq_hdu</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">dq_hdu</span><span class="o">.</span><span class="n">data</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                    <span class="n">dq</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">asarray</span><span class="p">(</span><span class="n">dq_hdu</span><span class="o">.</span><span class="n">data</span><span class="p">)</span>
+                    <span class="k">if</span> <span class="n">dq</span><span class="o">.</span><span class="n">shape</span> <span class="o">==</span> <span class="n">sci</span><span class="o">.</span><span class="n">shape</span><span class="p">:</span>
+                        <span class="n">dq</span> <span class="o">=</span> <span class="n">dq</span><span class="o">.</span><span class="n">copy</span><span class="p">()</span>
+                        <span class="n">dq</span><span class="p">[</span><span class="n">bad</span><span class="p">]</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">bitwise_or</span><span class="p">(</span>
+                            <span class="n">dq</span><span class="p">[</span><span class="n">bad</span><span class="p">]</span><span class="o">.</span><span class="n">astype</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">uint32</span><span class="p">),</span>
+                            <span class="nb">int</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">dq_do_not_use</span><span class="p">),</span>
+                        <span class="p">)</span>
+                        <span class="n">dq_hdu</span><span class="o">.</span><span class="n">data</span> <span class="o">=</span> <span class="n">dq</span>
+
+                <span class="k">if</span> <span class="n">wht_hdu</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">wht_hdu</span><span class="o">.</span><span class="n">data</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                    <span class="n">wht</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">asarray</span><span class="p">(</span><span class="n">wht_hdu</span><span class="o">.</span><span class="n">data</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span>
+                    <span class="k">if</span> <span class="n">wht</span><span class="o">.</span><span class="n">shape</span> <span class="o">==</span> <span class="n">sci</span><span class="o">.</span><span class="n">shape</span><span class="p">:</span>
+                        <span class="n">n_w</span> <span class="o">=</span> <span class="nb">int</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">count_nonzero</span><span class="p">(</span><span class="n">bad</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">wht</span> <span class="o">!=</span> <span class="mi">0</span><span class="p">)))</span>
+                        <span class="n">wht</span><span class="p">[</span><span class="n">bad</span><span class="p">]</span> <span class="o">=</span> <span class="mf">0.0</span>
+                        <span class="n">wht_hdu</span><span class="o">.</span><span class="n">data</span> <span class="o">=</span> <span class="n">wht</span>
+                        <span class="n">report</span><span class="p">[</span><span class="s1">'n_wht_zeroed'</span><span class="p">]</span> <span class="o">=</span> <span class="n">n_w</span>
+
+            <span class="k">if</span> <span class="n">materialize_headers</span><span class="p">:</span>
+                <span class="n">report</span><span class="p">[</span><span class="s1">'headers'</span><span class="p">]</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_materialize_open_headers</span><span class="p">(</span><span class="n">hdul</span><span class="p">)</span>
+
+            <span class="n">pri</span><span class="p">[</span><span class="s1">'ST123SAN'</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span>
+                <span class="kc">True</span><span class="p">,</span>
+                <span class="s1">'st123 datamodel sanitize applied (finite SCI/ERR + WCS cards)'</span><span class="p">,</span>
+            <span class="p">)</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_sanitized</span> <span class="o">=</span> <span class="kc">True</span>
+
+        <span class="k">return</span> <span class="n">report</span></div>
+</div>
+
+
+
+<div class="viewcode-block" id="sanitize_jwst_l2">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.sanitize_jwst_l2">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">sanitize_jwst_l2</span><span class="p">(</span>
+    <span class="n">path</span><span class="p">:</span> <span class="n">PathLike</span><span class="p">,</span>
+    <span class="o">*</span><span class="p">,</span>
+    <span class="n">materialize_headers</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""Sanitize *path* with the JWST L2/L3 contract (array fill + WCS cards)."""</span>
+    <span class="kn">from</span><span class="w"> </span><span class="nn">st123.datamodels.instrument</span><span class="w"> </span><span class="kn">import</span> <span class="n">as_datamodel</span>
+
+    <span class="n">model</span> <span class="o">=</span> <span class="n">as_datamodel</span><span class="p">(</span><span class="n">path</span><span class="p">)</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">JWSTDataModel</span><span class="p">):</span>
+        <span class="n">model</span> <span class="o">=</span> <span class="n">JWSTDataModel</span><span class="o">.</span><span class="n">from_path</span><span class="p">(</span><span class="n">path</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">model</span><span class="o">.</span><span class="n">sanitize</span><span class="p">(</span><span class="n">materialize_headers</span><span class="o">=</span><span class="n">materialize_headers</span><span class="p">)</span></div>
+
+</pre></div>
+
+           </div>
+          </div>
+          <footer>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2025-2026, C. D. Kilpatrick &amp; A. Suresh.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

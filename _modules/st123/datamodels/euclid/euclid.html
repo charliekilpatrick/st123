@@ -1,0 +1,211 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../../../../">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>st123.datamodels.euclid.euclid &mdash; st123 0.1.1.dev42+gc4e9bcfa1</title>
+      <link rel="stylesheet" type="text/css" href="../../../../_static/pygments.css?v=03e43079" />
+      <link rel="stylesheet" type="text/css" href="../../../../_static/css/theme.css?v=9edc463e" />
+      <link rel="stylesheet" href="../../../../_static/st123-docs.css" type="text/css" />
+
+  
+      <script src="../../../../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../../../../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../../../../_static/documentation_options.js?v=d4622c9e"></script>
+      <script src="../../../../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../../../../_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="../../../../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../../../../genindex.html" />
+    <link rel="search" title="Search" href="../../../../search.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../../../../index.html" class="icon icon-home">
+            st123
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../../../../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <p class="caption" role="heading"><span class="caption-text">Contents</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../../../../installation.html">Installation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../../user_guide.html">User guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../../changelog.html">Changelog</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../../api.html">API</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../../../../index.html">st123</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../../../../index.html" class="icon icon-home" aria-label="Home"></a></li>
+          <li class="breadcrumb-item"><a href="../../../index.html">Module code</a></li>
+          <li class="breadcrumb-item"><a href="../../datamodels.html">st123.datamodels</a></li>
+      <li class="breadcrumb-item active">st123.datamodels.euclid.euclid</li>
+      <li class="wy-breadcrumbs-aside">
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <h1>Source code for st123.datamodels.euclid.euclid</h1><div class="highlight"><pre>
+<span></span><span class="sd">"""Euclid science-product datamodel (VIS + NISP/NIR shared identity)."""</span>
+
+<span class="kn">from</span><span class="w"> </span><span class="nn">__future__</span><span class="w"> </span><span class="kn">import</span> <span class="n">annotations</span>
+
+<span class="kn">from</span><span class="w"> </span><span class="nn">st123.datamodels.instrument</span><span class="w"> </span><span class="kn">import</span> <span class="n">InstrumentDataModel</span>
+
+<span class="n">__all__</span> <span class="o">=</span> <span class="p">[</span><span class="s1">'EuclidDataModel'</span><span class="p">]</span>
+
+
+<div class="viewcode-block" id="EuclidDataModel">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.EuclidDataModel">[docs]</a>
+<span class="k">class</span><span class="w"> </span><span class="nc">EuclidDataModel</span><span class="p">(</span><span class="n">InstrumentDataModel</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""</span>
+<span class="sd">    Euclid calibrated imaging product.</span>
+
+<span class="sd">    Official science products are multi-extension FITS (VIS quadrants or</span>
+<span class="sd">    NISP ``DETxy.SCI`` / ``.RMS`` / ``.DQ`` layers). DOLPHOT uses the</span>
+<span class="sd">    official Euclid module + PSFs under ``euclid/data/`` (VIS, Y, J, H).</span>
+<span class="sd">    Absolute align is a thin Gaia CRVAL shift (no JHAT Euclid driver).</span>
+<span class="sd">    """</span>
+
+    <span class="n">telescope</span> <span class="o">=</span> <span class="s1">'EUCLID'</span>
+    <span class="n">INSTRUMENTS</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span><span class="s1">'VIS'</span><span class="p">,</span> <span class="s1">'NISP'</span><span class="p">)</span>
+    <span class="n">FILTER_HEADER_KEYS</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span><span class="s1">'FILTER'</span><span class="p">,)</span>
+    <span class="n">SCIENCE_FORMAT</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s1">'fits'</span>
+    <span class="n">science_suffixes</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span><span class="s1">'.fits'</span><span class="p">,)</span>
+    <span class="c1"># AM-1 / Weisz+ baseline (DOLPHOT Euclid manual + Table 3).</span>
+    <span class="n">DOLPHOT_BASE_PARAMS</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="p">{</span>
+        <span class="s1">'UseWCS'</span><span class="p">:</span> <span class="s1">'2'</span><span class="p">,</span>
+        <span class="s1">'Align'</span><span class="p">:</span> <span class="s1">'2'</span><span class="p">,</span>
+        <span class="s1">'img_raper'</span><span class="p">:</span> <span class="s1">'3'</span><span class="p">,</span>
+        <span class="s1">'img_rchi'</span><span class="p">:</span> <span class="s1">'3'</span><span class="p">,</span>
+        <span class="s1">'img_rsky0'</span><span class="p">:</span> <span class="s1">'15'</span><span class="p">,</span>
+        <span class="s1">'img_rsky1'</span><span class="p">:</span> <span class="s1">'35'</span><span class="p">,</span>
+        <span class="s1">'img_rsky20'</span><span class="p">:</span> <span class="s1">'4'</span><span class="p">,</span>
+        <span class="s1">'img_rsky21'</span><span class="p">:</span> <span class="s1">'7'</span><span class="p">,</span>
+        <span class="s1">'img_apsky0'</span><span class="p">:</span> <span class="s1">'20'</span><span class="p">,</span>
+        <span class="s1">'img_apsky1'</span><span class="p">:</span> <span class="s1">'35'</span><span class="p">,</span>
+        <span class="s1">'img_rpsf'</span><span class="p">:</span> <span class="s1">'15'</span><span class="p">,</span>
+        <span class="s1">'MinSep'</span><span class="p">:</span> <span class="s1">'1.5'</span><span class="p">,</span>
+        <span class="s1">'SigFind'</span><span class="p">:</span> <span class="s1">'4.5'</span><span class="p">,</span>
+        <span class="s1">'SigFinal'</span><span class="p">:</span> <span class="s1">'5.0'</span><span class="p">,</span>
+        <span class="s1">'PSFphotIt'</span><span class="p">:</span> <span class="s1">'2'</span><span class="p">,</span>
+        <span class="s1">'FitSky'</span><span class="p">:</span> <span class="s1">'2'</span><span class="p">,</span>
+        <span class="s1">'SkipSky'</span><span class="p">:</span> <span class="s1">'2'</span><span class="p">,</span>
+        <span class="s1">'NoiseMult'</span><span class="p">:</span> <span class="s1">'0.125'</span><span class="p">,</span>
+        <span class="s1">'PSFresKernel'</span><span class="p">:</span> <span class="s1">'blend'</span><span class="p">,</span>
+        <span class="s1">'CombineChi'</span><span class="p">:</span> <span class="s1">'1'</span><span class="p">,</span>
+        <span class="s1">'NISPvega'</span><span class="p">:</span> <span class="s1">'0'</span><span class="p">,</span>
+        <span class="s1">'Force1'</span><span class="p">:</span> <span class="s1">'0'</span><span class="p">,</span>
+        <span class="s1">'PSFres'</span><span class="p">:</span> <span class="s1">'1'</span><span class="p">,</span>
+        <span class="s1">'ApCor'</span><span class="p">:</span> <span class="s1">'1'</span><span class="p">,</span>
+        <span class="s1">'MaxIT'</span><span class="p">:</span> <span class="s1">'25'</span><span class="p">,</span>
+        <span class="s1">'InterpPSFlib'</span><span class="p">:</span> <span class="s1">'1'</span><span class="p">,</span>
+    <span class="p">}</span>
+    <span class="n">CALCSKY_PARAMS</span><span class="p">:</span> <span class="nb">dict</span> <span class="o">=</span> <span class="p">{</span>
+        <span class="s1">'rin'</span><span class="p">:</span> <span class="mf">10.0</span><span class="p">,</span>
+        <span class="s1">'rout'</span><span class="p">:</span> <span class="mf">25.0</span><span class="p">,</span>
+        <span class="s1">'step'</span><span class="p">:</span> <span class="o">-</span><span class="mf">64.0</span><span class="p">,</span>
+        <span class="s1">'sigma_low'</span><span class="p">:</span> <span class="mf">2.25</span><span class="p">,</span>
+        <span class="s1">'sigma_high'</span><span class="p">:</span> <span class="mf">2.0</span><span class="p">,</span>
+    <span class="p">}</span>
+
+<div class="viewcode-block" id="EuclidDataModel.matches">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.EuclidDataModel.matches">[docs]</a>
+    <span class="nd">@classmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">matches</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">value</span><span class="p">:</span> <span class="nb">object</span> <span class="o">|</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""True for ``TELESCOP=Euclid``, ``INSTRUME``, or Euclid-like paths."""</span>
+        <span class="k">if</span> <span class="n">value</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">return</span> <span class="kc">False</span>
+        <span class="n">text</span> <span class="o">=</span> <span class="nb">str</span><span class="p">(</span><span class="n">value</span><span class="p">)</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">text</span><span class="p">:</span>
+            <span class="k">return</span> <span class="kc">False</span>
+        <span class="n">upper</span> <span class="o">=</span> <span class="n">text</span><span class="o">.</span><span class="n">upper</span><span class="p">()</span>
+        <span class="k">if</span> <span class="s1">'EUCLID'</span> <span class="ow">in</span> <span class="n">upper</span><span class="p">:</span>
+            <span class="k">return</span> <span class="kc">True</span>
+        <span class="n">inst</span> <span class="o">=</span> <span class="p">(</span><span class="bp">cls</span><span class="o">.</span><span class="n">instrument</span> <span class="ow">or</span> <span class="s1">''</span><span class="p">)</span><span class="o">.</span><span class="n">upper</span><span class="p">()</span>
+        <span class="k">return</span> <span class="nb">bool</span><span class="p">(</span><span class="n">inst</span><span class="p">)</span> <span class="ow">and</span> <span class="n">inst</span> <span class="ow">in</span> <span class="n">upper</span></div>
+
+
+    <span class="nd">@property</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">image_kind</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+        <span class="n">inst</span> <span class="o">=</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">instrument</span> <span class="ow">or</span> <span class="s1">''</span><span class="p">)</span><span class="o">.</span><span class="n">upper</span><span class="p">()</span>
+        <span class="k">if</span> <span class="n">inst</span> <span class="ow">in</span> <span class="p">(</span><span class="s1">'NISP'</span><span class="p">,</span> <span class="s1">'NIR'</span><span class="p">):</span>
+            <span class="k">return</span> <span class="s1">'nisp'</span>
+        <span class="k">if</span> <span class="n">inst</span> <span class="o">==</span> <span class="s1">'VIS'</span><span class="p">:</span>
+            <span class="k">return</span> <span class="s1">'vis'</span>
+        <span class="k">return</span> <span class="s1">'euclid'</span>
+
+<div class="viewcode-block" id="EuclidDataModel.is_science_product">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.EuclidDataModel.is_science_product">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">is_science_product</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+        <span class="n">name</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">name</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span>
+        <span class="k">if</span> <span class="n">name</span><span class="o">.</span><span class="n">endswith</span><span class="p">(</span><span class="s1">'.sky.fits'</span><span class="p">):</span>
+            <span class="k">return</span> <span class="kc">False</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">suffix</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span> <span class="ow">in</span> <span class="p">{</span><span class="s1">'.fits'</span><span class="p">,</span> <span class="s1">'.fit'</span><span class="p">}</span></div>
+
+
+<div class="viewcode-block" id="EuclidDataModel.is_imaging">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.EuclidDataModel.is_imaging">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">is_imaging</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""True for photometric frames (not NISP slitless spectroscopy)."""</span>
+        <span class="k">return</span> <span class="kc">True</span></div>
+</div>
+
+</pre></div>
+
+           </div>
+          </div>
+          <footer>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2025-2026, C. D. Kilpatrick &amp; A. Suresh.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

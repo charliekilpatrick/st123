@@ -1,0 +1,280 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../../../../">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>st123.datamodels.jwst.nircam &mdash; st123 0.1.1.dev42+gc4e9bcfa1</title>
+      <link rel="stylesheet" type="text/css" href="../../../../_static/pygments.css?v=03e43079" />
+      <link rel="stylesheet" type="text/css" href="../../../../_static/css/theme.css?v=9edc463e" />
+      <link rel="stylesheet" href="../../../../_static/st123-docs.css" type="text/css" />
+
+  
+      <script src="../../../../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../../../../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../../../../_static/documentation_options.js?v=d4622c9e"></script>
+      <script src="../../../../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../../../../_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="../../../../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../../../../genindex.html" />
+    <link rel="search" title="Search" href="../../../../search.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../../../../index.html" class="icon icon-home">
+            st123
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../../../../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <p class="caption" role="heading"><span class="caption-text">Contents</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../../../../installation.html">Installation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../../user_guide.html">User guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../../changelog.html">Changelog</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../../api.html">API</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../../../../index.html">st123</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../../../../index.html" class="icon icon-home" aria-label="Home"></a></li>
+          <li class="breadcrumb-item"><a href="../../../index.html">Module code</a></li>
+          <li class="breadcrumb-item"><a href="../../datamodels.html">st123.datamodels</a></li>
+      <li class="breadcrumb-item active">st123.datamodels.jwst.nircam</li>
+      <li class="wy-breadcrumbs-aside">
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <h1>Source code for st123.datamodels.jwst.nircam</h1><div class="highlight"><pre>
+<span></span><span class="sd">"""JWST NIRCam science-product datamodel."""</span>
+
+<span class="kn">from</span><span class="w"> </span><span class="nn">__future__</span><span class="w"> </span><span class="kn">import</span> <span class="n">annotations</span>
+
+<span class="kn">from</span><span class="w"> </span><span class="nn">pathlib</span><span class="w"> </span><span class="kn">import</span> <span class="n">Path</span>
+
+<span class="kn">from</span><span class="w"> </span><span class="nn">st123.datamodels.jwst.jwst</span><span class="w"> </span><span class="kn">import</span> <span class="n">JWSTDataModel</span>
+
+<span class="n">__all__</span> <span class="o">=</span> <span class="p">[</span><span class="s1">'NIRCamDataModel'</span><span class="p">]</span>
+
+<span class="c1"># Pupil-wheel tokens that are not a photometric bandpass.</span>
+<span class="n">_NON_SCIENCE_PUPILS</span> <span class="o">=</span> <span class="nb">frozenset</span><span class="p">({</span>
+    <span class="s1">''</span><span class="p">,</span>
+    <span class="s1">'CLEAR'</span><span class="p">,</span>
+    <span class="s1">'CLEARP'</span><span class="p">,</span>
+    <span class="s1">'NONE'</span><span class="p">,</span>
+    <span class="s1">'N/A'</span><span class="p">,</span>
+    <span class="s1">'FND'</span><span class="p">,</span>
+    <span class="s1">'WLP4'</span><span class="p">,</span>
+    <span class="s1">'WLP8'</span><span class="p">,</span>
+    <span class="s1">'WLM8'</span><span class="p">,</span>
+    <span class="s1">'MASKRND'</span><span class="p">,</span>
+    <span class="s1">'MASKBAR'</span><span class="p">,</span>
+    <span class="s1">'MASKIPR'</span><span class="p">,</span>
+    <span class="s1">'GRISMR'</span><span class="p">,</span>
+    <span class="s1">'GRISMC'</span><span class="p">,</span>
+<span class="p">})</span>
+
+
+<div class="viewcode-block" id="NIRCamDataModel">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.NIRCamDataModel">[docs]</a>
+<span class="k">class</span><span class="w"> </span><span class="nc">NIRCamDataModel</span><span class="p">(</span><span class="n">JWSTDataModel</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""NIRCam calibrated or i2d / JHAT product."""</span>
+
+    <span class="n">instrument</span> <span class="o">=</span> <span class="s1">'NIRCAM'</span>
+    <span class="n">FILTERS</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="s1">'F070W'</span><span class="p">,</span> <span class="s1">'F090W'</span><span class="p">,</span> <span class="s1">'F115W'</span><span class="p">,</span> <span class="s1">'F140M'</span><span class="p">,</span> <span class="s1">'F150W'</span><span class="p">,</span> <span class="s1">'F150W2'</span><span class="p">,</span> <span class="s1">'F162M'</span><span class="p">,</span> <span class="s1">'F164N'</span><span class="p">,</span>
+        <span class="s1">'F182M'</span><span class="p">,</span> <span class="s1">'F187N'</span><span class="p">,</span> <span class="s1">'F200W'</span><span class="p">,</span> <span class="s1">'F210M'</span><span class="p">,</span> <span class="s1">'F212N'</span><span class="p">,</span>
+        <span class="s1">'F250M'</span><span class="p">,</span> <span class="s1">'F277W'</span><span class="p">,</span> <span class="s1">'F300M'</span><span class="p">,</span> <span class="s1">'F322W2'</span><span class="p">,</span> <span class="s1">'F323N'</span><span class="p">,</span> <span class="s1">'F335M'</span><span class="p">,</span> <span class="s1">'F356W'</span><span class="p">,</span> <span class="s1">'F360M'</span><span class="p">,</span>
+        <span class="s1">'F405N'</span><span class="p">,</span> <span class="s1">'F410M'</span><span class="p">,</span> <span class="s1">'F430M'</span><span class="p">,</span> <span class="s1">'F444W'</span><span class="p">,</span> <span class="s1">'F460M'</span><span class="p">,</span> <span class="s1">'F466N'</span><span class="p">,</span> <span class="s1">'F470N'</span><span class="p">,</span> <span class="s1">'F480M'</span><span class="p">,</span>
+        <span class="s1">'CLEAR'</span><span class="p">,</span>
+    <span class="p">)</span>
+    <span class="n">FILTER_HEADER_KEYS</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span><span class="s1">'FILTER'</span><span class="p">,</span> <span class="s1">'FILTER1'</span><span class="p">,</span> <span class="s1">'FILTER2'</span><span class="p">,</span> <span class="s1">'PUPIL'</span><span class="p">)</span>
+    <span class="n">MOSAIC_FILTERS</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="s1">'F150W'</span><span class="p">,</span> <span class="s1">'F150W2'</span><span class="p">,</span> <span class="s1">'F164N'</span><span class="p">,</span> <span class="s1">'F187N'</span><span class="p">,</span> <span class="s1">'F200W'</span><span class="p">,</span> <span class="s1">'F300M'</span><span class="p">,</span> <span class="s1">'F335M'</span><span class="p">,</span> <span class="s1">'F360M'</span><span class="p">,</span>
+        <span class="s1">'F405N'</span><span class="p">,</span> <span class="s1">'F430M'</span><span class="p">,</span> <span class="s1">'F444W'</span><span class="p">,</span>
+    <span class="p">)</span>
+    <span class="n">DOLPHOT_SHORT_PARAMS</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="p">{</span>
+        <span class="s1">'shift'</span><span class="p">:</span> <span class="s1">'0 0'</span><span class="p">,</span>
+        <span class="s1">'xform'</span><span class="p">:</span> <span class="s1">'1 0 0'</span><span class="p">,</span>
+        <span class="s1">'raper'</span><span class="p">:</span> <span class="s1">'2'</span><span class="p">,</span>
+        <span class="s1">'rchi'</span><span class="p">:</span> <span class="s1">'1.5'</span><span class="p">,</span>
+        <span class="s1">'rsky0'</span><span class="p">:</span> <span class="s1">'15'</span><span class="p">,</span>
+        <span class="s1">'rsky1'</span><span class="p">:</span> <span class="s1">'35'</span><span class="p">,</span>
+        <span class="s1">'rsky2'</span><span class="p">:</span> <span class="s1">'3 10'</span><span class="p">,</span>
+        <span class="s1">'rpsf'</span><span class="p">:</span> <span class="s1">'15'</span><span class="p">,</span>
+        <span class="s1">'apsky'</span><span class="p">:</span> <span class="s1">'20 35'</span><span class="p">,</span>
+    <span class="p">}</span>
+    <span class="n">DOLPHOT_LONG_PARAMS</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="p">{</span>
+        <span class="s1">'shift'</span><span class="p">:</span> <span class="s1">'0 0'</span><span class="p">,</span>
+        <span class="s1">'xform'</span><span class="p">:</span> <span class="s1">'1 0 0'</span><span class="p">,</span>
+        <span class="s1">'raper'</span><span class="p">:</span> <span class="s1">'3'</span><span class="p">,</span>
+        <span class="s1">'rchi'</span><span class="p">:</span> <span class="s1">'2.0'</span><span class="p">,</span>
+        <span class="s1">'rsky0'</span><span class="p">:</span> <span class="s1">'15'</span><span class="p">,</span>
+        <span class="s1">'rsky1'</span><span class="p">:</span> <span class="s1">'35'</span><span class="p">,</span>
+        <span class="s1">'rsky2'</span><span class="p">:</span> <span class="s1">'4 10'</span><span class="p">,</span>
+        <span class="s1">'rpsf'</span><span class="p">:</span> <span class="s1">'15'</span><span class="p">,</span>
+        <span class="s1">'apsky'</span><span class="p">:</span> <span class="s1">'20 35'</span><span class="p">,</span>
+    <span class="p">}</span>
+    <span class="n">CALCSKY_PARAMS</span><span class="p">:</span> <span class="nb">dict</span> <span class="o">=</span> <span class="p">{</span>
+        <span class="s1">'rin'</span><span class="p">:</span> <span class="mi">15</span><span class="p">,</span>
+        <span class="s1">'rout'</span><span class="p">:</span> <span class="mi">25</span><span class="p">,</span>
+        <span class="s1">'step'</span><span class="p">:</span> <span class="o">-</span><span class="mi">64</span><span class="p">,</span>
+        <span class="s1">'sigma_low'</span><span class="p">:</span> <span class="mf">2.25</span><span class="p">,</span>
+        <span class="s1">'sigma_high'</span><span class="p">:</span> <span class="mf">2.00</span><span class="p">,</span>
+    <span class="p">}</span>
+
+<div class="viewcode-block" id="NIRCamDataModel.science_filter">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.NIRCamDataModel.science_filter">[docs]</a>
+    <span class="nd">@classmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">science_filter</span><span class="p">(</span>
+        <span class="bp">cls</span><span class="p">,</span>
+        <span class="n">filter_value</span><span class="p">:</span> <span class="nb">object</span> <span class="o">|</span> <span class="kc">None</span><span class="p">,</span>
+        <span class="n">pupil_value</span><span class="p">:</span> <span class="nb">object</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""</span>
+<span class="sd">        Photometric bandpass from ``FILTER`` + ``PUPIL``.</span>
+
+<span class="sd">        Dual-filter NIRCam visits put a blocking wide filter in ``FILTER``</span>
+<span class="sd">        (``F444W``, ``F150W2``, ``F322W2``) and the science bandpass in</span>
+<span class="sd">        ``PUPIL`` (``F405N``, ``F164N``, ...). Mosaic / coadd names and</span>
+<span class="sd">        ``filter_name`` use that pupil-wheel bandpass. ``CLEAR`` (and other</span>
+<span class="sd">        non-photometric pupil elements) fall back to ``FILTER``.</span>
+<span class="sd">        """</span>
+        <span class="n">pupil</span> <span class="o">=</span> <span class="nb">str</span><span class="p">(</span><span class="n">pupil_value</span> <span class="ow">or</span> <span class="s1">''</span><span class="p">)</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span><span class="o">.</span><span class="n">upper</span><span class="p">()</span>
+        <span class="k">if</span> <span class="n">pupil</span> <span class="ow">and</span> <span class="n">pupil</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">_NON_SCIENCE_PUPILS</span> <span class="ow">and</span> <span class="n">pupil</span> <span class="ow">in</span> <span class="bp">cls</span><span class="o">.</span><span class="n">FILTERS</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">pupil</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span>
+        <span class="n">filt</span> <span class="o">=</span> <span class="nb">str</span><span class="p">(</span><span class="n">filter_value</span> <span class="ow">or</span> <span class="s1">''</span><span class="p">)</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span>
+        <span class="k">if</span> <span class="n">filt</span> <span class="ow">and</span> <span class="n">filt</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span> <span class="ow">not</span> <span class="ow">in</span> <span class="p">{</span><span class="s1">'none'</span><span class="p">,</span> <span class="s1">'n/a'</span><span class="p">,</span> <span class="s1">'clear'</span><span class="p">,</span> <span class="s1">'clear1'</span><span class="p">,</span> <span class="s1">'clear2'</span><span class="p">}:</span>
+            <span class="k">return</span> <span class="n">filt</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span>
+        <span class="k">raise</span> <span class="ne">KeyError</span><span class="p">(</span><span class="s1">'No NIRCam science filter in FILTER/PUPIL'</span><span class="p">)</span></div>
+
+
+    <span class="nd">@property</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">filter_name</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Science bandpass: pupil-wheel filter when set, else ``FILTER``."""</span>
+        <span class="k">try</span><span class="p">:</span>
+            <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">science_filter</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">keyword</span><span class="p">(</span><span class="s1">'FILTER'</span><span class="p">),</span> <span class="bp">self</span><span class="o">.</span><span class="n">pupil</span><span class="p">)</span>
+        <span class="k">except</span> <span class="ne">KeyError</span><span class="p">:</span>
+            <span class="k">return</span> <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="n">filter_name</span>
+
+<div class="viewcode-block" id="NIRCamDataModel.matches">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.NIRCamDataModel.matches">[docs]</a>
+    <span class="nd">@classmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">matches</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">value</span><span class="p">:</span> <span class="nb">object</span> <span class="o">|</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""True for MAST ``instrument_name``, ``INSTRUME``, or NIRCam paths."""</span>
+        <span class="k">if</span> <span class="n">value</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">return</span> <span class="kc">False</span>
+        <span class="n">text</span> <span class="o">=</span> <span class="nb">str</span><span class="p">(</span><span class="n">value</span><span class="p">)</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">text</span><span class="p">:</span>
+            <span class="k">return</span> <span class="kc">False</span>
+        <span class="n">upper</span> <span class="o">=</span> <span class="n">text</span><span class="o">.</span><span class="n">upper</span><span class="p">()</span>
+        <span class="k">if</span> <span class="s1">'NIRCAM'</span> <span class="ow">in</span> <span class="n">upper</span><span class="p">:</span>
+            <span class="k">return</span> <span class="kc">True</span>
+        <span class="k">if</span> <span class="n">upper</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s1">'NRC'</span><span class="p">):</span>
+            <span class="k">return</span> <span class="kc">True</span>
+        <span class="n">name</span> <span class="o">=</span> <span class="n">Path</span><span class="p">(</span><span class="n">text</span><span class="p">)</span><span class="o">.</span><span class="n">name</span><span class="o">.</span><span class="n">upper</span><span class="p">()</span>
+        <span class="k">return</span> <span class="s1">'NRC'</span> <span class="ow">in</span> <span class="n">name</span></div>
+
+
+    <span class="nd">@property</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">image_kind</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+        <span class="n">det</span> <span class="o">=</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">detector</span> <span class="ow">or</span> <span class="s1">''</span><span class="p">)</span><span class="o">.</span><span class="n">upper</span><span class="p">()</span>
+        <span class="k">if</span> <span class="s1">'LONG'</span> <span class="ow">in</span> <span class="n">det</span><span class="p">:</span>
+            <span class="k">return</span> <span class="s1">'long'</span>
+        <span class="k">return</span> <span class="s1">'short'</span>
+
+    <span class="nd">@property</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">module_name</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+        <span class="n">module</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">keyword</span><span class="p">(</span><span class="s1">'MODULE'</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">module</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="nb">str</span><span class="p">(</span><span class="n">module</span><span class="p">)</span><span class="o">.</span><span class="n">strip</span><span class="p">():</span>
+            <span class="k">return</span> <span class="nb">str</span><span class="p">(</span><span class="n">module</span><span class="p">)</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span>
+        <span class="n">detector</span> <span class="o">=</span> <span class="nb">str</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">detector</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">keyword</span><span class="p">(</span><span class="s1">'DETECTOR'</span><span class="p">)</span> <span class="ow">or</span> <span class="s1">''</span><span class="p">)</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span><span class="o">.</span><span class="n">upper</span><span class="p">()</span>
+        <span class="k">if</span> <span class="n">detector</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s1">'NRC'</span><span class="p">)</span> <span class="ow">and</span> <span class="nb">len</span><span class="p">(</span><span class="n">detector</span><span class="p">)</span> <span class="o">&gt;</span> <span class="mi">3</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">detector</span><span class="p">[</span><span class="mi">3</span><span class="p">]</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span>
+        <span class="n">chip</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">filename_chip</span>
+        <span class="k">if</span> <span class="n">chip</span> <span class="ow">and</span> <span class="n">chip</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s1">'nrc'</span><span class="p">)</span> <span class="ow">and</span> <span class="nb">len</span><span class="p">(</span><span class="n">chip</span><span class="p">)</span> <span class="o">&gt;</span> <span class="mi">3</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">chip</span><span class="o">.</span><span class="n">lower</span><span class="p">()[</span><span class="mi">3</span><span class="p">]</span>
+        <span class="k">return</span> <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="n">module_name</span>
+
+<div class="viewcode-block" id="NIRCamDataModel.is_imaging">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.NIRCamDataModel.is_imaging">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">is_imaging</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""False for NIRCam grism pupil positions (GRISMR / GRISMC)."""</span>
+        <span class="n">pupil</span> <span class="o">=</span> <span class="nb">str</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">pupil</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">keyword</span><span class="p">(</span><span class="s1">'PUPIL'</span><span class="p">)</span> <span class="ow">or</span> <span class="s1">''</span><span class="p">)</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span><span class="o">.</span><span class="n">upper</span><span class="p">()</span>
+        <span class="k">if</span> <span class="n">pupil</span> <span class="ow">in</span> <span class="p">{</span><span class="s1">'GRISMR'</span><span class="p">,</span> <span class="s1">'GRISMC'</span><span class="p">}:</span>
+            <span class="k">return</span> <span class="kc">False</span>
+        <span class="k">try</span><span class="p">:</span>
+            <span class="n">filt</span> <span class="o">=</span> <span class="nb">str</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">keyword</span><span class="p">(</span><span class="s1">'FILTER'</span><span class="p">)</span> <span class="ow">or</span> <span class="s1">''</span><span class="p">)</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span><span class="o">.</span><span class="n">upper</span><span class="p">()</span>
+        <span class="k">except</span> <span class="ne">Exception</span><span class="p">:</span>
+            <span class="n">filt</span> <span class="o">=</span> <span class="s1">''</span>
+        <span class="k">if</span> <span class="n">filt</span> <span class="ow">in</span> <span class="p">{</span><span class="s1">'GRISMR'</span><span class="p">,</span> <span class="s1">'GRISMC'</span><span class="p">}:</span>
+            <span class="k">return</span> <span class="kc">False</span>
+        <span class="k">return</span> <span class="kc">True</span></div>
+
+
+<div class="viewcode-block" id="NIRCamDataModel.dolphot_image_params">
+<a class="viewcode-back" href="../../../../api.html#st123.datamodels.NIRCamDataModel.dolphot_image_params">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">dolphot_image_params</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">str</span><span class="p">]:</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">image_kind</span> <span class="o">==</span> <span class="s1">'long'</span><span class="p">:</span>
+            <span class="k">return</span> <span class="nb">dict</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">DOLPHOT_LONG_PARAMS</span><span class="p">)</span>
+        <span class="k">return</span> <span class="nb">dict</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">DOLPHOT_SHORT_PARAMS</span><span class="p">)</span></div>
+</div>
+
+</pre></div>
+
+           </div>
+          </div>
+          <footer>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2025-2026, C. D. Kilpatrick &amp; A. Suresh.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>
