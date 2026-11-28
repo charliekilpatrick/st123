@@ -1930,7 +1930,9 @@ def coadd(
     wht_hdu = fits.ImageHDU(data = np.sum(wht_data, axis = 0), header = wht_header, name = 'WHT')
     
     coadd_hdul = fits.HDUList([primary_hdu, sci_hdu, err_hdu, wht_hdu])
-    coadd_hdul.writeto(filename, overwrite = True)
+    from st123.datamodels.instrument import InstrumentDataModel
+
+    InstrumentDataModel.write_l3_fits(filename, coadd_hdul, overwrite=True)
     hdu_template.close()
 
 def create_dirs(base_dir: str, n: int = 1) -> dict[int, str]:

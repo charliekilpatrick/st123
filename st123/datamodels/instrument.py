@@ -510,6 +510,11 @@ class InstrumentDataModel:
         'coadd_{group}_{ref}_{instrument}_{filter}_{extension}.fits'
     )
     L3_EXTENSION: str = 'i2d'
+    # Default on-disk L3 coadd compression (CompImageHDU / cfitsio Rice).
+    # Float SCI/WHT/ERR use quantized Rice; integer CTX/DQ are lossless.
+    L3_COMPRESS: bool = True
+    L3_COMPRESSION_TYPE: str = 'RICE_1'
+    L3_QUANTIZE_LEVEL: float = 16.0
 
     def __init__(
         self,
@@ -536,6 +541,216 @@ class InstrumentDataModel:
         for sub in cls.__subclasses__():
             names |= sub.all_filters()
         return frozenset(names)
+
+    @classmethod
+    def compress_image_hdu(
+        cls,
+        hdu: fits.ImageHDU | fits.PrimaryHDU | fits.CompImageHDU,
+        *,
+        compression_type: str | None = None,
+        quantize_level: float | None = None,
+    ) -> fits.CompImageHDU:
+        """
+        Wrap a 2-D image HDU as :class:`~astropy.io.fits.CompImageHDU`.
+
+        Already-compressed HDUs are returned unchanged. Tables / empty
+        primaries are not valid inputs.
+        """
+        if isinstance(hdu, fits.CompImageHDU):
+            return hdu
+        data = hdu.data
+        if data is None or getattr(data, 'ndim', 0) < 2:
+            raise ValueError('compress_image_hdu requires a 2-D image array')
+        ctype = str(compression_type or cls.L3_COMPRESSION_TYPE)
+        qlevel = (
+            cls.L3_QUANTIZE_LEVEL if quantize_level is None else float(quantize_level)
+        )
+        hdr = hdu.header.copy()
+        name = str(getattr(hdu, 'name', '') or '').strip() or None
+        kwargs: dict[str, Any] = {
+            'data': np.asarray(data),
+            'header': hdr,
+            'compression_type': ctype,
+        }
+        if name:
+            kwargs['name'] = name
+        # Quantization applies to floating-point arrays only.
+        if np.issubdtype(np.asarray(data).dtype, np.floating):
+            kwargs['quantize_level'] = float(qlevel)
+        return fits.CompImageHDU(**kwargs)
+
+    @classmethod
+    def hdul_with_compressed_images(
+        cls,
+        hdul: fits.HDUList,
+        *,
+        compression_type: str | None = None,
+        quantize_level: float | None = None,
+    ) -> fits.HDUList:
+        """
+        Return a copy of *hdul* with every 2-D image extension Rice-compressed.
+
+        The primary HDU stays a :class:`~astropy.io.fits.PrimaryHDU` (data
+        moved to a compressed extension when the primary holds a 2-D array).
+        BinTable / ASCII table extensions are copied through unchanged.
+        """
+        out = fits.HDUList()
+        for idx, hdu in enumerate(hdul):
+            data = getattr(hdu, 'data', None)
+            is_image = (
+                data is not None
+                and hasattr(data, 'ndim')
+                and int(data.ndim) >= 2
+                and not isinstance(hdu, (fits.BinTableHDU, fits.TableHDU))
+            )
+            if idx == 0 and isinstance(hdu, fits.PrimaryHDU):
+                if is_image:
+                    # FITS requires a real primary; park pixels in CompImageHDU.
+                    prim = fits.PrimaryHDU(header=hdu.header.copy())
+                    for key in ('NAXIS', 'NAXIS1', 'NAXIS2', 'NAXIS3', 'BITPIX', 'BSCALE', 'BZERO'):
+                        if key in prim.header:
+                            try:
+                                del prim.header[key]
+                            except KeyError:
+                                pass
+                    out.append(prim)
+                    name = str(getattr(hdu, 'name', '') or '').strip() or 'SCI'
+                    tmp = fits.ImageHDU(
+                        data=np.asarray(data),
+                        header=hdu.header.copy(),
+                        name=name,
+                    )
+                    out.append(
+                        cls.compress_image_hdu(
+                            tmp,
+                            compression_type=compression_type,
+                            quantize_level=quantize_level,
+                        )
+                    )
+                else:
+                    out.append(fits.PrimaryHDU(header=hdu.header.copy()))
+                continue
+            if is_image:
+                if isinstance(hdu, fits.CompImageHDU):
+                    out.append(hdu.copy())
+                else:
+                    out.append(
+                        cls.compress_image_hdu(
+                            hdu,
+                            compression_type=compression_type,
+                            quantize_level=quantize_level,
+                        )
+                    )
+            else:
+                out.append(hdu.copy())
+        return out
+
+    @classmethod
+    def write_l3_fits(
+        cls,
+        path: PathLike,
+        hdul: fits.HDUList,
+        *,
+        overwrite: bool = True,
+        compress: bool | None = None,
+        compression_type: str | None = None,
+        quantize_level: float | None = None,
+    ) -> Path:
+        """
+        Write an L3 coadd MEF, compressing image HDUs by default.
+
+        Parameters
+        ----------
+        path :
+            Output FITS path.
+        hdul :
+            In-memory HDU list (AstroDrizzle / JWST coadd product).
+        compress :
+            Override :attr:`L3_COMPRESS`. When True, image extensions are
+            stored as :class:`~astropy.io.fits.CompImageHDU`.
+        """
+        out = Path(path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        do_compress = cls.L3_COMPRESS if compress is None else bool(compress)
+        to_write = (
+            cls.hdul_with_compressed_images(
+                hdul,
+                compression_type=compression_type,
+                quantize_level=quantize_level,
+            )
+            if do_compress
+            else hdul
+        )
+        if do_compress and len(to_write) > 0:
+            prim = to_write[0].header
+            prim['ST123CMP'] = (
+                True,
+                'L3 image HDUs written as CompImageHDU (Rice)',
+            )
+            ctype = str(compression_type or cls.L3_COMPRESSION_TYPE)
+            prim['ST123CMT'] = (ctype, 'cfitsio compression type')
+        tmp = out.with_suffix(out.suffix + '.tmp')
+        try:
+            to_write.writeto(tmp, overwrite=True)
+            tmp.replace(out)
+        finally:
+            if tmp.is_file() and tmp != out:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+        return out
+
+    @classmethod
+    def compress_l3_file(
+        cls,
+        path: PathLike,
+        *,
+        compression_type: str | None = None,
+        quantize_level: float | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Rewrite an on-disk L3 coadd with compressed image extensions.
+
+        Skips when the file is already compressed unless *force* is True.
+        Returns a summary dict with ``path``, ``before_mb``, ``after_mb``.
+        """
+        p = Path(path).expanduser().resolve()
+        before = p.stat().st_size
+        with fits.open(p, memmap=False) as hdul:
+            already = any(isinstance(h, fits.CompImageHDU) for h in hdul)
+            if already and not force:
+                return {
+                    'path': str(p),
+                    'before_mb': before / 1.0e6,
+                    'after_mb': before / 1.0e6,
+                    'skipped': True,
+                    'reason': 'already_compressed',
+                }
+            cls.write_l3_fits(
+                p,
+                hdul,
+                overwrite=True,
+                compress=True,
+                compression_type=compression_type,
+                quantize_level=quantize_level,
+            )
+        after = p.stat().st_size
+        logger.info(
+            'Compressed L3 %s: %.1f MB -> %.1f MB (%.1fx)',
+            p.name,
+            before / 1.0e6,
+            after / 1.0e6,
+            (before / after) if after else float('inf'),
+        )
+        return {
+            'path': str(p),
+            'before_mb': before / 1.0e6,
+            'after_mb': after / 1.0e6,
+            'skipped': False,
+            'ratio': (before / after) if after else None,
+        }
 
     @classmethod
     def l3_instrument_token(cls) -> str:

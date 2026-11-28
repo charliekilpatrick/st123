@@ -1020,6 +1020,15 @@ def _finalize_drizzle_product(
         logger.warning(
             'CTX/sky fill failed for %s: %s', product.name, exc
         )
+    # Default L3 on-disk form: CompImageHDU Rice compression (datamodel).
+    try:
+        from st123.datamodels.hst.hst import HSTDataModel
+
+        HSTDataModel.compress_l3_file(product)
+    except Exception as exc:
+        logger.warning(
+            'L3 CompImageHDU compression failed for %s: %s', product.name, exc
+        )
     return product
 
 

@@ -454,11 +454,28 @@ def test_finalize_drizzle_product_removes_drw(tmp_path: Path):
     stem = tmp_path / 'coadd_wfpc2_f450w'
     drw = tmp_path / 'coadd_wfpc2_f450w_drw.fits'
     drz = tmp_path / 'coadd_wfpc2_f450w_drz.fits'
-    fits.HDUList([fits.PrimaryHDU(np.ones((4, 4), dtype=np.float32))]).writeto(drw)
+    # Minimal AstroDrizzle-like MEF so sky-fill + CompImageHDU compression run.
+    primary = fits.PrimaryHDU()
+    primary.header['INSTRUME'] = 'WFPC2'
+    sci = np.ones((8, 8), dtype=np.float32)
+    wht = np.ones((8, 8), dtype=np.float32)
+    ctx = np.ones((8, 8), dtype=np.int32)
+    fits.HDUList(
+        [
+            primary,
+            fits.ImageHDU(sci, name='SCI'),
+            fits.ImageHDU(wht, name='WHT'),
+            fits.ImageHDU(ctx, name='CTX'),
+        ]
+    ).writeto(drw)
     out = _finalize_drizzle_product(drw, drz, output_stem=stem)
     assert out == drz.resolve()
     assert drz.is_file()
     assert not drw.exists()
+    with fits.open(drz) as hdul:
+        assert hdul[0].header.get('ST123CMP') is True
+        assert any(isinstance(h, fits.CompImageHDU) for h in hdul)
+
 
 
 def test_fill_drizzle_uncovered_with_sky_ctx_and_nan(tmp_path: Path):
