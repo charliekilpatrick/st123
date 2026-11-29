@@ -22,6 +22,7 @@ _HST_EXPORTS = frozenset(
         'drizzle_project',
         'drizzle_project_boxed',
         'subtract_per_chip_sky',
+        'subtract_per_chip_sky_group',
         'group_hst_frames',
         'unify_hst_astrometric_frame',
     }

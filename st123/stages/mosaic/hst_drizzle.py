@@ -596,6 +596,39 @@ def _inpaint_from_neighbors(sci: np.ndarray, hole: np.ndarray, valid: np.ndarray
     return out
 
 
+def _inpaint_smooth_from_neighbors(
+    sci: np.ndarray,
+    hole: np.ndarray,
+    valid: np.ndarray,
+    *,
+    size: int = 5,
+) -> np.ndarray:
+    """
+    Fill *hole* pixels with a median-smoothed local surface brightness.
+
+    Nearest-neighbor alone paints speckles into steep galaxy profiles. Seed
+    each hole from its nearest valid donor, then replace the hole with a
+    local median so the fill follows the extended light smoothly. Used for
+    bright-source holes where coverage stays ``WHT=0``.
+    """
+    import numpy as np
+    from scipy import ndimage
+
+    out = np.asarray(sci, dtype=np.float32).copy()
+    sel = np.asarray(hole, dtype=bool)
+    good = np.asarray(valid, dtype=bool) & np.isfinite(out)
+    if not np.any(sel) or not np.any(good):
+        return out
+    inv = np.asarray(~good, dtype=bool)
+    _, (iy, ix) = ndimage.distance_transform_edt(inv, return_indices=True)
+    seeded = out.copy()
+    seeded[sel] = out[iy[sel], ix[sel]]
+    k = max(3, int(size) | 1)
+    smoothed = ndimage.median_filter(seeded, size=k)
+    out[sel] = smoothed[sel]
+    return out
+
+
 def _restore_coverage_from_neighbors(
     wht: np.ndarray,
     ctx: np.ndarray | None,
@@ -646,25 +679,28 @@ def _split_empty_components(
     empty: np.ndarray,
     *,
     max_pix: int,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    Split an empty-pixel mask into small interior holes vs exterior / large gaps.
+    Split empty pixels into small interior / large interior / border exterior.
 
-    Small holes (not touching the array border, size ``<= max_pix``) can be
-    interpolated for cosmetics. Border-touching or huge components are true
-    uncovered footprint.
+    Border-touching components are true uncovered footprint (exterior sky /
+    exact-zero for Rice). Interior components of any size stay interior:
+    small ones (``<= max_pix``) can NN-inpaint with coverage restored; large
+    ones get a smooth SCI fill with ``WHT=0`` so chip-gap / CR caverns near
+    galaxy cores are not painted as dark exterior speckles.
     """
     import numpy as np
     from scipy import ndimage
 
     empty_b = np.asarray(empty, dtype=bool)
     small = np.zeros(empty_b.shape, dtype=bool)
+    large = np.zeros(empty_b.shape, dtype=bool)
     exterior = np.zeros(empty_b.shape, dtype=bool)
     if not np.any(empty_b):
-        return small, exterior
+        return small, large, exterior
     lab, n = ndimage.label(empty_b)
     if n == 0:
-        return small, exterior
+        return small, large, exterior
     sizes = np.bincount(lab.ravel())
     border_labs = np.unique(
         np.concatenate(
@@ -674,13 +710,15 @@ def _split_empty_components(
     on_border = np.zeros(int(n) + 1, dtype=bool)
     on_border[border_labs[border_labs > 0]] = True
     is_ext = on_border.copy()
-    is_ext |= sizes > int(max_pix)
     is_ext[0] = False
     is_small = (sizes > 0) & (sizes <= int(max_pix)) & ~on_border
     is_small[0] = False
+    is_large = (sizes > int(max_pix)) & ~on_border
+    is_large[0] = False
     small = is_small[lab]
+    large = is_large[lab]
     exterior = is_ext[lab]
-    return small, exterior
+    return small, large, exterior
 
 
 def _ensure_l3_dq_hdu(hdul: fits.HDUList, shape: tuple[int, ...]):
@@ -709,10 +747,79 @@ def _product_is_wfpc2(path: Path, hdul: fits.HDUList) -> bool:
     return 'wfpc2' in path.name.lower()
 
 
+def illuminated_row_exterior_sky_stats(path: PathLike) -> dict:
+    """
+    Data-level check for the sparse-footprint exterior sky band.
+
+    Quantized Rice re-levels a non-zero constant exterior on illuminated
+    rows (sparse-footprint band). After fill, true exterior SCI is written
+    as exact zeros before Rice compress so the band stays a single constant
+    (0.0). :keyword:`ST123CSY` still records the sky measured at fill time.
+
+    Interior ``WHT=0`` holes with DQ inpaint (bright-core cosmetics) are
+    excluded -- they keep non-zero SCI by design and are not the band defect.
+    """
+    import numpy as np
+
+    from st123.datamodels.hst.hst import HSTDataModel
+
+    p = Path(path)
+    with as_datamodel(p).open(mode='readonly', memmap=True) as hdul:
+        try:
+            sci = np.asarray(hdul['SCI'].data, dtype=np.float64)
+            wht = np.asarray(hdul['WHT'].data, dtype=np.float64)
+        except KeyError as exc:
+            return {'path': str(p), 'ok': False, 'reason': f'missing {exc}'}
+        sky_hdr = hdul[0].header.get('ST123CSY')
+        dq = None
+        try:
+            dq = np.asarray(hdul['DQ'].data)
+        except Exception:
+            dq = None
+    cov = np.isfinite(wht) & (wht > 0)
+    if not np.any(cov):
+        return {'path': str(p), 'ok': False, 'reason': 'no coverage'}
+    # True exterior: prefer DQ no_data; else WHT==0 excluding inpaint/unreliable.
+    if dq is not None and dq.shape == sci.shape:
+        exterior = (dq.astype(np.int32) & int(HSTDataModel.L3_DQ_NO_DATA)) != 0
+    else:
+        exterior = ~cov
+    row_cov = cov.any(axis=1)
+    band = row_cov[:, None] & exterior
+    pure = ~row_cov[:, None] & exterior
+    if not np.any(band):
+        return {
+            'path': str(p),
+            'ok': True,
+            'reason': 'no illuminated-row exterior',
+            'n_band': 0,
+        }
+    band_vals = sci[band]
+    pure_vals = sci[pure] if np.any(pure) else band_vals
+    # On-disk exterior is forced to 0 before Rice; ST123CSY is provenance only.
+    sky = 0.0
+    nunique = int(np.unique(band_vals).size)
+    std = float(np.std(band_vals))
+    max_abs = float(np.max(np.abs(band_vals - sky)))
+    # Exact zeros survive Rice; any non-zero pedestal reintroduces the band.
+    ok = (nunique == 1) and (max_abs <= 1.0e-6)
+    return {
+        'path': str(p),
+        'ok': bool(ok),
+        'sky': sky,
+        'n_band': int(band_vals.size),
+        'nunique': nunique,
+        'std': std,
+        'max_abs_sky': max_abs,
+        'pure_nunique': int(np.unique(pure_vals).size) if pure_vals.size else 0,
+    }
+
+
 def fill_drizzle_uncovered_with_sky(
     path: PathLike,
     *,
     drop_single_ctx_edge_pix: int | None = None,
+    clip_hot_pixels: bool | None = None,
 ) -> dict:
     """
     Cosmetically fill uncovered SCI pixels and flag them in DQ / WHT.
@@ -722,24 +829,35 @@ def fill_drizzle_uncovered_with_sky(
     excluded by ``final_bits`` (ACS CR=4096, hot=16, ...). Align and mosaic
     coadds are sanitized so SCI has no NaNs:
 
-    - Large / border-touching empty regions get the illuminated median sky
-      (true non-coverage). ``WHT=0`` / ``CTX==0`` so DOLPHOT ``*mask`` maps
-      them to DMIN.
+    - Large / border-touching empty regions get SCI=0 (true non-coverage).
+      ``ST123CSY`` records the illuminated median sky used for provenance.
+      ``WHT=0`` / ``CTX==0`` so DOLPHOT ``*mask`` maps them to DMIN. Exact
+      zeros are required so Rice L3 compression does not re-level a pedestal
+      into the sparse illuminated-row band.
     - Small interior holes are nearest-neighbor interpolated from valid SCI.
       Coverage (``WHT`` / ``CTX``) is restored from neighbors so ``*mask`` does
       **not** DMIN them -- otherwise a thin ACS stack becomes a swiss cheese
       of ignored pixels. DQ bit 2 still marks the inpaint for provenance.
       Real CRs stay masked on science FLT/FLC chips via CALACS DQ in
       ``acsmask``.
-    - Isolated SCI hot/cold spikes (CTX>0 but extreme vs local median) are
-      inpainted and given ``WHT=0`` (CTX kept) so weight-aware tools ignore
-      them while default CTX-based ``*mask`` does not swiss-cheese the ref.
+    - Holes whose nearest donor sits on a bright source (galaxy core / star)
+      get a median-smoothed SCI fill for display continuity, but keep
+      ``WHT=0`` / ``CTX==0`` so photometry ignores the CR hole. Leaving SCI at
+      0 there paints dark speckles into bright cores.
+    - Low-weight drizzle blot that **touches** true uncovered exterior
+      (``WHT < L3_WEIGHT_FRINGE_FRAC * median``) is absorbed into exterior
+      sky; exterior may grow by ``L3_EXTERIOR_GROW_PIX``. Interior low-WHT
+      science is never sky-forced.
+    - Optional isolated hot-clip (``clip_hot_pixels`` /
+      :attr:`HSTDataModel.L3_HOT_CLIP`, default **False**) is off: a global
+      MAD cut on galaxy cores zeros tens of thousands of real pixels and
+      paints sky speckles into bright sources.
     - WFPC2 single-bit CTX pixels near the footprint edge keep their drizzle
       SCI (real detector data) instead of being replaced with sky; ``WHT=0``
       and DQ bit 4 mark them unreliable.
 
     A ``DQ`` extension records why: bit 1 = no data (sky), bit 2 = inpainted
-    hole / hot clip, bit 4 = kept SCI but untrustworthy (single-coverage edge).
+    hole, bit 4 = kept SCI but untrustworthy (single-coverage edge).
 
     For WFPC2, the single-bit edge cut uses
     :attr:`WFPC2DataModel.DROP_SINGLE_CTX_EDGE_PIX` but only when the mosaic
@@ -756,6 +874,7 @@ def fill_drizzle_uncovered_with_sky(
         'path': str(p),
         'n_filled': 0,
         'n_inpaint': 0,
+        'n_source': 0,
         'n_single_ctx': 0,
         'n_hot': 0,
         'sky': None,
@@ -766,16 +885,51 @@ def fill_drizzle_uncovered_with_sky(
     inpaint_bit = int(HSTDataModel.L3_DQ_INPAINT)
     unreliable_bit = int(HSTDataModel.L3_DQ_UNRELIABLE)
     max_inpaint = int(HSTDataModel.L3_INPAINT_MAX_PIX)
-    # Update-mode rewrite of CompImageHDU recompresses every tile (very slow
-    # on large coadds) and leaves a form DOLPHOT C tools cannot parse. Expand
-    # first when the on-disk product is still Rice-compressed.
-    try:
-        from st123.datamodels.instrument import InstrumentDataModel
+    fringe_frac = float(getattr(HSTDataModel, 'L3_WEIGHT_FRINGE_FRAC', 0.05) or 0.0)
+    grow_pix = int(getattr(HSTDataModel, 'L3_EXTERIOR_GROW_PIX', 0) or 0)
+    if clip_hot_pixels is None:
+        do_hot = bool(getattr(HSTDataModel, 'L3_HOT_CLIP', False))
+    else:
+        do_hot = bool(clip_hot_pixels)
+    # Fresh AstroDrizzle products are uncompressed: update in place, then
+    # finalize compresses once. Re-filling an already-compressed L3 must NOT
+    # decompress to a multi-GB on-disk ImageHDU (that dominated rewrite time);
+    # expand in memory and write_l3_fits at the end instead.
+    from contextlib import nullcontext
 
-        InstrumentDataModel.decompress_l3_file(p)
+    from astropy.io import fits as fits_mod
+
+    from st123.datamodels.instrument import InstrumentDataModel
+
+    compressed = False
+    try:
+        with fits_mod.open(p, memmap=False) as probe:
+            compressed = any(
+                isinstance(h, fits_mod.CompImageHDU) for h in probe
+            )
     except Exception as exc:
-        logger.warning('decompress before CTX/sky fill on %s failed: %s', p.name, exc)
-    with as_datamodel(p).open(mode='update', memmap=False) as hdul:
+        logger.warning('probe compression on %s failed: %s', p.name, exc)
+    hdul_live = None
+    if compressed:
+        try:
+            with fits_mod.open(p, memmap=False) as hdul_in:
+                hdul_live = InstrumentDataModel.hdul_with_uncompressed_images(
+                    hdul_in
+                )
+        except Exception as exc:
+            logger.warning(
+                'in-memory expand before CTX/sky fill on %s failed: %s',
+                p.name,
+                exc,
+            )
+            compressed = False
+            hdul_live = None
+    cm = (
+        nullcontext(hdul_live)
+        if hdul_live is not None
+        else as_datamodel(p).open(mode='update', memmap=False)
+    )
+    with cm as hdul:
         try:
             sci_hdu = hdul['SCI']
         except KeyError:
@@ -804,6 +958,7 @@ def fill_drizzle_uncovered_with_sky(
                 wht_hdu = hdu
         single_edge = np.zeros(sci.shape, dtype=bool)
         small_holes = np.zeros(sci.shape, dtype=bool)
+        large_holes = np.zeros(sci.shape, dtype=bool)
         exterior = np.zeros(sci.shape, dtype=bool)
         if ctx_hdu is None and wht_hdu is None:
             # Still scrub NaNs using finite SCI alone.
@@ -859,18 +1014,61 @@ def fill_drizzle_uncovered_with_sky(
                 wht = np.asarray(wht_hdu.data, dtype=np.float32)
                 if wht.shape == sci.shape:
                     uncovered |= ~np.isfinite(wht) | (wht <= 0)
+                    # Drizzle blot / kernel spill at the footprint edge only:
+                    # absorb connected low-WHT components that touch true
+                    # uncovered exterior. Interior low-WHT science is kept.
+                    if fringe_frac > 0.0 and np.any(uncovered):
+                        positive = np.isfinite(wht) & (wht > 0)
+                        if np.any(positive):
+                            w_ref = float(np.median(wht[positive]))
+                            if np.isfinite(w_ref) and w_ref > 0.0:
+                                fringe_cand = positive & (
+                                    wht < (fringe_frac * w_ref)
+                                )
+                                if np.any(fringe_cand):
+                                    lab, _n = ndimage.label(fringe_cand)
+                                    border = (
+                                        ndimage.binary_dilation(
+                                            uncovered, iterations=1
+                                        )
+                                        & fringe_cand
+                                    )
+                                    touch_ids = np.unique(lab[border])
+                                    touch_ids = touch_ids[touch_ids != 0]
+                                    if touch_ids.size:
+                                        # Vectorized: O(N), not O(n_labels*N).
+                                        uncovered |= np.isin(lab, touch_ids)
             uncovered |= ~np.isfinite(sci)
             # Single-coverage edges keep SCI; do not treat them as empty holes.
             uncovered = uncovered & ~single_edge
-            small_holes, exterior = _split_empty_components(
+            small_holes, large_holes, exterior = _split_empty_components(
                 uncovered, max_pix=max_inpaint
             )
+            if grow_pix > 0 and np.any(exterior):
+                # Absorb 1-px drizzle edge spill into exterior sky only -- do
+                # not inflate interior CR holes that we intend to inpaint.
+                grown = ndimage.binary_dilation(
+                    exterior, iterations=int(grow_pix)
+                )
+                add = (
+                    grown
+                    & ~exterior
+                    & ~single_edge
+                    & ~small_holes
+                    & ~large_holes
+                )
+                if np.any(add):
+                    exterior = exterior | add
+                    uncovered = uncovered | add
             if ctx is not None:
                 good = (ctx != 0) & ~single_edge & np.isfinite(sci)
                 if wht_hdu is not None:
                     wht_g = np.asarray(wht_hdu.data, dtype=np.float32)
                     if wht_g.shape == sci.shape:
                         good = good & np.isfinite(wht_g) & (wht_g > 0)
+                # Fringe / exterior / hole pixels stay out of the sky sample
+                # even when CTX is nonzero (low-WHT blot).
+                good = good & ~uncovered
             else:
                 good = ~uncovered & ~single_edge & np.isfinite(sci)
 
@@ -887,28 +1085,60 @@ def fill_drizzle_uncovered_with_sky(
             return summary
         sky_f = float(sky)
         n_single = int(np.count_nonzero(single_edge))
+        # Bright-source / large interior holes: NN donors on a steep profile
+        # paint speckles, and exterior-zeroing them is a dark cavern near the
+        # galaxy. Smooth-fill SCI for cosmetics; keep WHT=0 for photometry.
+        interior = small_holes | large_holes
+        source_hole = np.zeros(sci.shape, dtype=bool)
+        if np.any(interior) and int(np.count_nonzero(good)) > 50:
+            sample = sci[good]
+            med = float(np.median(sample))
+            mad = 1.4826 * float(np.median(np.abs(sample - med)))
+            if not np.isfinite(mad) or mad <= 0:
+                mad = float(np.std(sample)) if np.isfinite(np.std(sample)) else 0.0
+            lim = sky_f + 8.0 * max(mad, 1.0e-6)
+            inv = np.asarray(~good, dtype=bool)
+            _, (iy, ix) = ndimage.distance_transform_edt(inv, return_indices=True)
+            donor = sci[iy, ix]
+            source_hole = interior & np.isfinite(donor) & (donor > lim)
+            if np.any(source_hole):
+                small_holes = small_holes & ~source_hole
+                large_holes = large_holes & ~source_hole
+        # Large interior gaps (chip gap / CR cavern) use the same smooth path.
+        smooth_holes = source_hole | large_holes
+        small_holes = small_holes & ~smooth_holes
         n_inpaint = int(np.count_nonzero(small_holes))
+        n_source = int(np.count_nonzero(smooth_holes))
         n_ext = int(np.count_nonzero(exterior))
         sci = sci.copy()
+        # Exterior SCI is exact 0 (not sky_f): Rice CompImageHDU re-levels a
+        # non-zero constant pedestal into the sparse illuminated-row band, and
+        # ST123CSY already records the sky used for provenance / photometry.
         if n_ext:
-            sci[exterior] = np.float32(sky_f)
+            sci[exterior] = np.float32(0.0)
         if n_inpaint:
             sci = _inpaint_from_neighbors(sci, small_holes, good)
-        still = ~np.isfinite(sci)
+        if n_source:
+            sci = _inpaint_smooth_from_neighbors(sci, smooth_holes, good)
+        # Interior NaNs on sources stay NaN / drizzle SCI -- never promote
+        # them into exterior sky (that is the galaxy-core speckle mode).
+        still = ~np.isfinite(sci) & exterior
         if np.any(still):
-            sci[still] = np.float32(sky_f)
-            exterior = exterior | still
-            n_ext = int(np.count_nonzero(exterior))
-        hot = _isolated_sci_outliers(sci, good)
-        n_hot = int(np.count_nonzero(hot))
-        if n_hot:
-            remain = good & ~hot
-            sci = _inpaint_from_neighbors(sci, hot, remain)
-        sci_hdu.data = sci
-        # True non-coverage and unreliable edge / hot spikes: drop weight.
-        # Inpainted interior holes keep (restored) coverage so *mask does not
-        # DMIN them; DQ bit 2 records the cosmetic fill.
-        ignore = exterior | single_edge | hot
+            sci[still] = np.float32(0.0)
+        hot = np.zeros(sci.shape, dtype=bool)
+        n_hot = 0
+        if do_hot:
+            hot = _isolated_sci_outliers(sci, good)
+            n_hot = int(np.count_nonzero(hot))
+            if n_hot:
+                # Keep coverage: inpaint SCI only. Do NOT zero WHT or force
+                # sky -- that paints speckles into galaxy cores.
+                remain = good & ~hot
+                sci = _inpaint_from_neighbors(sci, hot, remain)
+        # True non-coverage and unreliable WFPC2 edge: drop weight.
+        # Interior CR holes keep restored coverage after inpaint.
+        # Bright-source / large holes keep WHT=0 (SCI only cosmetics).
+        ignore = exterior | single_edge | smooth_holes
         wht = None
         if wht_hdu is not None and np.asarray(wht_hdu.data).shape == sci.shape:
             wht = np.asarray(wht_hdu.data, dtype=np.float32).copy()
@@ -917,20 +1147,35 @@ def fill_drizzle_uncovered_with_sky(
         if ctx_hdu is not None and np.asarray(ctx_hdu.data).shape == sci.shape:
             ctx_out = np.asarray(ctx_hdu.data).copy()
             ctx_out[exterior] = 0
+            if n_source:
+                ctx_out[smooth_holes] = 0
         if n_inpaint and wht is not None:
             wht, ctx_out = _restore_coverage_from_neighbors(
                 wht, ctx_out, small_holes, good
             )
-        if wht is not None and wht_hdu is not None:
+        # Sky force applies ONLY to true exterior (and grown / edge-fringe
+        # exterior). Never rewrite interior WHT=0 / hot-clip pixels to sky.
+        # Keep exterior at exact 0 for Rice-stable L3 write / ds9.
+        if n_ext:
+            sci[exterior] = np.float32(0.0)
+        if wht is not None:
             wht_hdu.data = wht
+        sci_hdu.data = sci
         if ctx_out is not None and ctx_hdu is not None:
             ctx_hdu.data = ctx_out
         dq_hdu = _ensure_l3_dq_hdu(hdul, sci.shape)
+        # Rebuild L3 bits each fill: a prior pass may have marked large
+        # interior caverns as no_data, and leaving bit1 set after smooth
+        # inpaint poisons the exterior-band metric / ds9 DQ view.
         dq = np.asarray(dq_hdu.data, dtype=np.int16).copy()
+        l3_bits = int(no_data_bit | inpaint_bit | unreliable_bit)
+        dq = np.int16(dq & ~np.int16(l3_bits))
         if n_ext:
             dq[exterior] = np.int16(dq[exterior] | no_data_bit)
         if n_inpaint:
             dq[small_holes] = np.int16(dq[small_holes] | inpaint_bit)
+        if n_source:
+            dq[smooth_holes] = np.int16(dq[smooth_holes] | inpaint_bit)
         if n_hot:
             dq[hot] = np.int16(dq[hot] | inpaint_bit)
         if n_single:
@@ -939,11 +1184,14 @@ def fill_drizzle_uncovered_with_sky(
         prim = hdul[0].header
         if 'ST123SGL' in prim:
             del prim['ST123SGL']
+        if 'ST123HOT' in prim and n_hot == 0:
+            del prim['ST123HOT']
         prim['ST123CTX'] = (
             True,
             (
                 f'st123: SCI fill ext={n_ext} inpaint={n_inpaint} '
-                f'hot={n_hot} edge_single={n_single} sky={sky_f:.6g}'
+                f'source={n_source} hot={n_hot} edge_single={n_single} '
+                f'sky={sky_f:.6g}'
             ),
         )
         prim['ST123CSY'] = (
@@ -962,19 +1210,31 @@ def fill_drizzle_uncovered_with_sky(
         if n_hot > 0:
             prim['ST123HOT'] = (
                 int(n_hot),
-                'st123: isolated SCI hot/cold pixels inpainted',
+                'st123: optional hot-clip inpaint (SCI only; WHT kept)',
             )
-        hdul.flush()
+        if hdul_live is None:
+            hdul.flush()
         summary['n_filled'] = n_ext
         summary['n_inpaint'] = n_inpaint
+        summary['n_source'] = n_source
         summary['n_single_ctx'] = n_single
         summary['n_hot'] = n_hot
         summary['sky'] = sky_f
+    if hdul_live is not None and not summary.get('skipped'):
+        # Stay compressed on disk: never materialize a multi-GB plain MEF.
+        try:
+            InstrumentDataModel.write_l3_fits(p, hdul_live, overwrite=True)
+        except Exception as exc:
+            logger.warning(
+                'recompress after CTX/sky fill on %s failed: %s', p.name, exc
+            )
     logger.info(
-        'Filled %s: sky=%d inpaint=%d hot=%d edge_single=%d (edge_pix=%d) sky=%.6g',
+        'Filled %s: sky=%d inpaint=%d source=%d hot=%d edge_single=%d '
+        '(edge_pix=%d) sky=%.6g',
         p.name,
         summary['n_filled'],
         summary['n_inpaint'],
+        summary.get('n_source', 0),
         summary['n_hot'],
         summary['n_single_ctx'],
         summary['drop_single_ctx_edge_pix'],
@@ -1029,7 +1289,7 @@ def _finalize_drizzle_product(
         logger.warning(
             'CTX/sky fill failed for %s: %s', product.name, exc
         )
-    # Default L3 on-disk form: CompImageHDU Rice compression (datamodel).
+    # Default L3 on-disk form: Rice CompImageHDU (zero uncovered SCI first).
     try:
         from st123.datamodels.hst.hst import HSTDataModel
 
@@ -2000,7 +2260,15 @@ def _measure_extension_sky(
     *,
     good_dq_bits: int = 0,
 ) -> float | None:
-    """Robust sky (sigma-clipped median) for one SCI array; ``None`` if empty."""
+    """
+    Robust sky for one SCI array; ``None`` if empty.
+
+    Uses asymmetric sigma-clip (loose lower, tight upper) so galaxy-filled
+    subarrays / SN pointings do not bias the sky high. A high median relative
+    to the lower 16th percentile falls back to that percentile -- otherwise
+    AstroDrizzle ``match`` leaves pedestal jumps when 1K subarrays are
+    combined with full-frame UVIS.
+    """
     import numpy as np
     from astropy.stats import sigma_clipped_stats
 
@@ -2017,14 +2285,62 @@ def _measure_extension_sky(
         mask = mask & ~bad
     if int(np.count_nonzero(mask)) < 500:
         return None
-    _, med, _ = sigma_clipped_stats(arr[mask], sigma=3.0, maxiters=5)
+    sample = arr[mask]
+    _, med, std = sigma_clipped_stats(
+        sample,
+        sigma=3.0,
+        maxiters=5,
+        sigma_lower=5.0,
+        sigma_upper=2.0,
+    )
+    if not np.isfinite(med):
+        return None
+    try:
+        p16 = float(np.percentile(sample, 16))
+    except Exception:
+        p16 = float('nan')
+    # Source-filled FOV: median sits well above the sky floor.
+    if (
+        np.isfinite(p16)
+        and np.isfinite(std)
+        and float(std) > 0.0
+        and (float(med) - p16) > 2.0 * float(std)
+    ):
+        return float(p16)
     return float(med)
+
+
+def _is_subarray_exposure(path: PathLike) -> bool:
+    """True when the FITS is a UVIS/ACS subarray (no blank-sky corners)."""
+    import numpy as np
+
+    p = Path(path)
+    try:
+        with as_datamodel(p).open(mode='readonly', memmap=True) as hdul:
+            prim = hdul[0].header
+            sub = prim.get('SUBARRAY')
+            if sub in (True, 'T', 't', 'YES', 'Yes', 'yes'):
+                return True
+            if sub in (False, 'F', 'f', 'NO', 'No', 'no'):
+                return False
+            # Shape heuristic when SUBARRAY is absent: full UVIS ~2051x4096.
+            for hdu in hdul:
+                if getattr(hdu, 'name', '') != 'SCI' or hdu.data is None:
+                    continue
+                shape = tuple(int(x) for x in np.asarray(hdu.data).shape[-2:])
+                if min(shape) > 0 and max(shape) < 1500:
+                    return True
+                break
+    except Exception:
+        return False
+    return False
 
 
 def subtract_per_chip_sky(
     path: PathLike,
     *,
     comment: str = 'st123: per-chip sky for UVIS/ACS gap fill',
+    sky_override: float | None = None,
 ) -> dict:
     """
     Subtract an independent sky from every SCI extension in *path*.
@@ -2034,11 +2350,20 @@ def subtract_per_chip_sky(
     those pedestals appear as background jumps along the chip-gap fill.
     Subtracting each chip's own robust sky removes the jump; gap sectors then
     only show higher variance from single-frame coverage.
+
+    *sky_override* forces a common sky (used for galaxy-filled subarrays that
+    borrow the full-frame sibling sky).
     """
     import numpy as np
 
     p = Path(path)
-    report: dict = {'path': str(p), 'chips': [], 'n_subtracted': 0}
+    report: dict = {
+        'path': str(p),
+        'chips': [],
+        'n_subtracted': 0,
+        'subarray': _is_subarray_exposure(p),
+        'sky_override': sky_override,
+    }
     with as_datamodel(p).open(mode='update', memmap=False) as hdul:
         sci_idxs = [
             i
@@ -2063,8 +2388,12 @@ def subtract_per_chip_sky(
                 ):
                     dq = h2.data
                     break
-            sky = _measure_extension_sky(hdu.data, dq)
-            row = {'extver': extver, 'sky': sky}
+            if sky_override is not None and np.isfinite(sky_override):
+                sky = float(sky_override)
+                row = {'extver': extver, 'sky': sky, 'borrowed': True}
+            else:
+                sky = _measure_extension_sky(hdu.data, dq)
+                row = {'extver': extver, 'sky': sky}
             if sky is None or not np.isfinite(sky):
                 report['chips'].append(row)
                 continue
@@ -2072,6 +2401,11 @@ def subtract_per_chip_sky(
             # AstroDrizzle still reads MDRIZSKY when skysub runs; keep at 0.
             hdu.header['MDRIZSKY'] = (0.0, comment)
             hdu.header['ST123SKY'] = (float(sky), comment)
+            if row.get('borrowed'):
+                hdu.header['ST123SBW'] = (
+                    True,
+                    'st123: subarray sky borrowed from full-frame sibling',
+                )
             row['subtracted'] = True
             report['chips'].append(row)
             report['n_subtracted'] += 1
@@ -2082,6 +2416,149 @@ def subtract_per_chip_sky(
             )
         hdul.flush()
     return report
+
+
+def subtract_per_chip_sky_group(paths: Sequence[PathLike]) -> list[dict]:
+    """
+    Per-chip sky for a drizzle group, borrowing full-frame sky for subarrays.
+
+    Galaxy-centered UVIS 1K/512 subarrays have no blank sky; measuring sky on
+    them leaves a large pedestal that ``skymethod=match`` cannot remove when
+    they are combined with full-frame visits. When any full-frame exposure is
+    present, subarrays reuse the median full-frame chip sky.
+    """
+    import numpy as np
+
+    seq = [Path(p) for p in paths]
+    if not seq:
+        return []
+    measured: list[tuple[Path, bool, list[float]]] = []
+    for path in seq:
+        is_sub = _is_subarray_exposure(path)
+        skies: list[float] = []
+        if not is_sub:
+            with as_datamodel(path).open(mode='readonly', memmap=True) as hdul:
+                for hdu in hdul:
+                    if getattr(hdu, 'name', '') != 'SCI' or hdu.data is None:
+                        continue
+                    extver = hdu.header.get('EXTVER')
+                    dq = None
+                    for h2 in hdul:
+                        if (
+                            getattr(h2, 'name', '') == 'DQ'
+                            and h2.header.get('EXTVER', None) == extver
+                            and h2.data is not None
+                        ):
+                            dq = h2.data
+                            break
+                    sky = _measure_extension_sky(hdu.data, dq)
+                    if sky is not None and np.isfinite(sky):
+                        skies.append(float(sky))
+        measured.append((path, is_sub, skies))
+    full_skies = [s for _p, is_sub, skies in measured if not is_sub for s in skies]
+    borrow = float(np.median(full_skies)) if full_skies else None
+    reports: list[dict] = []
+    for path, is_sub, _skies in measured:
+        override = borrow if (is_sub and borrow is not None) else None
+        rep = subtract_per_chip_sky(path, sky_override=override)
+        reports.append(rep)
+        if override is not None:
+            logger.info(
+                'Subarray %s: borrowing full-frame sky=%.4f '
+                '(local measure unreliable on galaxy-filled FOV)',
+                path.name,
+                override,
+            )
+    return reports
+
+
+def astrodrizzle_sky_kwargs(
+    do_per_chip: bool,
+    sky_reports: Sequence[dict] | None = None,
+) -> dict[str, object]:
+    """
+    AstroDrizzle skysub knobs after optional per-chip subtract.
+
+    Once per-chip sky is subtracted, AstroDrizzle ``skymethod=match`` must
+    stay off for the whole group. Match re-estimates sky on galaxy-filled
+    FOVs and applies different residual pedestals per visit, which shows up
+    as a spatial jump where footprints do not fully overlap (and undoes
+    subarray sky borrow when that path is active).
+    """
+    # sky_reports kept for call-site compatibility; borrow no longer gates skysub.
+    _ = sky_reports
+    if bool(do_per_chip):
+        return {'skysub': False, 'skymethod': 'match'}
+    return {'skysub': True, 'skymethod': 'globalmin+match'}
+
+
+def scale_group_photflam(paths: Sequence[PathLike]) -> list[dict]:
+    """
+    Multiply each SCI by PHOTFLAM / group-median PHOTFLAM.
+
+    Drizzle ``final_units=cps`` does not equalize throughput. Mixed-epoch
+    UVIS F555W PHOTFLAM differs by ~2 percent; scaling before drizzle
+    removes that visit-to-visit gain.
+    """
+    import numpy as np
+
+    seq = [Path(p) for p in paths]
+    phot: list[float | None] = []
+    for path in seq:
+        val: float | None = None
+        try:
+            with as_datamodel(path).open(mode='readonly', memmap=True) as hdul:
+                for hdu in hdul:
+                    raw = hdu.header.get('PHOTFLAM')
+                    if raw is None:
+                        continue
+                    f = float(raw)
+                    if np.isfinite(f) and f > 0:
+                        val = f
+                        break
+        except Exception:
+            val = None
+        phot.append(val)
+    finite = [p for p in phot if p is not None]
+    ref = float(np.median(finite)) if finite else None
+    reports: list[dict] = []
+    if ref is None or not np.isfinite(ref) or ref <= 0:
+        return [{'path': str(p), 'photflam': ph, 'scale': None} for p, ph in zip(seq, phot)]
+    for path, ph in zip(seq, phot):
+        row = {'path': str(path), 'photflam': ph, 'ref': ref, 'scale': None}
+        if ph is None:
+            reports.append(row)
+            continue
+        scale = float(ph) / ref
+        if abs(scale - 1.0) < 1.0e-4:
+            row['scale'] = 1.0
+            reports.append(row)
+            continue
+        with as_datamodel(path).open(mode='update', memmap=False) as hdul:
+            for hdu in hdul:
+                if getattr(hdu, 'name', '') != 'SCI' or hdu.data is None:
+                    continue
+                hdu.data = np.asarray(hdu.data, dtype=float) * scale
+                hdu.header['ST123PFS'] = (
+                    scale,
+                    'st123: SCI scaled by PHOTFLAM/group median',
+                )
+            if len(hdul):
+                hdul[0].header['ST123PFS'] = (
+                    scale,
+                    'st123: PHOTFLAM relative flux scale',
+                )
+            hdul.flush()
+        row['scale'] = scale
+        reports.append(row)
+        logger.info(
+            'PHOTFLAM scale %s: photflam=%.6e ref=%.6e factor=%.6f',
+            path.name,
+            float(ph),
+            ref,
+            scale,
+        )
+    return reports
 
 
 # 1-2 frame stacks cannot fill DQ holes from a second dither.
@@ -2364,31 +2841,42 @@ def drizzle_filter_group(
     ]
 
     do_per_chip = bool(is_uvis) if per_chip_sky is None else bool(per_chip_sky)
+    sky_reports: list[dict] = []
     if do_per_chip:
-        for sp in staged:
-            rep = subtract_per_chip_sky(sp)
+        # Equalize throughput BEFORE sky measure/borrow so full-frame sky and
+        # subarray borrow share one PHOTFLAM scale (otherwise a ~2% visit gain
+        # leaves a substamp pedestal after cps drizzle).
+        for pref in scale_group_photflam(staged):
+            if pref.get('scale') not in (None, 1.0):
+                logger.info(
+                    'PHOTFLAM relative scale %s factor=%s',
+                    Path(pref['path']).name,
+                    pref.get('scale'),
+                )
+        # Group-aware: subarrays borrow full-frame sky when both are present.
+        sky_reports = subtract_per_chip_sky_group(staged)
+        for rep in sky_reports:
             logger.info(
                 'Per-chip sky subtracted for %s (%d SCI): %s',
-                Path(sp).name,
+                Path(rep.get('path') or '').name,
                 rep.get('n_subtracted', 0),
                 [
                     f"SCI{c.get('extver')}={c.get('sky'):.4f}"
+                    + ('(borrowed)' if c.get('borrowed') else '')
                     if c.get('sky') is not None
                     else f"SCI{c.get('extver')}=None"
                     for c in rep.get('chips') or []
                 ],
             )
 
-    # Per-chip subtract zeros ACS/UVIS pedestals. Re-enable AstroDrizzle
-    # skysub afterward with ``match`` so multi-epoch residual backgrounds
-    # equalize; a single exposure-level delta preserves chip balance.
-    # IR / single-chip paths keep the default globalmin+match skymethod.
-    if do_per_chip:
-        sky_method = 'match'
-        do_skysub = True
-    else:
-        sky_method = 'globalmin+match'
-        do_skysub = True
+    sky_kw = astrodrizzle_sky_kwargs(do_per_chip, sky_reports)
+    do_skysub = bool(sky_kw['skysub'])
+    sky_method = str(sky_kw['skymethod'])
+    if do_per_chip and not do_skysub:
+        logger.info(
+            'AstroDrizzle skysub disabled after per-chip sky '
+            '(skymethod=match would reintroduce visit pedestals)'
+        )
 
     # calwf3 already CR-flags IR (bit 512 in final_bits). AstroDrizzle driz_cr
     # false-rejects undersampled stars when one frame has a negative spike.

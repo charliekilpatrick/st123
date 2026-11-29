@@ -510,11 +510,20 @@ class InstrumentDataModel:
         'coadd_{group}_{ref}_{instrument}_{filter}_{extension}.fits'
     )
     L3_EXTENSION: str = 'i2d'
-    # Default on-disk L3 coadd compression (CompImageHDU / cfitsio Rice).
-    # Float SCI/WHT/ERR use quantized Rice; integer CTX/DQ are lossless.
+    # Default on-disk L2/L3 image compression (CompImageHDU / cfitsio).
+    # All image HDUs use Rice. Lossless float GZIP preserves exterior sky but
+    # SAOImageDS9 / Fitsy++ hangs on large multi-tile GZIP float CompImageHDUs
+    # (illegal bytepix dialog). Quantized Rice is ds9-safe; uncovered SCI must
+    # be exact zeros before compress so exterior stays a single constant
+    # (non-zero sky pedestals get re-leveled into the sparse-footprint band).
+    # Validated by tests/test_ds9_fits.py.
+    L2_COMPRESS: bool = True
     L3_COMPRESS: bool = True
     L3_COMPRESSION_TYPE: str = 'RICE_1'
     L3_QUANTIZE_LEVEL: float = 16.0
+    L3_SCI_COMPRESSION_TYPE: str = 'RICE_1'
+    L3_SCI_QUANTIZE_LEVEL: float = 16.0
+    L3_TILE_SHAPE: tuple[int, int] = (256, 256)
 
     def __init__(
         self,
@@ -542,6 +551,24 @@ class InstrumentDataModel:
             names |= sub.all_filters()
         return frozenset(names)
 
+    @staticmethod
+    def _strip_compimage_header_cards(hdr: fits.Header) -> fits.Header:
+        """Drop Z*/tile compression cards so a plain ImageHDU stays valid."""
+        out = hdr.copy()
+        drop_exact = {
+            'ZIMAGE', 'ZCMPTYPE', 'ZBITPIX', 'ZNAXIS', 'ZTILE1', 'ZTILE2',
+            'ZTILE3', 'ZQUANTIZ', 'ZDITHER0', 'ZSIMPLE', 'ZEXTEND', 'ZBLOCKED',
+            'ZTENSION', 'ZPCOUNT', 'ZGCOUNT', 'ZNAME', 'ZVERS',
+        }
+        for key in list(out.keys()):
+            ku = str(key).upper()
+            if ku in drop_exact or ku.startswith('ZNAXIS') or ku.startswith('ZTILE'):
+                try:
+                    del out[key]
+                except KeyError:
+                    pass
+        return out
+
     @classmethod
     def compress_image_hdu(
         cls,
@@ -549,33 +576,78 @@ class InstrumentDataModel:
         *,
         compression_type: str | None = None,
         quantize_level: float | None = None,
-    ) -> fits.CompImageHDU:
+        tile_shape: tuple[int, int] | None = None,
+    ) -> fits.CompImageHDU | fits.ImageHDU:
         """
         Wrap a 2-D image HDU as :class:`~astropy.io.fits.CompImageHDU`.
 
-        Already-compressed HDUs are returned unchanged. Tables / empty
-        primaries are not valid inputs.
+        Tables / empty primaries are not valid inputs.
+
+        SCI defaults to :attr:`L3_SCI_COMPRESSION_TYPE` (Rice). When that is
+        ``NONE`` / ``PLAIN`` / empty, SCI is returned as a plain
+        :class:`~astropy.io.fits.ImageHDU`. Large lossless float GZIP
+        CompImageHDUs hang SAOImageDS9 / Fitsy++; keep SCI on Rice and zero
+        uncovered pixels before compress (see :meth:`zero_uncovered_sci_for_compress`).
         """
+        # Expand already-compressed HDUs so force-recompress can change
+        # codec / quantize / tile settings (CompImageHDU would otherwise be
+        # returned unchanged and keep the old on-disk encoding).
         if isinstance(hdu, fits.CompImageHDU):
-            return hdu
+            name0 = str(getattr(hdu, 'name', '') or '').strip() or 'SCI'
+            hdu = fits.ImageHDU(
+                data=np.asarray(hdu.data),
+                header=cls._strip_compimage_header_cards(hdu.header),
+                name=name0,
+            )
         data = hdu.data
         if data is None or getattr(data, 'ndim', 0) < 2:
             raise ValueError('compress_image_hdu requires a 2-D image array')
-        ctype = str(compression_type or cls.L3_COMPRESSION_TYPE)
-        qlevel = (
-            cls.L3_QUANTIZE_LEVEL if quantize_level is None else float(quantize_level)
-        )
-        hdr = hdu.header.copy()
         name = str(getattr(hdu, 'name', '') or '').strip() or None
+        is_sci = (name or '').upper() == 'SCI'
+        if compression_type is None:
+            ctype = (
+                str(cls.L3_SCI_COMPRESSION_TYPE)
+                if is_sci
+                else str(cls.L3_COMPRESSION_TYPE)
+            )
+        else:
+            ctype = str(compression_type)
+        ctype_u = ctype.strip().upper()
+        if ctype_u in {'', 'NONE', 'PLAIN', 'UNCOMPRESSED', 'IMAGE'}:
+            name0 = name or 'SCI'
+            return fits.ImageHDU(
+                data=np.asarray(data),
+                header=cls._strip_compimage_header_cards(hdu.header),
+                name=name0,
+            )
+        if quantize_level is None:
+            qlevel = (
+                float(cls.L3_SCI_QUANTIZE_LEVEL)
+                if is_sci
+                else float(cls.L3_QUANTIZE_LEVEL)
+            )
+        else:
+            qlevel = float(quantize_level)
+        tile = tile_shape if tile_shape is not None else tuple(cls.L3_TILE_SHAPE)
+        # Clamp tiles to the array. ZTILE larger than NAXIS makes a single-tile
+        # GZIP float CompImageHDU that SAOImageDS9 / Fitsy++ hangs on (illegal
+        # bytepix dialog). Never request a tile bigger than the image.
+        arr = np.asarray(data)
+        ny = int(arr.shape[-2])
+        nx = int(arr.shape[-1])
+        tile_y = max(1, min(int(tile[0]), ny))
+        tile_x = max(1, min(int(tile[1]), nx))
+        hdr = cls._strip_compimage_header_cards(hdu.header)
         kwargs: dict[str, Any] = {
-            'data': np.asarray(data),
+            'data': arr,
             'header': hdr,
             'compression_type': ctype,
+            'tile_shape': (tile_y, tile_x),
         }
         if name:
             kwargs['name'] = name
         # Quantization applies to floating-point arrays only.
-        if np.issubdtype(np.asarray(data).dtype, np.floating):
+        if np.issubdtype(arr.dtype, np.floating):
             kwargs['quantize_level'] = float(qlevel)
         return fits.CompImageHDU(**kwargs)
 
@@ -588,10 +660,11 @@ class InstrumentDataModel:
         quantize_level: float | None = None,
     ) -> fits.HDUList:
         """
-        Return a copy of *hdul* with every 2-D image extension Rice-compressed.
+        Return a copy of *hdul* with image extensions prepared for L3 write.
 
+        SCI defaults to Rice like other images (see :meth:`compress_image_hdu`).
         The primary HDU stays a :class:`~astropy.io.fits.PrimaryHDU` (data
-        moved to a compressed extension when the primary holds a 2-D array).
+        moved to an image extension when the primary holds a 2-D array).
         BinTable / ASCII table extensions are copied through unchanged.
         """
         out = fits.HDUList()
@@ -605,7 +678,7 @@ class InstrumentDataModel:
             )
             if idx == 0 and isinstance(hdu, fits.PrimaryHDU):
                 if is_image:
-                    # FITS requires a real primary; park pixels in CompImageHDU.
+                    # FITS requires a real primary; park pixels in an image HDU.
                     prim = fits.PrimaryHDU(header=hdu.header.copy())
                     for key in ('NAXIS', 'NAXIS1', 'NAXIS2', 'NAXIS3', 'BITPIX', 'BSCALE', 'BZERO'):
                         if key in prim.header:
@@ -617,7 +690,7 @@ class InstrumentDataModel:
                     name = str(getattr(hdu, 'name', '') or '').strip() or 'SCI'
                     tmp = fits.ImageHDU(
                         data=np.asarray(data),
-                        header=hdu.header.copy(),
+                        header=cls._strip_compimage_header_cards(hdu.header),
                         name=name,
                     )
                     out.append(
@@ -631,18 +704,78 @@ class InstrumentDataModel:
                     out.append(fits.PrimaryHDU(header=hdu.header.copy()))
                 continue
             if is_image:
-                if isinstance(hdu, fits.CompImageHDU):
-                    out.append(hdu.copy())
-                else:
-                    out.append(
-                        cls.compress_image_hdu(
-                            hdu,
-                            compression_type=compression_type,
-                            quantize_level=quantize_level,
-                        )
+                out.append(
+                    cls.compress_image_hdu(
+                        hdu,
+                        compression_type=compression_type,
+                        quantize_level=quantize_level,
                     )
+                )
             else:
                 out.append(hdu.copy())
+        return out
+
+    @classmethod
+    def zero_uncovered_sci_for_compress(cls, hdul: fits.HDUList) -> fits.HDUList:
+        """
+        Set true-exterior SCI pixels to 0.0 before CompImageHDU Rice write.
+
+        Quantized Rice re-levels a non-zero constant exterior on illuminated
+        rows (the sparse-footprint band). Exact zeros survive Rice and stay
+        SAOImageDS9-parseable. ``ST123CSY`` retains the sky used at fill time.
+
+        Cosmetic fills that keep ``WHT=0`` (DQ inpaint bit 2 on bright-source
+        holes; unreliable bit 4 on WFPC2 single-coverage edges) must retain
+        their SCI -- zeroing them reintroduces dark speckles in galaxy cores.
+        """
+        try:
+            sci_hdu = hdul['SCI']
+        except Exception:
+            return hdul
+        if sci_hdu is None or getattr(sci_hdu, 'data', None) is None:
+            return hdul
+        wht = None
+        try:
+            wht_hdu = hdul['WHT']
+            if wht_hdu is not None and getattr(wht_hdu, 'data', None) is not None:
+                wht = np.asarray(wht_hdu.data)
+        except Exception:
+            wht = None
+        sci = np.asarray(sci_hdu.data)
+        if wht is None or wht.shape != sci.shape:
+            return hdul
+        uncovered = ~np.isfinite(wht) | (wht <= 0)
+        # Preserve SCI for DQ-marked cosmetic / retained uncovered pixels.
+        try:
+            from st123.datamodels.hst.hst import HSTDataModel
+
+            dq_hdu = hdul['DQ']
+            if dq_hdu is not None and getattr(dq_hdu, 'data', None) is not None:
+                dq = np.asarray(dq_hdu.data)
+                if dq.shape == sci.shape:
+                    protect = int(HSTDataModel.L3_DQ_INPAINT) | int(
+                        HSTDataModel.L3_DQ_UNRELIABLE
+                    )
+                    uncovered = uncovered & ((dq.astype(np.int32) & protect) == 0)
+        except Exception:
+            pass
+        if not np.any(uncovered):
+            return hdul
+        # Copy SCI so callers keep their in-memory sky-filled view if shared.
+        out_sci = np.array(sci, dtype=np.float32, copy=True)
+        out_sci[uncovered] = np.float32(0.0)
+        name = str(getattr(sci_hdu, 'name', '') or 'SCI')
+        new_sci = fits.ImageHDU(
+            data=out_sci,
+            header=cls._strip_compimage_header_cards(sci_hdu.header),
+            name=name,
+        )
+        out = fits.HDUList()
+        for hdu in hdul:
+            if hdu is sci_hdu:
+                out.append(new_sci)
+            else:
+                out.append(hdu)
         return out
 
     @classmethod
@@ -667,11 +800,15 @@ class InstrumentDataModel:
             In-memory HDU list (AstroDrizzle / JWST coadd product).
         compress :
             Override :attr:`L3_COMPRESS`. When True, image extensions are
-            stored as :class:`~astropy.io.fits.CompImageHDU`.
+            stored as :class:`~astropy.io.fits.CompImageHDU` (SCI uses
+            :attr:`L3_SCI_COMPRESSION_TYPE`, default Rice).
         """
         out = Path(path)
         out.parent.mkdir(parents=True, exist_ok=True)
         do_compress = cls.L3_COMPRESS if compress is None else bool(compress)
+        if do_compress:
+            # Exact-zero uncovered SCI so Rice does not paint the sparse band.
+            hdul = cls.zero_uncovered_sci_for_compress(hdul)
         to_write = (
             cls.hdul_with_compressed_images(
                 hdul,
@@ -685,10 +822,19 @@ class InstrumentDataModel:
             prim = to_write[0].header
             prim['ST123CMP'] = (
                 True,
-                'L3 image HDUs written as CompImageHDU (Rice)',
+                'L3 image HDUs written as CompImageHDU',
             )
             ctype = str(compression_type or cls.L3_COMPRESSION_TYPE)
-            prim['ST123CMT'] = (ctype, 'cfitsio compression type')
+            prim['ST123CMT'] = (ctype, 'cfitsio compression type (non-SCI default)')
+            # ST123SCC -- not ST123SCI (that card is the JHAT SCI index).
+            prim['ST123SCC'] = (
+                str(cls.L3_SCI_COMPRESSION_TYPE),
+                'SCI codec (RICE_1=ds9-safe)',
+            )
+            prim['ST123SCQ'] = (
+                float(cls.L3_SCI_QUANTIZE_LEVEL),
+                'SCI quantize_level',
+            )
         tmp = out.with_suffix(out.suffix + '.tmp')
         try:
             to_write.writeto(tmp, overwrite=True)
@@ -700,6 +846,48 @@ class InstrumentDataModel:
                 except OSError:
                     pass
         return out
+
+    @classmethod
+    def write_l2_fits(
+        cls,
+        path: PathLike,
+        hdul: fits.HDUList,
+        *,
+        overwrite: bool = True,
+        compress: bool | None = None,
+        compression_type: str | None = None,
+        quantize_level: float | None = None,
+    ) -> Path:
+        """
+        Write an L2 MEF (JHAT / calibrated frame) with the same CompImage
+        codecs as L3 (lossless GZIP SCI + Rice auxiliaries by default).
+
+        Working JHAT products that JHAT/tweakreg must rewrite in place may
+        stay uncompressed; delivery / archive L2 copies use this path so
+        SAOImageDS9 can open them (see tests/test_ds9_fits.py).
+        """
+        out = Path(path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        do_compress = cls.L2_COMPRESS if compress is None else bool(compress)
+        # Reuse the L3 writer body; stamp L2 provenance cards after.
+        written = cls.write_l3_fits(
+            out,
+            hdul,
+            overwrite=overwrite,
+            compress=do_compress,
+            compression_type=compression_type,
+            quantize_level=quantize_level,
+        )
+        if do_compress:
+            with fits.open(written, mode='update', memmap=False) as opened:
+                prim = opened[0].header
+                prim['ST123CMP'] = (
+                    True,
+                    'L2 image HDUs written as CompImageHDU',
+                )
+                prim['ST123LVL'] = ('L2', 'st123: compressed product level')
+                opened.flush()
+        return written
 
     @classmethod
     def compress_l3_file(
@@ -720,7 +908,24 @@ class InstrumentDataModel:
         before = p.stat().st_size
         with fits.open(p, memmap=False) as hdul:
             already = any(isinstance(h, fits.CompImageHDU) for h in hdul)
-            if already and not force:
+            # Rewrite when SCI codec does not match the configured default
+            # (e.g. legacy plain / Rice SCI -> lossless GZIP).
+            sci_needs_rewrite = False
+            want = str(cls.L3_SCI_COMPRESSION_TYPE).strip().upper()
+            try:
+                sci_hdu = hdul['SCI']
+            except KeyError:
+                sci_hdu = None
+            if want in {'', 'NONE', 'PLAIN', 'UNCOMPRESSED', 'IMAGE'}:
+                if isinstance(sci_hdu, fits.CompImageHDU):
+                    sci_needs_rewrite = True
+            elif sci_hdu is not None:
+                have = ''
+                if isinstance(sci_hdu, fits.CompImageHDU):
+                    have = str(getattr(sci_hdu, 'compression_type', '') or '').upper()
+                if have != want:
+                    sci_needs_rewrite = True
+            if already and not force and not sci_needs_rewrite:
                 return {
                     'path': str(p),
                     'before_mb': before / 1.0e6,

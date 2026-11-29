@@ -433,6 +433,16 @@ class HSTDataModel(InstrumentDataModel):
     L3_DQ_INPAINT: int = 2
     L3_DQ_UNRELIABLE: int = 4
     L3_INPAINT_MAX_PIX: int = 2048
+    # Drizzle kernel spill: treat low-weight fringe as uncovered so SCI is
+    # forced to constant sky (subarray / sparse footprints otherwise leave a
+    # noisy band along the illuminated rows). Only fringe that touches true
+    # uncovered exterior is absorbed -- never interior low-WHT science.
+    L3_WEIGHT_FRINGE_FRAC: float = 0.05
+    L3_EXTERIOR_GROW_PIX: int = 1
+    # Post-drizzle 3x3 MAD hot-clip is OFF by default: on galaxy cores it
+    # flags tens of thousands of real pixels, zeros WHT, and (with sky
+    # force) paints sky speckles into the bright source.
+    L3_HOT_CLIP: bool = False
     DRIZZLE_DEFAULTS: dict = {
         'final_pixfrac': 0.8,
         'driz_sep_pixfrac': 0.8,

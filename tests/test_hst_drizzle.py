@@ -478,8 +478,49 @@ def test_finalize_drizzle_product_removes_drw(tmp_path: Path):
 
 
 
+def test_fill_compressed_l3_stays_compressed_without_giant_plain_mef(tmp_path: Path):
+    """Re-fill must not decompress CompImageHDU to a multi-GB plain MEF on disk."""
+    path = tmp_path / 'coadd_0_0_wfc3_f300x_drc.fits'
+    ny, nx = 128, 256
+    sky = -4.12e-4
+    sci = np.full((ny, nx), sky, dtype=np.float32)
+    wht = np.zeros((ny, nx), dtype=np.float32)
+    ctx = np.zeros((ny, nx), dtype=np.int32)
+    sci[40:90, 80:180] = 1.0
+    wht[40:90, 80:180] = 200.0
+    ctx[40:90, 80:180] = 1
+    # Non-zero pedestal on uncovered (legacy band mode).
+    HSTDataModel.write_l3_fits(
+        path,
+        fits.HDUList(
+            [
+                fits.PrimaryHDU(),
+                fits.ImageHDU(sci, name='SCI'),
+                fits.ImageHDU(wht, name='WHT'),
+                fits.ImageHDU(ctx, name='CTX'),
+            ]
+        ),
+        overwrite=True,
+    )
+    before = path.stat().st_size
+    assert before < 2_000_000
+    with fits.open(path) as hdul:
+        assert isinstance(hdul['SCI'], fits.CompImageHDU)
+    summary = fill_drizzle_uncovered_with_sky(path, drop_single_ctx_edge_pix=0)
+    assert summary.get('skipped') is False
+    after = path.stat().st_size
+    # Must remain compressed (not ~ny*nx*4*n_ext plain floats).
+    assert after < 2_000_000
+    with fits.open(path) as hdul:
+        assert isinstance(hdul['SCI'], fits.CompImageHDU)
+        assert hdul['SCI'].compression_type == 'RICE_1'
+        sci_o = np.asarray(hdul['SCI'].data)
+        wht_o = np.asarray(hdul['WHT'].data)
+        assert np.all(sci_o[wht_o <= 0] == 0.0)
+
+
 def test_fill_drizzle_uncovered_with_sky_ctx_and_nan(tmp_path: Path):
-    """CTX=0 and NaN SCI pixels become the illuminated median; WHT stays 0."""
+    """CTX=0 and NaN SCI pixels become exterior zeros; WHT stays 0."""
     ny = nx = 32
     sci = np.full((ny, nx), 2.5, dtype=np.float32)
     sci[0:8, :] = np.nan  # uncovered NaNs
@@ -507,7 +548,11 @@ def test_fill_drizzle_uncovered_with_sky_ctx_and_nan(tmp_path: Path):
     with fits.open(path) as hdul:
         data = np.asarray(hdul['SCI'].data)
         assert np.isfinite(data).all()
-        assert np.allclose(data[0:8, :], summary['sky'], rtol=0, atol=1e-5)
+        # Exterior SCI is exact 0 (ST123CSY keeps the measured sky).
+        assert np.allclose(data[0:8, :], 0.0, rtol=0, atol=1e-5)
+        assert float(hdul[0].header['ST123CSY']) == pytest.approx(
+            float(summary['sky']), abs=1e-5
+        )
         assert float(hdul['WHT'].data[2, 2]) == 0.0
         assert int(hdul['CTX'].data[2, 2]) == 0
         # Illuminated core unchanged (aside from the bright pixel).
@@ -558,8 +603,11 @@ def test_fill_drizzle_drops_wfpc2_edge_single_bit_ctx(tmp_path: Path):
         assert np.all(hdul['CTX'].data[:, 2:8] == 1)
         dq = np.asarray(hdul['DQ'].data)
         assert np.all(dq[:, 2:8] & HSTDataModel.L3_DQ_UNRELIABLE)
-        # True uncovered rim is sky + no-data DQ.
-        assert np.allclose(hdul['SCI'].data[:, 0:2], summary['sky'])
+        # True uncovered rim is exact 0 + no-data DQ (ST123CSY has sky).
+        assert np.allclose(hdul['SCI'].data[:, 0:2], 0.0)
+        assert float(hdul[0].header['ST123CSY']) == pytest.approx(
+            float(summary['sky']), abs=1e-5
+        )
         assert np.all(dq[:, 0:2] & HSTDataModel.L3_DQ_NO_DATA)
         # Interior single-bit island retained as good.
         assert float(hdul['SCI'].data[24, 34]) == 4.0
@@ -695,14 +743,17 @@ def test_fill_drizzle_inpaints_small_holes_and_flags_dq(tmp_path: Path):
         assert hdul[0].header.get('ST123DQ') is True
 
 
-def test_fill_drizzle_clips_isolated_hot_pixels(tmp_path: Path):
-    """Drizzled-in ACS hot pixels (CTX>0) are inpainted; stars are kept."""
+def test_fill_drizzle_hot_clip_off_by_default(tmp_path: Path):
+    """Default fill must not MAD-clip galaxy-core pixels into sky speckles."""
+    assert HSTDataModel.L3_HOT_CLIP is False
     ny = nx = 64
     rng = np.random.default_rng(0)
     sci = np.full((ny, nx), 5.0, dtype=np.float32)
     sci += rng.normal(0.0, 0.05, (ny, nx)).astype(np.float32)
-    sci[40, 40] = 80.0
-    sci[12:18, 12:18] = 20.0  # extended source, must survive
+    # Steep bright core (would trip global MAD hot-clip).
+    yy, xx = np.mgrid[0:ny, 0:nx]
+    sci += 80.0 * np.exp(-(((yy - 32) / 3.0) ** 2 + ((xx - 32) / 3.0) ** 2))
+    sci[40, 40] = 200.0
     wht = np.full((ny, nx), 50.0, dtype=np.float32)
     ctx = np.full((ny, nx), 5, dtype=np.int32)
     path = tmp_path / 'coadd_acs_f555w_drc.fits'
@@ -718,13 +769,440 @@ def test_fill_drizzle_clips_isolated_hot_pixels(tmp_path: Path):
     ).writeto(path)
 
     summary = fill_drizzle_uncovered_with_sky(path, drop_single_ctx_edge_pix=0)
+    assert summary['n_hot'] == 0
+    with fits.open(path) as hdul:
+        assert float(hdul['SCI'].data[40, 40]) == pytest.approx(200.0, abs=1e-3)
+        assert float(hdul['WHT'].data[40, 40]) > 0
+        assert float(hdul['SCI'].data[32, 32]) > 50.0
+        assert hdul[0].header.get('ST123HOT') in (None, 0)
+
+
+def test_fill_drizzle_does_not_sky_fill_galaxy_core_holes(tmp_path: Path):
+    """Bright-core holes get smooth SCI fill, not sky, and keep WHT=0."""
+    ny = nx = 64
+    sky = 5.0
+    yy, xx = np.mgrid[0:ny, 0:nx]
+    sci = np.full((ny, nx), sky, dtype=np.float32)
+    sci += 80.0 * np.exp(-(((yy - 32) / 4.0) ** 2 + ((xx - 32) / 4.0) ** 2))
+    # CR-like hole at the peak.
+    sci[30:34, 30:34] = np.nan
+    wht = np.full((ny, nx), 50.0, dtype=np.float32)
+    wht[30:34, 30:34] = 0.0
+    ctx = np.full((ny, nx), 5, dtype=np.int32)
+    ctx[30:34, 30:34] = 0
+    path = tmp_path / 'coadd_wfc3_f555w_drc.fits'
+    primary = fits.PrimaryHDU()
+    primary.header['INSTRUME'] = 'WFC3'
+    fits.HDUList(
+        [
+            primary,
+            fits.ImageHDU(sci, name='SCI'),
+            fits.ImageHDU(wht, name='WHT'),
+            fits.ImageHDU(ctx, name='CTX'),
+        ]
+    ).writeto(path)
+
+    summary = fill_drizzle_uncovered_with_sky(path, drop_single_ctx_edge_pix=0)
+    assert summary.get('n_hot', 0) == 0
+    assert int(summary.get('n_source', 0)) >= 1
+    with fits.open(path) as hdul:
+        hole = np.asarray(hdul['SCI'].data)[31:33, 31:33]
+        sky_out = float(summary['sky'])
+        assert np.all(np.isfinite(hole))
+        # Follow local galaxy SB -- not sky pedestal, not exact zero.
+        assert float(np.min(hole)) > sky_out + 1.0
+        assert float(np.min(hole)) > 1.0
+        assert np.all(np.asarray(hdul['WHT'].data)[31:33, 31:33] <= 0)
+        assert float(hdul['SCI'].data[32, 28]) > 20.0
+
+
+def test_fill_drizzle_smooth_fills_large_interior_holes(tmp_path: Path):
+    """Interior caverns larger than L3_INPAINT_MAX_PIX must not become exterior zeros."""
+    ny = nx = 128
+    sky = 2.0
+    sci = np.full((ny, nx), sky, dtype=np.float32)
+    yy, xx = np.mgrid[0:ny, 0:nx]
+    sci += 40.0 * np.exp(-(((yy - 64) / 12.0) ** 2 + ((xx - 64) / 12.0) ** 2))
+    # Large interior void (bigger than default max_pix=2048 would have been
+    # exterior-zeroed under the old size gate -- use a 50x50=2500 hole).
+    sci[40:90, 40:90] = 0.0
+    wht = np.full((ny, nx), 20.0, dtype=np.float32)
+    wht[40:90, 40:90] = 0.0
+    ctx = np.full((ny, nx), 3, dtype=np.int32)
+    ctx[40:90, 40:90] = 0
+    path = tmp_path / 'coadd_acs_f814w_drc.fits'
+    primary = fits.PrimaryHDU()
+    primary.header['INSTRUME'] = 'ACS'
+    fits.HDUList(
+        [
+            primary,
+            fits.ImageHDU(sci, name='SCI'),
+            fits.ImageHDU(wht, name='WHT'),
+            fits.ImageHDU(ctx, name='CTX'),
+        ]
+    ).writeto(path)
+
+    summary = fill_drizzle_uncovered_with_sky(path, drop_single_ctx_edge_pix=0)
+    assert int(summary.get('n_source', 0)) >= 2500
+    with fits.open(path) as hdul:
+        hole = np.asarray(hdul['SCI'].data)[50:80, 50:80]
+        assert float(np.median(hole)) > 1.0
+        assert np.all(np.asarray(hdul['WHT'].data)[50:80, 50:80] <= 0)
+        assert np.all(
+            (np.asarray(hdul['DQ'].data)[50:80, 50:80] & HSTDataModel.L3_DQ_INPAINT) != 0
+        )
+
+
+def test_astrodrizzle_sky_kwargs_disables_skysub_after_per_chip():
+    """Per-chip sky subtract must not be followed by AstroDrizzle match."""
+    from st123.stages.mosaic.hst_drizzle import astrodrizzle_sky_kwargs
+
+    kw = astrodrizzle_sky_kwargs(
+        True, [{'path': 'sub.fits', 'sky_override': 11.7}]
+    )
+    assert kw['skysub'] is False
+    kw_full = astrodrizzle_sky_kwargs(True, [{'path': 'full.fits', 'sky_override': None}])
+    assert kw_full['skysub'] is False
+    assert kw_full['skymethod'] == 'match'
+    kw_ir = astrodrizzle_sky_kwargs(False, [])
+    assert kw_ir['skymethod'] == 'globalmin+match'
+    assert kw_ir['skysub'] is True
+
+
+def test_scale_group_photflam_equalizes_visit_throughput(tmp_path: Path):
+    from st123.stages.mosaic.hst_drizzle import scale_group_photflam
+
+    def _write(name: str, photflam: float, level: float) -> Path:
+        path = tmp_path / name
+        prim = fits.PrimaryHDU()
+        sci = fits.ImageHDU(
+            np.full((16, 16), level, dtype=np.float32),
+            name='SCI',
+            header=fits.Header({'EXTVER': 1, 'PHOTFLAM': photflam}),
+        )
+        fits.HDUList([prim, sci]).writeto(path)
+        return path
+
+    a = _write('a_flc.fits', 1.0e-19, 10.0)
+    b = _write('b_flc.fits', 1.1e-19, 10.0)
+    reps = scale_group_photflam([a, b])
+    by = {Path(r['path']).name: r for r in reps}
+    assert by['b_flc.fits']['scale'] == pytest.approx(1.1 / 1.05, rel=1e-4)
+    with fits.open(b) as hdul:
+        assert float(np.mean(hdul['SCI'].data)) == pytest.approx(
+            10.0 * (1.1e-19 / 1.05e-19), rel=1e-4
+        )
+        assert hdul['SCI'].header.get('ST123PFS') is not None
+
+
+def test_photflam_runs_before_sky_in_drizzle_source_order():
+    """PHOTFLAM must precede sky borrow so pedestals share one throughput scale."""
+    import inspect
+
+    from st123.stages.mosaic import hst_drizzle as mod
+
+    src = inspect.getsource(mod.drizzle_filter_group)
+    i_phot = src.find('scale_group_photflam(staged)')
+    i_sky = src.find('subtract_per_chip_sky_group(staged)')
+    assert i_phot >= 0 and i_sky >= 0
+    assert i_phot < i_sky
+
+
+def test_fill_drizzle_optional_hot_clip_keeps_weight(tmp_path: Path):
+    """Opt-in hot-clip inpaints SCI but must not zero WHT / force sky."""
+    ny = nx = 64
+    rng = np.random.default_rng(0)
+    sci = np.full((ny, nx), 5.0, dtype=np.float32)
+    sci += rng.normal(0.0, 0.05, (ny, nx)).astype(np.float32)
+    sci[40, 40] = 80.0
+    sci[12:18, 12:18] = 20.0
+    wht = np.full((ny, nx), 50.0, dtype=np.float32)
+    ctx = np.full((ny, nx), 5, dtype=np.int32)
+    path = tmp_path / 'coadd_acs_f555w_hotclip_drc.fits'
+    primary = fits.PrimaryHDU()
+    primary.header['INSTRUME'] = 'ACS'
+    fits.HDUList(
+        [
+            primary,
+            fits.ImageHDU(sci, name='SCI'),
+            fits.ImageHDU(wht, name='WHT'),
+            fits.ImageHDU(ctx, name='CTX'),
+        ]
+    ).writeto(path)
+
+    summary = fill_drizzle_uncovered_with_sky(
+        path, drop_single_ctx_edge_pix=0, clip_hot_pixels=True
+    )
     assert summary['n_hot'] >= 1
     with fits.open(path) as hdul:
         assert float(hdul['SCI'].data[40, 40]) < 20.0
-        assert float(hdul['WHT'].data[40, 40]) == 0.0
+        assert float(hdul['WHT'].data[40, 40]) > 0.0
         assert int(hdul['DQ'].data[40, 40]) & HSTDataModel.L3_DQ_INPAINT
         assert float(hdul['SCI'].data[15, 15]) > 15.0
-        assert hdul[0].header.get('ST123HOT') == summary['n_hot']
+
+
+def _sparse_subarray_coadd(
+    path: Path,
+    *,
+    instrument: str,
+    filt: str,
+) -> None:
+    """Build a sparse island with same-row blot fringe (F300X-class)."""
+    ny, nx = 64, 96
+    sci = np.full((ny, nx), 0.5, dtype=np.float32)  # junk outside
+    wht = np.zeros((ny, nx), dtype=np.float32)
+    ctx = np.zeros((ny, nx), dtype=np.int32)
+    # Illuminated subarray island.
+    sci[20:40, 30:70] = 1.0
+    wht[20:40, 30:70] = 20.0
+    ctx[20:40, 30:70] = 1
+    # Drizzle blot fringe (same rows, low weight, high SCI).
+    sci[20:40, 20:30] = 3.5
+    wht[20:40, 20:30] = 0.5  # << 0.05 * 20
+    ctx[20:40, 20:30] = 1
+    # Residual uncovered junk in the same rows.
+    sci[20:40, 70:90] = np.linspace(0.1, 2.0, 20 * 20, dtype=np.float32).reshape(
+        20, 20
+    )
+    primary = fits.PrimaryHDU()
+    primary.header['INSTRUME'] = instrument
+    primary.header['FILTER'] = filt
+    fits.HDUList(
+        [
+            primary,
+            fits.ImageHDU(sci, name='SCI'),
+            fits.ImageHDU(wht, name='WHT'),
+            fits.ImageHDU(ctx, name='CTX'),
+        ]
+    ).writeto(path)
+
+
+@pytest.mark.parametrize(
+    'name,instrument,filt',
+    [
+        ('coadd_0_0_wfc3_f300x_drc.fits', 'WFC3', 'F300X'),
+        ('coadd_0_0_wfc3_f475x_drc.fits', 'WFC3', 'F475X'),
+        ('coadd_0_1_acs_f625w_drc.fits', 'ACS', 'F625W'),
+    ],
+)
+def test_fill_drizzle_zeros_subarray_row_band_and_fringe(
+    tmp_path: Path, name: str, instrument: str, filt: str
+):
+    """Sparse/subarray footprints must not leave a noisy SCI band at WHT=0."""
+    from st123.stages.mosaic.hst_drizzle import illuminated_row_exterior_sky_stats
+
+    path = tmp_path / name
+    _sparse_subarray_coadd(path, instrument=instrument, filt=filt)
+
+    summary = fill_drizzle_uncovered_with_sky(path, drop_single_ctx_edge_pix=0)
+    assert summary.get('skipped') is False
+    assert summary.get('sky') is not None
+    with fits.open(path) as hdul:
+        out = np.asarray(hdul['SCI'].data)
+        wht_o = np.asarray(hdul['WHT'].data)
+        ctx_o = np.asarray(hdul['CTX'].data)
+        # Explicit blot fringe (same rows, was WHT=0.5) is now uncovered.
+        fringe = (slice(20, 40), slice(20, 30))
+        assert np.all(wht_o[fringe] <= 0)
+        assert np.allclose(out[fringe], 0.0, rtol=0, atol=1e-6)
+        assert np.all(ctx_o[fringe] == 0)
+        # Same-row uncovered / fringe is exact 0 and zero weight.
+        band = (slice(20, 40), slice(0, 96))
+        zero = wht_o[band] <= 0
+        assert zero.any()
+        assert np.allclose(out[band][zero], 0.0, rtol=0, atol=1e-6)
+        assert float(np.std(out[band][zero])) < 1e-6
+        assert int(np.unique(out[band][zero]).size) == 1
+        # Core coverage survives.
+        assert float(wht_o[30, 50]) > 0
+        assert float(out[30, 50]) == pytest.approx(1.0, abs=1e-5)
+
+    # Production on-disk path: Rice SCI with uncovered forced to 0 (ds9-safe;
+    # non-zero sky exteriors reintroduce the band under Rice quantization).
+    HSTDataModel.compress_l3_file(path, force=True)
+    stats = illuminated_row_exterior_sky_stats(path)
+    assert stats['ok'] is True, stats
+    assert stats['nunique'] == 1
+    assert float(stats['max_abs_sky']) <= 1.0e-6
+    with fits.open(path) as hdul:
+        assert isinstance(hdul['SCI'], fits.CompImageHDU)
+        assert hdul['SCI'].compression_type == 'RICE_1'
+        assert isinstance(hdul['WHT'], fits.CompImageHDU)
+        wht = np.asarray(hdul['WHT'].data)
+        sci = np.asarray(hdul['SCI'].data)
+        assert np.all(sci[wht <= 0] == 0.0)
+
+
+def test_quantized_rice_row_tiles_break_nonzero_exterior_constant(tmp_path: Path):
+    """Lock the failure mode: Rice + non-zero exterior pedestal paints a band."""
+    from st123.stages.mosaic.hst_drizzle import illuminated_row_exterior_sky_stats
+
+    # Wide stamp + bright sources so Rice quantization (q=16, row tiles)
+    # re-levels a non-zero exterior differently on each illuminated row --
+    # the sn2020zbv F300X failure mode when exterior was left at sky.
+    ny, nx = 128, 512
+    sky0 = -0.0004
+    sci = np.full((ny, nx), sky0, dtype=np.float32)
+    wht = np.zeros((ny, nx), dtype=np.float32)
+    ctx = np.zeros((ny, nx), dtype=np.int32)
+    sci[40:90, 200:300] = 1.0
+    sci[50:70, 220:280] = 50.0  # bright core
+    wht[40:90, 200:300] = 400.0
+    ctx[40:90, 200:300] = 1
+    path = tmp_path / 'coadd_0_0_wfc3_f300x_drc.fits'
+    primary = fits.PrimaryHDU()
+    primary.header['INSTRUME'] = 'WFC3'
+    primary.header['FILTER'] = 'F300X'
+    primary.header['ST123CSY'] = sky0
+    fits.HDUList(
+        [
+            primary,
+            fits.ImageHDU(sci, name='SCI'),
+            fits.ImageHDU(wht, name='WHT'),
+            fits.ImageHDU(ctx, name='CTX'),
+        ]
+    ).writeto(path)
+    # Production fill zeros the exterior; metric must pass before compress.
+    fill_drizzle_uncovered_with_sky(path, drop_single_ctx_edge_pix=0)
+    pre = illuminated_row_exterior_sky_stats(path)
+    assert pre['ok'] is True, pre
+    # Force the old (broken) encoding: Rice with a large non-zero exterior
+    # pedestal (small sky values can round to 0 under q=16).
+    pedestal = 2.5
+    with fits.open(path) as hdul:
+        new = fits.HDUList([fits.PrimaryHDU(header=hdul[0].header.copy())])
+        for hdu in hdul[1:]:
+            name = str(getattr(hdu, 'name', '') or '').upper()
+            if name == 'SCI':
+                broken = np.asarray(hdu.data, dtype=np.float32).copy()
+                wht_a = np.asarray(hdul['WHT'].data)
+                broken[wht_a <= 0] = np.float32(pedestal)
+                new.append(
+                    fits.CompImageHDU(
+                        data=broken,
+                        header=hdu.header.copy(),
+                        name='SCI',
+                        compression_type='RICE_1',
+                        quantize_level=16.0,
+                        tile_shape=(1, int(hdu.data.shape[1])),
+                    )
+                )
+            else:
+                new.append(hdu.copy())
+        new.writeto(path, overwrite=True)
+    stats = illuminated_row_exterior_sky_stats(path)
+    assert stats['ok'] is False, stats
+    assert float(stats['max_abs_sky']) > 1.0e-3
+
+
+def test_measure_extension_sky_prefers_floor_on_source_filled(tmp_path: Path):
+    """Galaxy-filled subarrays must not take the source-biased median sky."""
+    from st123.stages.mosaic.hst_drizzle import _measure_extension_sky
+
+    rng = np.random.default_rng(1)
+    data = rng.normal(2.0, 0.2, size=(256, 256)).astype(np.float32)
+    # Bright galaxy core dominating the median.
+    data[80:180, 80:180] += 30.0
+    sky = _measure_extension_sky(data)
+    assert sky is not None
+    assert sky < 5.0
+    assert sky == pytest.approx(2.0, abs=0.5)
+
+
+def test_is_subarray_exposure_respects_false_flag(tmp_path: Path):
+    """SUBARRAY=False must win over a small SCI shape heuristic."""
+    from st123.stages.mosaic.hst_drizzle import _is_subarray_exposure
+
+    path = tmp_path / 'cropped_full_flc.fits'
+    prim = fits.PrimaryHDU()
+    prim.header['INSTRUME'] = 'WFC3'
+    prim.header['DETECTOR'] = 'UVIS'
+    prim.header['SUBARRAY'] = False
+    fits.HDUList(
+        [
+            prim,
+            fits.ImageHDU(
+                np.ones((512, 512), dtype=np.float32),
+                name='SCI',
+                header=fits.Header({'EXTVER': 1}),
+            ),
+        ]
+    ).writeto(path)
+    assert _is_subarray_exposure(path) is False
+
+
+def _write_sky_frame(
+    path: Path,
+    *,
+    shape: tuple[int, int],
+    sky: float,
+    subarray: bool,
+    galaxy_offset: float = 0.0,
+    instrument: str = 'WFC3',
+    filt: str = 'F555W',
+) -> None:
+    rng = np.random.default_rng(0)
+    sci = rng.normal(sky, 0.3, size=shape).astype(np.float32)
+    if galaxy_offset:
+        sci += float(galaxy_offset)
+    prim = fits.PrimaryHDU()
+    prim.header['INSTRUME'] = instrument
+    prim.header['DETECTOR'] = 'UVIS' if instrument == 'WFC3' else 'WFC'
+    prim.header['FILTER'] = filt
+    prim.header['SUBARRAY'] = subarray
+    fits.HDUList(
+        [prim, fits.ImageHDU(sci, name='SCI', header=fits.Header({'EXTVER': 1}))]
+    ).writeto(path)
+
+
+def test_subtract_per_chip_sky_group_borrows_fullframe_sky(tmp_path: Path):
+    """1K subarrays borrow sky from full-frame siblings in the same group."""
+    from st123.stages.mosaic.hst_drizzle import subtract_per_chip_sky_group
+
+    full = tmp_path / 'full_flc.fits'
+    sub = tmp_path / 'sub_flc.fits'
+    _write_sky_frame(full, shape=(400, 400), sky=10.0, subarray=False)
+    _write_sky_frame(
+        sub, shape=(256, 256), sky=10.0, subarray=True, galaxy_offset=40.0
+    )
+
+    reps = subtract_per_chip_sky_group([full, sub])
+    by = {Path(r['path']).name: r for r in reps}
+    assert by['full_flc.fits'].get('sky_override') is None
+    assert by['sub_flc.fits'].get('sky_override') is not None
+    assert by['sub_flc.fits']['chips'][0].get('borrowed') is True
+    assert float(by['sub_flc.fits']['sky_override']) == pytest.approx(10.0, abs=1.0)
+    with fits.open(sub) as hdul:
+        assert hdul[0].header.get('ST123PSK') is True
+        assert hdul['SCI'].header.get('ST123SBW') is True
+        # After borrow, residual corner should be near the +40 galaxy offset,
+        # not near zero from a locally biased ~50e- sky subtract.
+        assert float(np.nanmedian(hdul['SCI'].data[:32, :32])) == pytest.approx(
+            40.0, abs=2.0
+        )
+    with fits.open(full) as hdul:
+        assert hdul['SCI'].header.get('ST123SBW') in (None, False)
+
+
+def test_subtract_per_chip_sky_group_no_borrow_without_fullframe(tmp_path: Path):
+    """Subarray-only groups keep a local sky (no full-frame sibling to borrow)."""
+    from st123.stages.mosaic.hst_drizzle import subtract_per_chip_sky_group
+
+    sub_a = tmp_path / 'sub_a_flc.fits'
+    sub_b = tmp_path / 'sub_b_flc.fits'
+    _write_sky_frame(
+        sub_a, shape=(256, 256), sky=12.0, subarray=True, galaxy_offset=40.0
+    )
+    _write_sky_frame(
+        sub_b, shape=(256, 256), sky=12.0, subarray=True, galaxy_offset=40.0
+    )
+
+    reps = subtract_per_chip_sky_group([sub_a, sub_b])
+    for rep in reps:
+        assert rep.get('sky_override') is None
+        assert not any(c.get('borrowed') for c in rep.get('chips') or [])
+        with fits.open(rep['path']) as hdul:
+            assert hdul['SCI'].header.get('ST123SBW') in (None, False)
 
 
 def test_repair_zero_exptime_from_expstart_expend(tmp_path: Path):
