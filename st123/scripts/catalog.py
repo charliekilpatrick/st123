@@ -140,7 +140,23 @@ def main(argv=None) -> int:
 
         csv_files = sorted(glob.glob(f'{photdir}/rsg*.csv'))
         if not csv_files:
-            logger.error('no rsg*.csv files under %s', photdir)
+            # Modern reductions write DOLPHOT .phot / .h5 under dolphot/, not
+            # legacy rsg*.csv. Point callers at dolphot-hdf5 instead of a bare
+            # "no csv" message that looks like a pipeline break.
+            base = Path(photdir)
+            dolphot_phot = sorted(base.glob('dolphot/**/*.phot'))
+            if not dolphot_phot:
+                dolphot_phot = sorted(base.glob('**/*.phot'))
+            if dolphot_phot:
+                logger.error(
+                    'no rsg*.csv under %s (legacy CSV combine). '
+                    'Finished DOLPHOT catalogs are present -- combine with: '
+                    'dolphot-hdf5 --base-dir %s --force',
+                    photdir,
+                    photdir,
+                )
+            else:
+                logger.error('no rsg*.csv files under %s', photdir)
             return 1
 
         dfs = []

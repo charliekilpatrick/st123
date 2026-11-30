@@ -287,6 +287,25 @@ def test_catalog_main_no_csv(tmp_path: Path):
     assert rc == 1
 
 
+def test_catalog_main_dolphot_tree_points_to_hdf5(tmp_path: Path, capsys):
+    """Modern --base-dir trees have dolphot/*.phot, not legacy rsg*.csv."""
+    phot_dir = tmp_path / 'dolphot' / 'hst_0_0'
+    phot_dir.mkdir(parents=True)
+    (phot_dir / 'hst_0_0.phot').write_text('0 0 0\n')
+    rc = catalog_script.main(
+        ['--base-dir', str(tmp_path), '--outfile', str(tmp_path / 'out.csv')]
+    )
+    assert rc == 1
+    err = capsys.readouterr().err
+    # Stage logger also writes under base-dir/logs when layout is ensured.
+    log_bits = []
+    for p in (tmp_path / 'logs').glob('catalog_*.log') if (tmp_path / 'logs').is_dir() else []:
+        log_bits.append(p.read_text())
+    joined = err + '\n' + '\n'.join(log_bits)
+    assert 'dolphot-hdf5' in joined
+    assert 'rsg*.csv' in joined
+
+
 def test_catalog_main_calls_create_common(tmp_path: Path):
     csv_path = tmp_path / 'rsg_f115w.csv'
     pd.DataFrame({'idx': [1, 2], 'x': [10.0, 11.0]}).to_csv(csv_path, index=False)
