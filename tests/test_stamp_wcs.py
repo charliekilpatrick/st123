@@ -18,6 +18,9 @@ from st123.stages.mosaic.mosaic import (
     load_stamp_wcs,
     local_bbox_for_wcs,
     rescale_wcs_to_pixel_scale,
+    grow_stamp_to_vertices,
+    resolve_box_stamp_wcs,
+    stamp_covers_footprint,
     stamp_sky_center,
     write_stamp_wcs,
     MosaicBox,
@@ -169,6 +172,71 @@ def test_load_stamp_wcs_falls_back_to_i2d(tmp_path: Path):
     loaded = load_stamp_wcs(tmp_path)
     assert loaded is not None
     assert loaded.pixel_shape == (32, 24)
+
+
+def test_single_box_stamp_expands_to_cover_new_frames():
+    """An older smaller stamp must not clip a later unsplit visit."""
+    stored = _tan_wcs(crpix=(15.0, 12.0), naxis=(30, 24))
+    planned = _tan_wcs()
+    assert stamp_covers_footprint(planned, stored)
+    assert not stamp_covers_footprint(stored, planned)
+
+    stamp, write = resolve_box_stamp_wcs(
+        stored, planned, expand_to_union=True
+    )
+    assert stamp is planned
+    assert write is True
+
+    # Same sky already covered: keep the stored pixel grid.
+    stamp, write = resolve_box_stamp_wcs(
+        planned, stored, expand_to_union=True
+    )
+    assert stamp is planned
+    assert write is False
+
+
+def test_split_box_keeps_stored_stamp_when_smaller():
+    stored = _tan_wcs(crpix=(15.0, 12.0), naxis=(30, 24))
+    planned = _tan_wcs()
+    stamp, write = resolve_box_stamp_wcs(
+        stored, planned, expand_to_union=False
+    )
+    assert stamp is stored
+    assert write is False
+
+
+def test_grow_stamp_to_vertices_keeps_sky_and_covers_outlier():
+    stamp = _tan_wcs()
+    # Sky just outside the left edge (0-indexed pixel -10).
+    ra, dec = stamp.pixel_to_world_values(-10.0, 20.0)
+    inside_ra, inside_dec = stamp.pixel_to_world_values(10.0, 10.0)
+    grown = grow_stamp_to_vertices(stamp, np.array([[ra, dec]]))
+    nx, ny = grown.pixel_shape
+    assert nx > stamp.pixel_shape[0]
+    assert ny == stamp.pixel_shape[1]
+    x, y = grown.world_to_pixel_values(ra, dec)
+    assert 0.0 <= float(x) < nx
+    assert 0.0 <= float(y) < ny
+    x2, y2 = grown.world_to_pixel_values(inside_ra, inside_dec)
+    assert abs(float(x2) - (10.0 - (stamp.wcs.crpix[0] - grown.wcs.crpix[0]))) < 1e-6
+    # The original interior pixel stays on the same sky.
+    back_ra, back_dec = grown.pixel_to_world_values(x2, y2)
+    assert abs(float(back_ra) - float(inside_ra)) < 1e-10
+    assert abs(float(back_dec) - float(inside_dec)) < 1e-10
+
+
+def test_grow_stamp_to_vertices_noop_when_inside():
+    stamp = _tan_wcs()
+    ra, dec = stamp.pixel_to_world_values(10.0, 10.0)
+    grown = grow_stamp_to_vertices(stamp, np.array([[ra, dec]]))
+    assert grown is stamp
+
+
+def test_missing_stamp_uses_planned_footprint():
+    planned = _tan_wcs()
+    stamp, write = resolve_box_stamp_wcs(None, planned, expand_to_union=True)
+    assert stamp is planned
+    assert write is True
 
 
 def test_assign_stable_box_ids_reuses_existing_stamp(tmp_path: Path):

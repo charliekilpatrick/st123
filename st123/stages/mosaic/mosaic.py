@@ -433,6 +433,154 @@ def stamp_sky_polygon(box_wcs: wcs.WCS):
     return shapely.Polygon(box_wcs.calc_footprint(center=False))
 
 
+def stamp_covers_footprint(
+    stamp: wcs.WCS,
+    required: wcs.WCS,
+    *,
+    margin_deg: float = 1.0 / 3600.0,
+) -> bool:
+    """True when *stamp* contains the sky of *required* (1 arcsec margin)."""
+    outer = stamp_sky_polygon(stamp)
+    inner = stamp_sky_polygon(required)
+    if outer.is_empty or inner.is_empty:
+        return False
+    if not outer.is_valid:
+        outer = outer.buffer(0)
+    if not inner.is_valid:
+        inner = inner.buffer(0)
+    return bool(outer.buffer(float(margin_deg)).covers(inner))
+
+
+def grow_stamp_to_vertices(
+    stamp: wcs.WCS,
+    vertices: np.ndarray,
+    *,
+    pad_pix: int = 4,
+) -> wcs.WCS:
+    """
+    Expand *stamp* so every RA/Dec vertex lands inside the array.
+
+    Orientation and pixel scale stay fixed. CRPIX shifts with the new
+    origin. Vertices already inside the array do not change the grid.
+    """
+    sky = np.asarray(vertices, dtype=float)
+    if sky.size == 0:
+        return stamp
+    if sky.ndim != 2 or sky.shape[1] != 2:
+        raise ValueError('vertices must have shape (N, 2)')
+    if stamp.pixel_shape is not None:
+        nx, ny = int(stamp.pixel_shape[0]), int(stamp.pixel_shape[1])
+    else:
+        nx, ny = int(stamp._naxis[0]), int(stamp._naxis[1])
+    px, py = stamp.world_to_pixel_values(sky[:, 0], sky[:, 1])
+    px = np.asarray(px, dtype=float)
+    py = np.asarray(py, dtype=float)
+    if not np.all(np.isfinite(px)) or not np.all(np.isfinite(py)):
+        return stamp
+    minx = float(np.min(px))
+    miny = float(np.min(py))
+    maxx = float(np.max(px))
+    maxy = float(np.max(py))
+    # 0-indexed edges of the current array.
+    left = 0.0 if minx >= -0.5 else float(np.floor(minx) - int(pad_pix))
+    bottom = 0.0 if miny >= -0.5 else float(np.floor(miny) - int(pad_pix))
+    right = float(nx - 1) if maxx <= (nx - 1) + 0.5 else float(np.ceil(maxx) + int(pad_pix))
+    top = float(ny - 1) if maxy <= (ny - 1) + 0.5 else float(np.ceil(maxy) + int(pad_pix))
+    if left == 0.0 and bottom == 0.0 and right == float(nx - 1) and top == float(ny - 1):
+        return stamp
+    new_nx = int(round(right - left)) + 1
+    new_ny = int(round(top - bottom)) + 1
+    out = stamp.deepcopy() if hasattr(stamp, 'deepcopy') else stamp
+    # world_to_pixel is 0-indexed; FITS CRPIX is 1-indexed. Shifting the
+    # origin by ``left`` pixels changes both by the same amount.
+    out.wcs.crpix = [
+        float(stamp.wcs.crpix[0]) - left,
+        float(stamp.wcs.crpix[1]) - bottom,
+    ]
+    out.pixel_shape = (new_nx, new_ny)
+    out._naxis = [new_nx, new_ny]
+    return out
+
+
+def _full_field_coadd_paths(base_dir: Path) -> list[Path]:
+    """Align / prelim coadds whose canvas is the full visit footprint."""
+    roots = (
+        Path(base_dir) / 'jhat_hst' / 'l3_ref',
+        Path(base_dir) / 'jhat' / 'l3_ref',
+        Path(base_dir) / 'reference_prelim',
+    )
+    found: list[Path] = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for path in sorted(root.glob('coadd_*.fits')):
+            if path.name.lower().endswith('.sky.fits'):
+                continue
+            found.append(path)
+    return found
+
+
+def full_field_sky_vertices(base_dir: Path, stamp: wcs.WCS) -> np.ndarray:
+    """
+    RA/Dec vertices of full-field coadds that overlap *stamp*.
+
+    Chip-corner unions used to plan the box can sit inside the drizzled
+    full-field canvas. Those coadd corners are included so the DOLPHOT
+    reference contains every pixel of that mosaic.
+    """
+    import shapely
+
+    stamp_poly = stamp_sky_polygon(stamp)
+    if not stamp_poly.is_valid:
+        stamp_poly = stamp_poly.buffer(0)
+    chunks: list[np.ndarray] = []
+    for path in _full_field_coadd_paths(base_dir):
+        try:
+            sky = _sky_footprint_coords(path)
+        except Exception as exc:
+            logger.warning('Skipping full-field footprint %s (%s)', path.name, exc)
+            continue
+        poly = shapely.Polygon(np.asarray(sky, dtype=float))
+        if not poly.is_valid:
+            poly = poly.buffer(0)
+        if poly.is_empty or poly.area <= 0:
+            continue
+        overlap = stamp_poly.intersection(poly).area / poly.area
+        if overlap < 0.01:
+            continue
+        chunks.append(np.asarray(sky, dtype=float))
+    if not chunks:
+        return np.zeros((0, 2), dtype=float)
+    return np.vstack(chunks)
+
+
+def resolve_box_stamp_wcs(
+    stored: wcs.WCS | None,
+    planned: wcs.WCS,
+    *,
+    expand_to_union: bool,
+) -> tuple[wcs.WCS, bool]:
+    """
+    Choose the shared stamp for one mosaic box.
+
+    Returns ``(stamp, write)``. *write* is True when *stamp* should replace
+    the on-disk grid.
+
+    A single unsplit box (one overlap group, under ``N_max``) is the DOLPHOT
+    reference for every frame in that group. Its stamp must cover the planned
+    union of those footprints so illuminated pixels outside an older, smaller
+    visit are not dropped. When the stored stamp already contains that sky it
+    is kept, so the pixel grid stays fixed. Split boxes (``N_max`` partitions
+    or disjoint ``ref_*`` fields) keep a stored stamp even when it is smaller
+    than the new slice.
+    """
+    if stored is None:
+        return planned, True
+    if expand_to_union and not stamp_covers_footprint(stored, planned):
+        return planned, True
+    return stored, False
+
+
 def resolve_existing_box_dir(
     base_dir: str | Path,
     existing_box: str | Path,
@@ -2144,8 +2292,11 @@ def plan_mosaic_boxes(
     Groups come from footprint connectivity (:func:`~st123.utils.helpers.edit_visits_groups`);
     boxes are recursive ``N_max`` splits (or one ``ref_full`` when *full_group*).
     Each box stores a sliced shared stamp WCS (``box.json``) so JWST and
-    HST remosaics share one sky grid. Integer ``ref_N`` ids are matched to
-    existing on-disk stamps by sky center so replans do not renumber regions.
+    HST remosaics share one sky grid. A single unsplit box grows that stamp
+    when new frames extend past it, so the DOLPHOT reference covers every
+    frame footprint. Split boxes keep their stored grids. Integer ``ref_N``
+    ids are matched to existing on-disk stamps by sky center so replans do
+    not renumber regions.
     When *footprint_weights* is ``auto`` and not *full_group*, overlapping
     footprints from missions **not** already in *inputfiles* still count toward
     ``N_max`` (legacy JWST-only weighting of MIRI/HST). HST science sets do
@@ -2261,11 +2412,33 @@ def plan_mosaic_boxes(
         for i, box_id in enumerate(box_ids):
             box_outdir = Path(outdir) / mosaic_box_dirname(box_id)
             box_outdir.mkdir(parents=True, exist_ok=True)
-            # Prefer an on-disk stamp WCS so remosaics keep the same sky grid.
-            # Fresh plans (after wiping reference/) write the new sliced stamp.
-            stamp = load_stamp_wcs(box_outdir)
-            if stamp is None:
-                stamp = wcs_without_observatory(sliced_wcs[i])
+            # One unsplit box must cover every frame. A stored stamp is kept
+            # only when it already contains that sky; otherwise the planned
+            # union replaces it. Split boxes keep a stored grid so N_max
+            # partitions do not merge back together.
+            planned = wcs_without_observatory(sliced_wcs[i])
+            # One box: also cover full-field align/prelim canvases. Their
+            # drizzle edge can extend past the input-chip bounding box.
+            if n_boxes == 1:
+                extra = full_field_sky_vertices(base, planned)
+                if extra.size:
+                    planned = wcs_without_observatory(
+                        grow_stamp_to_vertices(planned, extra)
+                    )
+            stored = load_stamp_wcs(box_outdir)
+            stamp, write_stamp = resolve_box_stamp_wcs(
+                stored,
+                planned,
+                expand_to_union=(n_boxes == 1),
+            )
+            if write_stamp:
+                if stored is not None:
+                    logger.info(
+                        'Group %s ref_%s: expanding stamp to the full '
+                        'unsplit footprint (stored grid omitted frame sky)',
+                        gid,
+                        box_id,
+                    )
                 write_stamp_wcs(box_outdir, stamp)
             sky_poly = stamp_sky_polygon(stamp)
             # Filter against stamp sky (not just the latest split index) so
