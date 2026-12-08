@@ -17,6 +17,7 @@ from st123.stages.alignment.hst_jhat import (
     _refcat_in_bounds_counts,
     _refcat_sci_order,
     ensure_wfpc2_jhat_patch,
+    frame_holds_gaia_wcs,
     measure_hst_refcat_offset_2dhist,
     propagate_jhat_wcs_to_all_sci,
     solve_joint_sky_translations,
@@ -382,3 +383,56 @@ def test_joint_translation_splits_an_inconsistent_triangle():
     # A frame with no pair is left alone.
     alone = solve_joint_sky_translations(2, [(0, 0, 1.0, 0.0, 1.0)])
     assert alone == [(0.0, 0.0), (0.0, 0.0)]
+
+
+def test_joint_translation_pins_gaia_anchor():
+    """A Gaia frame stays put; frames 1" off it take the full shift."""
+    shifts = solve_joint_sky_translations(
+        3,
+        [
+            (0, 1, 1.0, 0.0, 1.0),
+            (0, 2, 1.0, 0.0, 1.0),
+            (1, 2, 0.0, 0.0, 1.0),
+        ],
+        anchors=[0],
+    )
+    assert shifts[0] == pytest.approx((0.0, 0.0), abs=1e-4)
+    assert shifts[1][0] == pytest.approx(1.0, abs=1e-4)
+    assert shifts[2][0] == pytest.approx(1.0, abs=1e-4)
+    assert shifts[1][1] == pytest.approx(0.0, abs=1e-4)
+
+
+def test_joint_translation_two_gaia_anchors_stay_on_sky():
+    """Disagreeing Gaia frames are not averaged off the absolute solution."""
+    shifts = solve_joint_sky_translations(
+        2,
+        [(0, 1, 2.7, -1.0, 10.0)],
+        anchors=[0, 1],
+    )
+    assert shifts[0] == pytest.approx((0.0, 0.0), abs=1e-3)
+    assert shifts[1] == pytest.approx((0.0, 0.0), abs=1e-3)
+
+
+def test_joint_translation_anchor_outside_component_keeps_zero_sum():
+    shifts = solve_joint_sky_translations(
+        3,
+        [(0, 1, 1.0, 0.0, 1.0)],
+        anchors=[2],
+    )
+    assert shifts[0][0] == pytest.approx(-0.5, abs=1e-4)
+    assert shifts[1][0] == pytest.approx(0.5, abs=1e-4)
+    assert shifts[2] == (0.0, 0.0)
+
+
+def test_frame_holds_gaia_wcs(tmp_path: Path):
+    gaia = tmp_path / 'uv.fits'
+    fits.HDUList([fits.PrimaryHDU()]).writeto(gaia)
+    with fits.open(gaia, mode='update') as hdul:
+        hdul[0].header['ALGNMODE'] = 'UV_GAIA'
+        hdul[0].header['GAIASIMP'] = True
+    other = tmp_path / 'opt.fits'
+    fits.HDUList([fits.PrimaryHDU()]).writeto(other)
+    with fits.open(other, mode='update') as hdul:
+        hdul[0].header['ALGNMODE'] = 'JHAT'
+    assert frame_holds_gaia_wcs(gaia) is True
+    assert frame_holds_gaia_wcs(other) is False

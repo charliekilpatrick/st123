@@ -8168,17 +8168,40 @@ def _optical_retie_anchor(
     return best[2]
 
 
+def frame_holds_gaia_wcs(path: str | Path) -> bool:
+    """True when *path* already carries an absolute Gaia WCS.
+
+    ``ALGNMODE=UV_GAIA`` / ``GAIASIMP`` frames are the sky anchor. A later
+    zero-mean translation must not move their CRVAL, or the mosaic WCS
+    places catalog positions off the pixels.
+    """
+    from astropy.io import fits
+
+    try:
+        with fits.open(path, memmap=True) as hdul:
+            hdr = hdul[0].header
+    except Exception:
+        return False
+    mode = str(hdr.get('ALGNMODE') or '').upper()
+    if mode in ('UV_GAIA', 'GAIASIMP'):
+        return True
+    return bool(hdr.get('GAIASIMP'))
+
+
 def solve_joint_sky_translations(
     n: int,
     pairs: Sequence[tuple[int, int, float, float, float]],
+    anchors: Sequence[int] | None = None,
 ) -> list[tuple[float, float]]:
     """
     Translation to add to each frame so every pair moves toward zero.
 
     ``pairs`` are ``(i, j, dra, ddec, weight)`` with ``dra, ddec`` the
     measured ``p_i - p_j`` in arcsec. The solution obeys
-    ``s_i - s_j ~= -(p_i - p_j)`` and ``sum(s) = 0`` inside each connected
-    set of frames. Frames with no pair stay at zero.
+    ``s_i - s_j ~= -(p_i - p_j)``. Inside each connected set, frames with
+    no pair stay at zero. A set that contains an index in *anchors* pins
+    those frames to zero shift so an absolute Gaia WCS is unchanged.
+    A set with no anchor keeps ``sum(s) = 0``.
     """
     import numpy as np
 
@@ -8192,6 +8215,11 @@ def solve_joint_sky_translations(
     if int(n) < 2 or not usable:
         return shifts
 
+    anchor_set = {
+        int(idx)
+        for idx in (anchors or ())
+        if 0 <= int(idx) < int(n)
+    }
     parent = list(range(int(n)))
 
     def find(idx: int) -> int:
@@ -8229,10 +8257,18 @@ def solve_joint_sky_translations(
                 rows.append(row)
                 measured = dra if axis == 2 else ddec
                 rhs.append(-weight * measured)
-            gauge = np.ones(m, dtype=float)
             gauge_w = 1.0e6 * max(float(rec[4]) for rec in members)
-            rows.append(gauge * gauge_w)
-            rhs.append(0.0)
+            pinned = [old for old in idxs if old in anchor_set]
+            if pinned:
+                for old in pinned:
+                    row = np.zeros(m, dtype=float)
+                    row[remap[old]] = gauge_w
+                    rows.append(row)
+                    rhs.append(0.0)
+            else:
+                gauge = np.ones(m, dtype=float)
+                rows.append(gauge * gauge_w)
+                rhs.append(0.0)
             matrix = np.vstack(rows)
             target = np.asarray(rhs, dtype=float)
             fit, *_rest = np.linalg.lstsq(matrix, target, rcond=None)
@@ -8253,9 +8289,10 @@ def joint_translate_hst_frames(
 
     Groups are the same 10% mutual-overlap sets mosaic uses. Inside a
     group, every pair that actually overlaps contributes, weighted by
-    ``n_sources / dispersion**2``. The least-squares shift keeps the mean
-    position of each connected set fixed, so the catalog anchor stays put
-    while every frame pulls on the others.
+    ``n_sources / dispersion**2``. Frames that already hold an absolute
+    Gaia WCS stay fixed. Every other frame is shifted onto them, so the
+    mosaic sky-to-pixel mapping keeps that Gaia solution. A group with
+    no Gaia frame keeps a zero-mean shift.
     """
     import numpy as np
 
@@ -8273,10 +8310,16 @@ def joint_translate_hst_frames(
             continue
         seen.add(key)
         paths.append(path)
+    anchor_idxs = [
+        index
+        for index, path in enumerate(paths)
+        if frame_holds_gaia_wcs(path)
+    ]
     report: dict[str, Any] = {
         'ok': True,
         'method': 'joint_translation',
         'n_frames': len(paths),
+        'n_anchors': len(anchor_idxs),
         'n_pairs': 0,
         'n_shifted': 0,
         'max_abs_arcsec': 0.0,
@@ -8361,7 +8404,14 @@ def joint_translate_hst_frames(
             len(group_pairs),
         )
     report['n_pairs'] = len(pairs)
-    shifts = solve_joint_sky_translations(n, pairs)
+    shifts = solve_joint_sky_translations(n, pairs, anchors=anchor_idxs)
+    for index in anchor_idxs:
+        shifts[index] = (0.0, 0.0)
+    if anchor_idxs:
+        log.info(
+            'Joint WCS fit holding %d Gaia-anchored frame(s) fixed',
+            len(anchor_idxs),
+        )
     for index, path in enumerate(paths):
         dra_as, ddec_as = shifts[index]
         abs_as = float(np.hypot(dra_as, ddec_as))
