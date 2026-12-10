@@ -180,8 +180,13 @@ def test_run_filter_drizzle_jobs_serial_and_parallel():
             'concurrent.futures.as_completed',
             side_effect=lambda futures: list(futures),
         ),
+        patch(
+            'st123.utils.resources.available_ram_bytes',
+            return_value=64 * 1024 ** 3,
+        ),
     ):
         out = _run_filter_drizzle_jobs(jobs, num_cores=8, parallel=True)
     assert len(out) == 2
-    # 2 workers -> 4 cores each
-    assert calls == [4, 4]
+    # Parallel groups stay at one core each. drizzlepac writes
+    # *_med.fits and *_crmask.fits in the cwd with fixed names.
+    assert calls == [1, 1]
