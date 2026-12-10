@@ -51,7 +51,10 @@ def create_parser():
     )
     parser.add_argument(
         '--telescope',
-        choices=('JWST', 'HST', 'EUCLID', 'jwst', 'hst', 'euclid'),
+        choices=(
+            'JWST', 'HST', 'EUCLID', 'ROMAN',
+            'jwst', 'hst', 'euclid', 'roman',
+        ),
         default=None,
         help=(
             'Telescope tree under <base-dir>/download/ (or legacy '
@@ -152,7 +155,9 @@ def resolve_link_source_dirs(
     inst = str(instrument).strip().upper()
     if inst == 'ALL':
         if tel is None:
-            raise ValueError('instrument ALL requires telescope HST|JWST|EUCLID')
+            raise ValueError(
+                'instrument ALL requires telescope HST|JWST|EUCLID|ROMAN'
+            )
         project = resolve_project_root(base)
         preferred = project / DOWNLOAD_DIR_NAME / tel
         legacy = project / tel
@@ -237,15 +242,27 @@ def link_raw_tree(
         and str(telescope).strip().upper() == 'EUCLID'
     ):
         leaf = 'raw_euclid'
+    if (
+        raw_dirname is None
+        and telescope is not None
+        and str(telescope).strip().upper() in ('ROMAN', 'RST')
+    ):
+        leaf = 'raw_roman'
     raw_dir = str(
         ensure_writable_dir(Path(reduction) / leaf, label=f'reduction/{leaf}')
     )
 
+    patterns = ['*.fits']
+    if telescope is not None and str(telescope).strip().upper() in ('ROMAN', 'RST'):
+        patterns.append('*.asdf')
     files: list[str] = []
     for datadir in sources:
-        files.extend(
-            glob.glob(os.path.join(str(datadir), '**', '*.fits'), recursive=True)
-        )
+        for pattern in patterns:
+            files.extend(
+                glob.glob(
+                    os.path.join(str(datadir), '**', pattern), recursive=True
+                )
+            )
     for procdir in proc_dirs or []:
         files = remove_proc_files(files, str(procdir))
     if verbose:

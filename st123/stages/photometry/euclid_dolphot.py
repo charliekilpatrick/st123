@@ -15,6 +15,11 @@ Recipe (``dolphotEuclid.pdf`` Sec. 3 / 5):
 4. ``calcsky`` on the coadd and every chip.
 5. ``dolphot.param`` from :attr:`EuclidDataModel.DOLPHOT_BASE_PARAMS`.
 
+One staging directory is written per mosaic box
+(``reduction/reference/group_0/ref_N`` -> ``dolphot/euclid_0_N``), using the
+MEFs recorded in that box's ``box.json`` so each run stays under the mosaic
+``nmax`` frame cap.
+
 Helpers from :mod:`st123.stages.photometry.dolphot` are imported lazily
 (``dolphot`` imports this module's public entry point).
 """
@@ -46,12 +51,88 @@ from st123.utils.logging import run_logged_subprocess
 
 logger = logging.getLogger(__name__)
 
-__all__ = ['prepare_euclid_frames']
+__all__ = [
+    'discover_euclid_ref_dirs',
+    'prepare_euclid_frames',
+    'prepare_euclid_mosaic_boxes',
+]
 
 DEFAULT_DOLPHOT_BIN = Path('/data/software/dolphot/bin')
 VIS_COADD_NAME = 'coadd_vis_vis.fits'
 _CHIP_RE = re.compile(r'\.chip(\d+)\.fits$')
+_REF_DIR_RE = re.compile(r'^ref_(\d+)$')
 _MASK_TOOL = {'vis': 'vismask', 'nisp': 'nispmask'}
+
+
+def discover_euclid_ref_dirs(base_dir) -> list[Path]:
+    """
+    Mosaic boxes under ``reduction/reference/group_0/ref_*`` with a VIS coadd.
+
+    Sorted by numeric ``ref_N`` id. Empty when the reference tree is missing.
+    """
+    reduction = euclid_reduction_dir(base_dir)
+    root = reduction / 'reference' / 'group_0'
+    if not root.is_dir():
+        return []
+    found: list[tuple[int, Path]] = []
+    for path in root.iterdir():
+        if not path.is_dir():
+            continue
+        m = _REF_DIR_RE.match(path.name)
+        if m is None:
+            continue
+        if not (path / VIS_COADD_NAME).is_file():
+            continue
+        found.append((int(m.group(1)), path))
+    found.sort(key=lambda row: row[0])
+    return [path for _box, path in found]
+
+
+def _box_id_from_ref_dir(ref_dir: Path) -> int:
+    m = _REF_DIR_RE.match(ref_dir.name)
+    return int(m.group(1)) if m else 0
+
+
+def _frames_from_ledger(
+    ledger: Optional[dict],
+    jhat: Path,
+    stamp: WCS,
+) -> list[tuple[Path, str, str]]:
+    """
+    Prefer MEFs listed in ``box.json`` ``dolphot.frames`` / ``frames``.
+
+    Falls back to every aligned MEF that touches *stamp* when the ledger has
+    no usable paths (legacy single-ref trees).
+    """
+    paths: list[Path] = []
+    if ledger:
+        dolphot = ledger.get('dolphot') or {}
+        for raw in dolphot.get('frames') or []:
+            paths.append(Path(raw))
+        if not paths:
+            for row in ledger.get('frames') or []:
+                if isinstance(row, dict) and row.get('path'):
+                    paths.append(Path(row['path']))
+                elif isinstance(row, str):
+                    paths.append(Path(row))
+    out: list[tuple[Path, str, str]] = []
+    seen: set[Path] = set()
+    for path in paths:
+        if not path.is_file():
+            logger.warning('Ledger frame missing on disk: %s', path)
+            continue
+        key = path.resolve()
+        if key in seen:
+            continue
+        seen.add(key)
+        filt = euclid_filter_for_file(path)
+        if filt is None:
+            continue
+        kind = 'vis' if filt == 'VIS' else 'nisp'
+        out.append((path, kind, filt))
+    if out:
+        return out
+    return _discover_frames(jhat, stamp)
 
 
 def _bin_dir(dolphot_bin) -> Path:
@@ -278,6 +359,7 @@ def prepare_euclid_frames(
     dolphot_bin=None,
     skip_mask: bool = False,
     skip_sky: bool = False,
+    ref_dir=None,
 ) -> int:
     """
     Stage Euclid VIS + NISP frames under *outdir* and write ``dolphot.param``.
@@ -301,6 +383,9 @@ def prepare_euclid_frames(
         DOLPHOT ``bin`` directory (default: PATH, then /data/software/dolphot/bin).
     skip_mask, skip_sky : bool, optional
         Skip ``vismask`` / ``nispmask`` or ``calcsky``.
+    ref_dir : path-like, optional
+        Mosaic box directory (``.../ref_N``). Default: first discovered VIS
+        coadd box under ``group_0``.
 
     Returns
     -------
@@ -317,8 +402,16 @@ def prepare_euclid_frames(
 
     reduction = euclid_reduction_dir(base_dir)
     out = Path(outdir).expanduser().resolve()
-    ref_dir = reduction / 'reference' / 'group_0' / 'ref_0'
-    coadd = ref_dir / VIS_COADD_NAME
+    if ref_dir is not None:
+        box_dir = Path(ref_dir).expanduser().resolve()
+    else:
+        discovered = discover_euclid_ref_dirs(base_dir)
+        box_dir = (
+            discovered[0]
+            if discovered
+            else reduction / 'reference' / 'group_0' / 'ref_0'
+        )
+    coadd = box_dir / VIS_COADD_NAME
     if not coadd.is_file():
         logger.error(
             'No VIS coadd %s; run mosaic --telescope euclid first '
@@ -326,16 +419,20 @@ def prepare_euclid_frames(
             coadd,
         )
         return 1
-    ledger = read_box_ledger(ref_dir)
+    ledger = read_box_ledger(box_dir)
     stamp = _stamp_for(coadd, ledger, ra, dec, stamp_arcmin)
     jhat = euclid_jhat_dir(reduction)
-    frames = _discover_frames(jhat, stamp)
+    frames = _frames_from_ledger(ledger, jhat, stamp)
     if not frames:
-        logger.error('No aligned Euclid frames over the stamp in %s', jhat)
+        logger.error(
+            'No aligned Euclid frames for %s (ledger empty and none over stamp)',
+            box_dir.name,
+        )
         return 1
     nvis = sum(1 for _, k, _ in frames if k == 'vis')
     logger.info(
-        'Euclid prep: ref=%s frames=%d (VIS %d, NISP %d) outdir=%s',
+        'Euclid prep: box=%s ref=%s frames=%d (VIS %d, NISP %d) outdir=%s',
+        box_dir.name,
         coadd.name,
         len(frames),
         nvis,
@@ -348,7 +445,7 @@ def prepare_euclid_frames(
         return 0
     if out == reduction or out in reduction.parents or out in (
         jhat.resolve(),
-        ref_dir.resolve(),
+        box_dir.resolve(),
     ):
         logger.error('Refusing to use %s as the staging directory', out)
         return 1
@@ -416,3 +513,83 @@ def prepare_euclid_frames(
     )
     logger.info('Wrote %s (%d chip(s) + ref)', plan.param_file, len(chips))
     return 0
+
+
+def prepare_euclid_mosaic_boxes(
+    base_dir,
+    *,
+    phot_outdir_root=None,
+    outdir_prefix: str = 'euclid',
+    outdir=None,
+    group: int | None = None,
+    box: int | str | None = None,
+    ncores: int = 1,
+    dry_run: bool = False,
+    ra=None,
+    dec=None,
+    stamp_arcmin: Optional[float] = None,
+    dolphot_bin=None,
+    skip_mask: bool = False,
+    skip_sky: bool = False,
+) -> int:
+    """
+    Run :func:`prepare_euclid_frames` for every ``group_0/ref_N`` VIS box.
+
+    Staging dirs are ``<phot_outdir_root>/<outdir_prefix>_0_<N>`` (default
+    ``<project>/dolphot/euclid_0_N``). When *outdir* is set and more than one
+    box matches, only the first box is staged there (with a warning).
+    """
+    from st123.scripts.utils.options import resolve_project_root
+
+    refs = discover_euclid_ref_dirs(base_dir)
+    if group is not None and int(group) != 0:
+        logger.error('Euclid mosaic boxes are under group_0 only (got group=%s)', group)
+        return 1
+    if box is not None:
+        token = str(box).strip()
+        refs = [p for p in refs if p.name == f'ref_{token}' or str(_box_id_from_ref_dir(p)) == token]
+    if not refs:
+        logger.error(
+            'No Euclid VIS coadd boxes under %s/reference/group_0',
+            euclid_reduction_dir(base_dir),
+        )
+        return 1
+
+    project = Path(resolve_project_root(base_dir))
+    root = (
+        Path(phot_outdir_root).expanduser().resolve()
+        if phot_outdir_root is not None
+        else project / 'dolphot'
+    )
+    if outdir is not None and len(refs) > 1:
+        logger.warning(
+            'Multiple Euclid ref boxes (%d); --outdir stages only %s',
+            len(refs),
+            refs[0].name,
+        )
+        refs = refs[:1]
+
+    rc_all = 0
+    for ref_path in refs:
+        box_id = _box_id_from_ref_dir(ref_path)
+        dest = (
+            Path(outdir).expanduser().resolve()
+            if outdir is not None
+            else root / f'{outdir_prefix}_0_{box_id}'
+        )
+        rc = prepare_euclid_frames(
+            base_dir,
+            dest,
+            ncores=ncores,
+            dry_run=dry_run,
+            ra=ra,
+            dec=dec,
+            stamp_arcmin=stamp_arcmin,
+            dolphot_bin=dolphot_bin,
+            skip_mask=skip_mask,
+            skip_sky=skip_sky,
+            ref_dir=ref_path,
+        )
+        if rc != 0:
+            rc_all = rc
+    return rc_all

@@ -6,7 +6,12 @@ Each filter (VIS, NIR_Y, NIR_J, NIR_H) is reprojected from the aligned MEFs in
 TAN stamp at the instrument's native pixel scale (VIS 0.101 arcsec/pix, NISP
 0.30 arcsec/pix) and combined with inverse-variance weights from the RMS
 extension (uniform when absent). Products land in
-``reduction/reference/group_0/ref_0/`` with a ``box.json`` ledger.
+``reduction/reference/group_0/ref_N/`` with a ``box.json`` ledger.
+
+Frames are partitioned into ``ref_0``, ``ref_1``, ... so each box holds at most
+:data:`EUCLID_MAX_FRAMES_PER_REF` MEFs (override with ``nmax``). That keeps
+downstream DOLPHOT chip lists under the compiled ``MAXNIMG`` soft cap after
+``splitgroups``.
 
 Coadds are single-HDU images (uncovered pixels are 0) so that DOLPHOT's
 ``euclidprocmosaic`` can post-process the VIS coadd in place. Weight maps are
@@ -46,7 +51,12 @@ from st123.stages.alignment.euclid_align import (
 
 logger = logging.getLogger(__name__)
 
-__all__ = ['COADD_NAMES', 'run_euclid_mosaic']
+__all__ = [
+    'COADD_NAMES',
+    'EUCLID_MAX_FRAMES_PER_REF',
+    'chunk_euclid_frames',
+    'run_euclid_mosaic',
+]
 
 COADD_NAMES: dict[str, str] = {
     'VIS': 'coadd_vis_vis.fits',
@@ -58,6 +68,55 @@ _INSTRUMENT = {'VIS': 'vis', 'NIR_Y': 'nisp', 'NIR_J': 'nisp', 'NIR_H': 'nisp'}
 _FILTER_LABEL = {'VIS': 'vis', 'NIR_Y': 'ye', 'NIR_J': 'je', 'NIR_H': 'he'}
 # euclidprocmosaic <SCALE> <BG> <RN>: coadds are in electrons (gain 1).
 VIS_READ_NOISE_E = 4.5
+# Soft per-ref MEF cap. VIS frames commonly yield ~15-20 stamp chips each;
+# keeping <=20 MEFs/ref stays under DOLPHOT_MAX_NIMG (400) after splitgroups.
+EUCLID_MAX_FRAMES_PER_REF = 20
+
+
+def chunk_euclid_frames(
+    paths: list[Path],
+    nmax: int = EUCLID_MAX_FRAMES_PER_REF,
+) -> list[list[Path]]:
+    """
+    Partition Euclid MEFs into contiguous chunks of at most *nmax* frames.
+
+    Empty *paths* yields no chunks. ``nmax < 1`` raises ``ValueError``.
+    """
+    if int(nmax) < 1:
+        raise ValueError(f'nmax must be >= 1 (got {nmax})')
+    cap = int(nmax)
+    ordered = list(paths)
+    if not ordered:
+        return []
+    if len(ordered) <= cap:
+        return [ordered]
+    return [ordered[i : i + cap] for i in range(0, len(ordered), cap)]
+
+
+def _ordered_frame_pool(groups: dict[str, list[Path]]) -> list[Path]:
+    """VIS first (DOLPHOT driver), then other filters; de-dupe by resolve()."""
+    seen: set[Path] = set()
+    out: list[Path] = []
+    for filt in EUCLID_FILTERS:
+        for path in groups.get(filt) or []:
+            key = path.resolve()
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(path)
+    return out
+
+
+def _groups_for_chunk(
+    groups: dict[str, list[Path]],
+    chunk: list[Path],
+) -> dict[str, list[Path]]:
+    """Filter membership restricted to *chunk* (preserve per-filter order)."""
+    allowed = {p.resolve() for p in chunk}
+    return {
+        filt: [p for p in (groups.get(filt) or []) if p.resolve() in allowed]
+        for filt in EUCLID_FILTERS
+    }
 
 
 def _collect_frames(reduction: Path) -> tuple[dict[str, list[Path]], str]:
@@ -459,56 +518,29 @@ def _run_euclidprocmosaic(coadd: Path) -> None:
         logger.info('euclidprocmosaic ok on %s', coadd.name)
 
 
-def run_euclid_mosaic(
-    base_dir: str | Path,
+def _mosaic_one_ref(
     *,
-    ra: float | str,
-    dec: float | str,
-    stamp_arcmin: float = 12.0,
-    ncores: int = 1,
-    dry_run: bool = False,
-) -> int:
+    outdir: Path,
+    box: int,
+    groups: dict[str, list[Path]],
+    source: str,
+    ra_deg: float,
+    dec_deg: float,
+    stamp_arcmin: float,
+    ncores: int,
+    nmax: int,
+    n_refs: int,
+) -> bool:
     """
-    Reproject Euclid frames into per-filter native-scale coadds.
+    Build per-filter coadds for one ``ref_<box>`` directory.
 
-    Parameters
-    ----------
-    base_dir : path-like
-        Project root or reduction workdir.
-    ra, dec : float or str
-        Stamp center (ICRS degrees or sexagesimal).
-    stamp_arcmin : float, optional
-        Square stamp side in arcminutes (default 12).
-    ncores : int, optional
-        Threads used to reproject SCI extensions of one frame.
-    dry_run : bool, optional
-        Log the plan only; write nothing.
-
-    Returns
-    -------
-    int
-        ``0`` if at least one coadd was written (or dry-run), else ``1``.
+    Returns True when at least one coadd was written.
     """
     from st123.stages.mosaic.box_ledger import (
         load_or_create_box_ledger,
+        update_dolphot_manifest,
         write_box_ledger,
     )
-
-    ra_deg, dec_deg = parse_sky_coord(ra, dec)
-    reduction = euclid_reduction_dir(base_dir)
-    groups, source = _collect_frames(reduction)
-    for filt in EUCLID_FILTERS:
-        logger.info('Euclid %s: %d frame(s) from %s', filt, len(groups[filt]), source)
-    if not any(groups.values()):
-        logger.error('No Euclid frames found under %s', reduction)
-        return 1
-
-    outdir = reduction / 'reference' / 'group_0' / 'ref_0'
-    if dry_run:
-        for filt in EUCLID_FILTERS:
-            if groups[filt]:
-                logger.info('[dry-run] %s -> %s', filt, outdir / COADD_NAMES[filt])
-        return 0
 
     stamps: dict[str, WCS] = {}
     coadds: list[dict[str, Any]] = []
@@ -521,7 +553,13 @@ def run_euclid_mosaic(
             ra_deg, dec_deg, stamp_arcmin=stamp_arcmin, pixel_scale_arcsec=scale
         )
         out_path = outdir / COADD_NAMES[filt]
-        logger.info('Euclid mosaic %s -> %s (%.3f arcsec/pix)', filt, out_path.name, scale)
+        logger.info(
+            'Euclid mosaic %s -> %s/%s (%.3f arcsec/pix)',
+            filt,
+            outdir.name,
+            out_path.name,
+            scale,
+        )
         info = _coadd_filter(filt, groups[filt], stamp, out_path, ncores=ncores)
         if info is None:
             continue
@@ -541,18 +579,24 @@ def run_euclid_mosaic(
         )
 
     if not coadds:
-        logger.error('No Euclid coadds were written')
-        return 1
+        logger.warning('No Euclid coadds written for %s', outdir)
+        return False
 
-    ledger = load_or_create_box_ledger(outdir, group=0, box=0, mission='euclid')
+    ledger = load_or_create_box_ledger(
+        outdir, group=0, box=box, mission='euclid'
+    )
     primary = 'VIS' if 'VIS' in stamps else next(iter(stamps))
     ledger['stamp_wcs'] = _stamp_to_dict(stamps[primary])
     ledger['stamp_arcmin'] = float(stamp_arcmin)
     ledger['center'] = {'ra': ra_deg, 'dec': dec_deg}
-    ledger['stamp_wcs_by_filter'] = {f: _stamp_to_dict(w) for f, w in stamps.items()}
+    ledger['stamp_wcs_by_filter'] = {
+        f: _stamp_to_dict(w) for f, w in stamps.items()
+    }
     ledger['coadds'] = coadds
     ledger['frames'] = frames
     ledger['frames_source'] = source
+    ledger['nmax'] = int(nmax)
+    ledger['n_refs'] = int(n_refs)
     write_box_ledger(outdir, ledger)
 
     vis = outdir / COADD_NAMES['VIS']
@@ -561,4 +605,131 @@ def run_euclid_mosaic(
         ledger = load_or_create_box_ledger(outdir)
         ledger['euclidprocmosaic'] = {'vis_coadd': vis.name, 'attempted': True}
         write_box_ledger(outdir, ledger)
+        update_dolphot_manifest(
+            outdir,
+            refimage=vis,
+            frames=[f['path'] for f in frames],
+            group=0,
+            box=box,
+            mission='euclid',
+            merge=False,
+        )
+    else:
+        # NISP-only box: still record frame list for dolphot-prep discovery.
+        ref_coadd = outdir / coadds[0]['name']
+        update_dolphot_manifest(
+            outdir,
+            refimage=ref_coadd,
+            frames=[f['path'] for f in frames],
+            group=0,
+            box=box,
+            mission='euclid',
+            merge=False,
+        )
+    return True
+
+
+def run_euclid_mosaic(
+    base_dir: str | Path,
+    *,
+    ra: float | str,
+    dec: float | str,
+    stamp_arcmin: float = 12.0,
+    ncores: int = 1,
+    dry_run: bool = False,
+    nmax: int = EUCLID_MAX_FRAMES_PER_REF,
+    full_group: bool = False,
+) -> int:
+    """
+    Reproject Euclid frames into per-filter native-scale coadds.
+
+    Parameters
+    ----------
+    base_dir : path-like
+        Project root or reduction workdir.
+    ra, dec : float or str
+        Stamp center (ICRS degrees or sexagesimal).
+    stamp_arcmin : float, optional
+        Square stamp side in arcminutes (default 12).
+    ncores : int, optional
+        Threads used to reproject SCI extensions of one frame.
+    dry_run : bool, optional
+        Log the plan only; write nothing.
+    nmax : int, optional
+        Maximum MEFs per ``ref_N`` box (default
+        :data:`EUCLID_MAX_FRAMES_PER_REF`). Ignored when *full_group* is True.
+    full_group : bool, optional
+        Keep every frame in a single ``ref_0`` (no ``nmax`` partitioning).
+
+    Returns
+    -------
+    int
+        ``0`` if at least one coadd was written (or dry-run), else ``1``.
+    """
+    ra_deg, dec_deg = parse_sky_coord(ra, dec)
+    reduction = euclid_reduction_dir(base_dir)
+    groups, source = _collect_frames(reduction)
+    for filt in EUCLID_FILTERS:
+        logger.info(
+            'Euclid %s: %d frame(s) from %s', filt, len(groups[filt]), source
+        )
+    if not any(groups.values()):
+        logger.error('No Euclid frames found under %s', reduction)
+        return 1
+
+    pool = _ordered_frame_pool(groups)
+    cap = len(pool) if full_group else int(nmax)
+    if cap < 1:
+        logger.error('nmax must be >= 1 (got %s)', nmax)
+        return 1
+    chunks = chunk_euclid_frames(pool, nmax=cap)
+    logger.info(
+        'Euclid mosaic: %d frame(s) -> %d ref box(es) (nmax=%d%s)',
+        len(pool),
+        len(chunks),
+        cap,
+        ', full_group' if full_group else '',
+    )
+
+    if dry_run:
+        for box, chunk in enumerate(chunks):
+            outdir = reduction / 'reference' / 'group_0' / f'ref_{box}'
+            logger.info(
+                '[dry-run] ref_%d: %d frame(s) -> %s',
+                box,
+                len(chunk),
+                outdir,
+            )
+            chunk_groups = _groups_for_chunk(groups, chunk)
+            for filt in EUCLID_FILTERS:
+                if chunk_groups[filt]:
+                    logger.info(
+                        '[dry-run]   %s x%d -> %s',
+                        filt,
+                        len(chunk_groups[filt]),
+                        outdir / COADD_NAMES[filt],
+                    )
+        return 0
+
+    wrote_any = False
+    for box, chunk in enumerate(chunks):
+        outdir = reduction / 'reference' / 'group_0' / f'ref_{box}'
+        chunk_groups = _groups_for_chunk(groups, chunk)
+        ok = _mosaic_one_ref(
+            outdir=outdir,
+            box=box,
+            groups=chunk_groups,
+            source=source,
+            ra_deg=ra_deg,
+            dec_deg=dec_deg,
+            stamp_arcmin=stamp_arcmin,
+            ncores=ncores,
+            nmax=cap,
+            n_refs=len(chunks),
+        )
+        wrote_any = wrote_any or ok
+
+    if not wrote_any:
+        logger.error('No Euclid coadds were written')
+        return 1
     return 0

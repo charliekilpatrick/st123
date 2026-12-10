@@ -427,6 +427,13 @@ def test_is_transient_mast_error_detects_timeouts():
     assert not _is_transient_mast_error(PermissionError('denied'))
     assert not _is_transient_mast_error(FileNotFoundError('/missing'))
     assert _is_transient_mast_error(OSError(104, 'Connection reset by peer'))
+    assert _is_transient_mast_error(
+        RuntimeError(
+            '404 Client Error: Not Found for url: '
+            'https://mast.stsci.edu/api/v0/invoke'
+        )
+    )
+    assert not _is_transient_mast_error(ValueError('obsid=25053774 missing'))
 
 
 def test_configure_mast_timeout_sets_module_budget():

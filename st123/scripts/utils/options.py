@@ -1102,12 +1102,18 @@ def expand_mission_instruments(
     * ``hst`` -> ACS, WFC3, WFPC2
     * ``jwst`` -> NIRCAM, MIRI
     * ``euclid`` -> VIS, NISP
+    * ``roman`` -> WFI
     * ``all`` -> NIRCAM, MIRI, ACS, WFC3, WFPC2, VIS, NISP
     * ``nrc`` -> NIRCAM
 
     Other tokens are upper-cased and de-duplicated (order preserved).
     """
-    from st123.datamodels import EuclidDataModel, HSTDataModel, JWSTDataModel
+    from st123.datamodels import (
+        EuclidDataModel,
+        HSTDataModel,
+        JWSTDataModel,
+        RomanDataModel,
+    )
 
     if tokens is None:
         return None
@@ -1137,6 +1143,10 @@ def expand_mission_instruments(
             continue
         if key == 'EUCLID':
             for name in EuclidDataModel.INSTRUMENTS:
+                _add(name)
+            continue
+        if key == 'ROMAN':
+            for name in RomanDataModel.INSTRUMENTS:
                 _add(name)
             continue
         if key == 'ALL':
@@ -1176,6 +1186,8 @@ def resolve_photometry_instrument(
             return 'nircam'
         if key == 'jwst':
             return 'nircam'
+        if key in {'roman', 'wfi', 'rst'}:
+            return 'roman'
         if key in {
             'hst',
             'nircam',
@@ -1192,14 +1204,17 @@ def resolve_photometry_instrument(
     hst = [u for u in expanded if u in {'ACS', 'WFC3', 'WFPC2', 'WFC'}]
     jwst = [u for u in expanded if u in {'NIRCAM', 'MIRI'}]
     euclid = [u for u in expanded if u in {'VIS', 'NISP', 'EUCLID'}]
-    if euclid and not hst and not jwst:
+    roman = [u for u in expanded if u in {'WFI', 'ROMAN'}]
+    if roman and not hst and not jwst and not euclid:
+        return 'roman'
+    if euclid and not hst and not jwst and not roman:
         return 'euclid'
-    if hst and not jwst and not euclid:
+    if hst and not jwst and not euclid and not roman:
         return 'hst' if len(hst) > 1 else hst[0].lower()
-    if jwst and not hst and not euclid:
+    if jwst and not hst and not euclid and not roman:
         return jwst[0].lower() if len(jwst) == 1 else 'nircam'
     raise ValueError(
-        'Cannot mix HST, JWST, and Euclid in one dolphot-prep / '
+        'Cannot mix HST, JWST, Euclid, and Roman in one dolphot-prep / '
         f'run-dolphot call; got {expanded}. Run each mission separately.'
     )
 
@@ -1287,11 +1302,12 @@ def default_instruments_for_telescope(
     * ``hst`` -> ACS, WFC3, WFPC2 (:attr:`HSTDataModel.INSTRUMENTS`)
     * ``jwst`` -> NIRCAM, MIRI (:attr:`JWSTDataModel.INSTRUMENTS`)
     * ``euclid`` -> VIS, NISP (:attr:`EuclidDataModel.INSTRUMENTS`)
+    * ``roman`` -> WFI (:attr:`RomanDataModel.INSTRUMENTS`)
 
     Parameters
     ----------
     telescope : str or None
-        ``hst``, ``jwst``, ``euclid``, or ``None`` when the flag was omitted.
+        ``hst``, ``jwst``, ``euclid``, ``roman``, or ``None`` when the flag was omitted.
 
     Returns
     -------
@@ -1301,7 +1317,7 @@ def default_instruments_for_telescope(
     Raises
     ------
     ValueError
-        If *telescope* is set but not ``hst`` / ``jwst`` / ``euclid``.
+        If *telescope* is set but not ``hst`` / ``jwst`` / ``euclid`` / ``roman``.
     """
     if telescope is None:
         return None
@@ -1320,20 +1336,30 @@ def default_instruments_for_telescope(
         from st123.datamodels import EuclidDataModel
 
         return list(EuclidDataModel.INSTRUMENTS)
+    if key == 'roman':
+        from st123.datamodels import RomanDataModel
+
+        return list(RomanDataModel.INSTRUMENTS)
     raise ValueError(
-        f'Unsupported telescope {telescope!r}; choose from hst, jwst, euclid'
+        f'Unsupported telescope {telescope!r}; choose from hst, jwst, euclid, roman'
     )
 
 
-def euclid_stamp_from_args(args) -> tuple[float, float, float]:
+def euclid_stamp_from_args(
+    args,
+    *,
+    mission: str = 'euclid',
+    default_arcmin: float = 12.0,
+) -> tuple[float, float, float]:
     """
-    Stamp ``(ra_deg, dec_deg, side_arcmin)`` for ``--telescope euclid`` stages.
+    Stamp ``(ra_deg, dec_deg, side_arcmin)`` for Euclid or Roman stages.
 
     Center comes from ``--ra/--dec`` (or ``--center-ra/--center-dec``).
-    Side length defaults to 12 arcmin. When ``--stamp-size`` is set, its
-    first value is interpreted in **arcsec** (same as mosaic JWST/HST), so
-    a 12-arcmin Euclid stamp is ``--stamp-size 720``. Raises ``ValueError``
-    when no center was given.
+    Side length defaults to 12 arcmin (Euclid) or the value passed as
+    ``default_arcmin``. When ``--stamp-size`` is set, its first value is
+    interpreted in **arcsec** (same as mosaic JWST/HST), so a 12-arcmin
+    stamp is ``--stamp-size 720``. Raises ``ValueError`` when no center
+    was given.
     """
     from st123.stages.alignment.euclid_align import parse_sky_coord
 
@@ -1343,20 +1369,23 @@ def euclid_stamp_from_args(args) -> tuple[float, float, float]:
         ra = getattr(args, 'center_ra', None)
         dec = getattr(args, 'center_dec', None)
     if ra is None or dec is None:
-        raise ValueError('--telescope euclid requires --ra and --dec')
+        raise ValueError(f'--telescope {mission} requires --ra and --dec')
     ra_deg, dec_deg = parse_sky_coord(ra, dec)
     size = getattr(args, 'stamp_size', None)
-    arcmin = 12.0
+    arcmin = float(default_arcmin)
     if size:
-        # Shared --stamp-size is arcsec; Euclid stages consume arcmin.
+        # Shared --stamp-size is arcsec; Euclid/Roman stages consume arcmin.
         arcmin = float(str(size).split(',')[0]) / 60.0
         if arcmin < 0.5:
             logger = __import__('logging').getLogger(__name__)
             logger.warning(
-                'Euclid stamp side is %.3f arcmin (from --stamp-size %s arcsec). '
-                'For a 12-arcmin field use --stamp-size 720 or omit the flag.',
+                '%s stamp side is %.3f arcmin (from --stamp-size %s arcsec). '
+                'For a %.0f-arcmin field use --stamp-size %.0f or omit the flag.',
+                mission,
                 arcmin,
                 size,
+                default_arcmin,
+                default_arcmin * 60.0,
             )
     return ra_deg, dec_deg, arcmin
 

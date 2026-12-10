@@ -738,6 +738,29 @@ class MosaicPhotJob:
     frame_list: Path
 
 
+def assign_phot_outdir_override(jobs, outdir):
+    """
+    Apply a single ``--outdir`` only when one mosaic box was discovered.
+
+    Multi-box reductions (sn2017bzb has five) keep ``hst_<group>_<box>``
+    directories. Returning an error there stopped dolphot-prep before any
+    box was staged.
+    """
+    from dataclasses import replace
+
+    rows = list(jobs)
+    if outdir is None or not rows:
+        return rows, None
+    if len(rows) == 1:
+        return [
+            replace(rows[0], phot_outdir=Path(outdir)),
+        ], None
+    return rows, (
+        f'--outdir {outdir} applies to a single mosaic box; '
+        f'found {len(rows)}, using per-box phot directories'
+    )
+
+
 def resolve_dolphot_bin(
     dolphot_bin: Optional[PathLike] = None,
     *,
@@ -1534,6 +1557,10 @@ def per_image_params(kind: str) -> Mapping[str, str]:
         return EuclidVISDataModel.DOLPHOT_IMAGE_PARAMS
     if kind == 'nisp':
         return EuclidNIRDataModel.DOLPHOT_IMAGE_PARAMS
+    if kind in ('wfi', 'roman'):
+        from st123.datamodels.roman.wfi import RomanWFIDataModel
+
+        return RomanWFIDataModel.DOLPHOT_IMAGE_PARAMS
     raise ValueError(f'Unknown image kind: {kind}')
 
 
@@ -1759,6 +1786,10 @@ def calc_sky(
         defaults = WFPC2DataModel.CALCSKY_PARAMS
     elif inst in ('euclid', 'vis', 'nisp'):
         defaults = EuclidDataModel.CALCSKY_PARAMS
+    elif inst in ('roman', 'wfi'):
+        from st123.datamodels.roman.roman import RomanDataModel
+
+        defaults = RomanDataModel.CALCSKY_PARAMS
     else:
         defaults = NIRCamDataModel.CALCSKY_PARAMS
     rin = defaults['rin'] if rin is None else rin

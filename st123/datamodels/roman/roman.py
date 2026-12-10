@@ -16,8 +16,12 @@ class RomanDataModel(InstrumentDataModel):
 
     Official L1/L2 WFI products are ASDF (``roman_datamodels``), one detector
     per file, not multi-extension FITS. st123 still accepts FITS stubs for
-    tests and any exported FITS. DOLPHOT / JHAT knobs are not filled yet --
-    there is no Roman PSF library in DOLPHOT, and JHAT has no Roman driver.
+    tests and any exported FITS.
+
+    JHAT has no Roman instrument driver. Absolute alignment is the same
+    Gaia CRVAL anchor used for Euclid (``ALGNMODE=ROMAN_GAIA``). DOLPHOT
+    prep uses ``romanmaskfits`` / ``calcsky`` and the Roman PSF library
+    under the DOLPHOT install (``roman/data/Fxxx.scaNN.psf``).
     """
 
     telescope = 'ROMAN'
@@ -25,6 +29,41 @@ class RomanDataModel(InstrumentDataModel):
     FILTER_HEADER_KEYS: tuple[str, ...] = ('FILTER',)
     SCIENCE_FORMAT: str = 'asdf'
     science_suffixes: tuple[str, ...] = ('_cal.asdf', '_i2d.asdf', '.asdf')
+    # dolphotRoman.pdf Sec. 4 / 6 (June 2025 + July 2026 ASDF notes).
+    # FitSky=2 radii are the crowded-field recommendation; RomanVega=1
+    # writes VEGAMAG (0 would be AB from the ASDF zeropoint).
+    DOLPHOT_BASE_PARAMS: dict[str, str] = {
+        'UseWCS': '2',
+        'Align': '0',
+        'PSFPhot': '1',
+        'PSFPhotIt': '2',
+        'Force1': '0',
+        'FitSky': '2',
+        'SkipSky': '1',
+        'SkySig': '2.25',
+        'SecondPass': '5',
+        'SigFindMult': '0.85',
+        'MaxIT': '25',
+        'NoiseMult': '0.10',
+        'FSat': '0.999',
+        'ApCor': '1',
+        'RCentroid': '1',
+        'PosStep': '0.25',
+        'RCombine': '1.5',
+        'SigPSF': '5.0',
+        'PSFres': '1',
+        'FlagMask': '4',
+        'CombineChi': '0',
+        'InterpPSFlib': '1',
+        'RomanVega': '1',
+    }
+    CALCSKY_PARAMS: dict = {
+        'rin': 15.0,
+        'rout': 35.0,
+        'step': -64.0,
+        'sigma_low': 2.25,
+        'sigma_high': 2.0,
+    }
 
     @classmethod
     def matches(cls, value: object | None) -> bool:

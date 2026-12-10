@@ -3,7 +3,9 @@
 Dataset layout directories (``download/``, ``logs/``, ``reduction/``) must
 never be created inside the git checkout. Pytest temporary paths live under
 ``/data/ckilpatrick/st123-pytest`` on this host (elsewhere: pytest's default
-temp root). The scratch tree is removed at session end.
+temp root). Each session gets its own subdirectory and removes only that
+directory. A shared ``run/`` plus a session-end wipe of the parent used to
+delete another pytest's temps (the slow Roman DOLPHOT run hit this).
 """
 
 from __future__ import annotations
@@ -47,17 +49,15 @@ def pytest_configure(config: pytest.Config) -> None:
     scratch = _writable_scratch()
     if scratch is None:
         return
-    _SCRATCH_USED = scratch
-    config.option.basetemp = str(scratch / 'run')
+    # Unique per process. pytest deletes --basetemp on first use, and a
+    # shared directory is removed when any other session finishes.
+    session_dir = scratch / f'run-{os.getpid()}'
+    _SCRATCH_USED = session_dir
+    config.option.basetemp = str(session_dir)
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     scratch = _SCRATCH_USED
-    if scratch is None:
-        env = os.environ.get('ST123_PYTEST_SCRATCH')
-        scratch = Path(env) if env else (
-            DEFAULT_SCRATCH if DEFAULT_SCRATCH.parent.is_dir() else None
-        )
     if scratch is None or not scratch.is_dir():
         return
     shutil.rmtree(scratch, ignore_errors=True)

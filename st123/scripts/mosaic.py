@@ -46,7 +46,7 @@ def create_parser():
     )
     parser.add_argument(
         '--telescope',
-        choices=('jwst', 'hst', 'euclid'),
+        choices=('jwst', 'hst', 'euclid', 'roman'),
         default=None,
         help=(
             'Mission shorthand, equivalent to the default --instruments set: '
@@ -54,7 +54,8 @@ def create_parser():
             'JWST JHAT frames onto shared stamps (or use --instruments). '
             'euclid -> native-scale VIS/NIR_Y/NIR_J/NIR_H coadds from '
             'reduction/jhat_euclid (needs --ra/--dec; --stamp-size, default '
-            '12 arcmin).'
+            '12 arcmin). roman -> 0.11 arcsec/pix WFI coadds from '
+            'reduction/jhat_roman (needs --ra/--dec; stamp default 6 arcmin).'
         ),
     )
     add_base_dir(
@@ -73,7 +74,8 @@ def create_parser():
         default=150,
         help=(
             'Maximum number of overlapping science images per mosaic box '
-            '(default: 150). Applies to the shared JWST+HST box planner. '
+            '(default: 150 for JWST/HST; Euclid remaps the parser default '
+            'to 20 MEFs per ref_N so DOLPHOT chip lists stay under MAXNIMG). '
             'With --footprint-weights auto, footprints from missions not in '
             'the science set also count toward this limit.'
         ),
@@ -531,41 +533,44 @@ def _run_hst_mosaic(
         logger.error('missing jhat_hst/ or jhat/ under %s', base_dir)
         return 1
 
+    from st123.stages.mosaic.hst_drizzle import mosaic_run_lock
+
     try:
-        if plan is None:
-            results = drizzle_project(
-                jhat_dir,
-                base_dir / 'reference',
-                num_cores=cores,
-                instruments=instruments,
-                filters=filters,
-                nmax=int(getattr(args, 'nmax', 150) or 150),
-                full_group=bool(getattr(args, 'full_group', False)),
-                footprint_weights=str(
-                    getattr(args, 'footprint_weights', 'auto')
-                ),
-                drop_outlier_visits=bool(
-                    getattr(args, 'drop_outlier_visits', False)
-                ),
-                visit_coadds=bool(getattr(args, 'visit_coadds', False)),
-                require_coverage_ra=getattr(args, '_cov_ra', None),
-                require_coverage_dec=getattr(args, '_cov_dec', None),
-            )
-        else:
-            results = drizzle_project_boxed(
-                plan,
-                instruments=instruments,
-                filters=filters,
-                num_cores=cores,
-                raise_on_unify_fail=False,
-                assume_aligned=True,
-                drop_outlier_visits=bool(
-                    getattr(args, 'drop_outlier_visits', False)
-                ),
-                visit_coadds=bool(getattr(args, 'visit_coadds', False)),
-                require_coverage_ra=getattr(args, '_cov_ra', None),
-                require_coverage_dec=getattr(args, '_cov_dec', None),
-            )
+        with mosaic_run_lock(base_dir):
+            if plan is None:
+                results = drizzle_project(
+                    jhat_dir,
+                    base_dir / 'reference',
+                    num_cores=cores,
+                    instruments=instruments,
+                    filters=filters,
+                    nmax=int(getattr(args, 'nmax', 150) or 150),
+                    full_group=bool(getattr(args, 'full_group', False)),
+                    footprint_weights=str(
+                        getattr(args, 'footprint_weights', 'auto')
+                    ),
+                    drop_outlier_visits=bool(
+                        getattr(args, 'drop_outlier_visits', False)
+                    ),
+                    visit_coadds=bool(getattr(args, 'visit_coadds', False)),
+                    require_coverage_ra=getattr(args, '_cov_ra', None),
+                    require_coverage_dec=getattr(args, '_cov_dec', None),
+                )
+            else:
+                results = drizzle_project_boxed(
+                    plan,
+                    instruments=instruments,
+                    filters=filters,
+                    num_cores=cores,
+                    raise_on_unify_fail=False,
+                    assume_aligned=True,
+                    drop_outlier_visits=bool(
+                        getattr(args, 'drop_outlier_visits', False)
+                    ),
+                    visit_coadds=bool(getattr(args, 'visit_coadds', False)),
+                    require_coverage_ra=getattr(args, '_cov_ra', None),
+                    require_coverage_dec=getattr(args, '_cov_dec', None),
+                )
     except RuntimeError as exc:
         logger.error('%s', exc)
         return 1
@@ -633,7 +638,9 @@ def _run_hst_mosaic(
             'soft-skip'
         )
         return 0
-    return 0 if n_ok and n_fail == 0 else (0 if n_ok else 1)
+    # Any failed filter group is a real failure. A partial success used to
+    # return 0, so campaigns continued into dolphot with missing coadds.
+    return 0 if n_fail == 0 else 1
 
 
 def _box_wcs_header(mosaic_wcs, bbox, *, box=None):
@@ -1274,17 +1281,19 @@ def run_orchestrated_mosaic(
     return 0 if all(int(rc) == 0 for rc in jobs.values()) else 1
 
 
-def _run_euclid_mosaic(args) -> int:
-    """Dispatch ``--telescope euclid`` to the Euclid reproject mosaic."""
+def _run_roman_mosaic(args) -> int:
+    """Dispatch ``--telescope roman`` to the Roman reproject mosaic."""
     from st123.scripts.utils.options import euclid_stamp_from_args
-    from st123.stages.mosaic.euclid_coadd import run_euclid_mosaic
+    from st123.stages.mosaic.roman_coadd import run_roman_mosaic
 
     try:
-        ra, dec, stamp_arcmin = euclid_stamp_from_args(args)
+        ra, dec, stamp_arcmin = euclid_stamp_from_args(
+            args, mission='roman', default_arcmin=6.0
+        )
     except ValueError as exc:
         logger.error('%s', exc)
         return 2
-    return run_euclid_mosaic(
+    return run_roman_mosaic(
         args.base_dir if args.base_dir is not None else '.',
         ra=ra,
         dec=dec,
@@ -1294,13 +1303,51 @@ def _run_euclid_mosaic(args) -> int:
     )
 
 
+def _run_euclid_mosaic(args) -> int:
+    """Dispatch ``--telescope euclid`` to the Euclid reproject mosaic."""
+    from st123.scripts.utils.options import euclid_stamp_from_args
+    from st123.stages.mosaic.euclid_coadd import (
+        EUCLID_MAX_FRAMES_PER_REF,
+        run_euclid_mosaic,
+    )
+
+    try:
+        ra, dec, stamp_arcmin = euclid_stamp_from_args(args)
+    except ValueError as exc:
+        logger.error('%s', exc)
+        return 2
+    # Shared mosaic parser defaults --nmax to 150 (JWST/HST planner). Euclid
+    # MEFs expand to many chips in dolphot-prep, so remap that default to the
+    # Euclid per-ref cap unless the user passed an explicit non-default value.
+    _jwst_default_nmax = 150
+    nmax_arg = int(getattr(args, 'nmax', _jwst_default_nmax) or _jwst_default_nmax)
+    nmax = (
+        EUCLID_MAX_FRAMES_PER_REF
+        if nmax_arg == _jwst_default_nmax
+        else nmax_arg
+    )
+    return run_euclid_mosaic(
+        args.base_dir if args.base_dir is not None else '.',
+        ra=ra,
+        dec=dec,
+        stamp_arcmin=stamp_arcmin,
+        ncores=int(getattr(args, 'ncores', 1) or 1),
+        dry_run=bool(getattr(args, 'dry_run', False)),
+        nmax=nmax,
+        full_group=bool(getattr(args, 'full_group', False)),
+    )
+
+
 def main(argv=None) -> int:
     parser = create_parser()
     args = parser.parse_args(argv)
     configure_logging_from_args(args, 'mosaic')
     try:
-        if str(getattr(args, 'telescope', None) or '').lower() == 'euclid':
+        tel = str(getattr(args, 'telescope', None) or '').lower()
+        if tel == 'euclid':
             return _run_euclid_mosaic(args)
+        if tel == 'roman':
+            return _run_roman_mosaic(args)
 
         # --telescope hst|jwst == default --instruments for that mission.
         multi = resolve_instruments_with_telescope(

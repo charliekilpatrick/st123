@@ -31,7 +31,7 @@ from st123.utils.logging import shutdown_logging
 logger = logging.getLogger(__name__)
 
 _PHOT_DIR_RE = re.compile(
-    r'^(?:phot|nircam|miri|acs|wfc3|wfpc2|hst|euclid|nircam_miri|nircam_hst)_(\d+)_(.+)$',
+    r'^(?:phot|nircam|miri|acs|wfc3|wfpc2|hst|euclid|roman|nircam_miri|nircam_hst)_(\d+)_(.+)$',
     re.IGNORECASE,
 )
 
@@ -110,6 +110,9 @@ def discover_dolphot_runs(
     elif inst in ('euclid', 'vis', 'nisp'):
         if dolphot_root.is_dir():
             candidates.extend(sorted(dolphot_root.glob('euclid_*')))
+    elif inst in ('roman', 'wfi'):
+        if dolphot_root.is_dir():
+            candidates.extend(sorted(dolphot_root.glob('roman_*')))
     else:
         if dolphot_root.is_dir():
             candidates.extend(sorted(dolphot_root.glob(f'{inst}_*')))

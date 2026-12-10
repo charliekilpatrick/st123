@@ -17,12 +17,18 @@ from st123.stages.mosaic.hst_drizzle import (
 
 
 def test_parallel_budgets():
-    assert _parallel_worker_budget(16, 8) == 8
-    assert _parallel_worker_budget(3, 8) == 3
-    assert _parallel_worker_budget(0, 8) == 1
-    assert _parallel_drizzle_budget(4, 8) == (4, 2)
-    assert _parallel_drizzle_budget(2, 8) == (2, 4)
-    assert _parallel_drizzle_budget(1, 8) == (1, 8)
+    with patch(
+        'st123.utils.resources.available_ram_bytes',
+        return_value=64 * 1024 ** 3,
+    ):
+        assert _parallel_worker_budget(16, 8) == 8
+        assert _parallel_worker_budget(3, 8) == 3
+        assert _parallel_worker_budget(0, 8) == 1
+        # One core per filter group: drizzlepac median/crmask files race
+        # when a single AstroDrizzle is itself multi-process.
+        assert _parallel_drizzle_budget(4, 8) == (4, 1)
+        assert _parallel_drizzle_budget(2, 8) == (2, 1)
+        assert _parallel_drizzle_budget(1, 8) == (1, 8)
 
 
 def test_frame_sets_disjoint(tmp_path: Path):

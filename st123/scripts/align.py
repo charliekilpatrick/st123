@@ -117,7 +117,7 @@ def create_parser(default_data_dir: Path | None = None):
     )
     parser.add_argument(
         '--telescope',
-        choices=('jwst', 'hst', 'euclid'),
+        choices=('jwst', 'hst', 'euclid', 'roman'),
         default=None,
         help=(
             'Mission shorthand, equivalent to the default --instruments set: '
@@ -125,7 +125,10 @@ def create_parser(default_data_dir: Path | None = None):
             'mode defaults to a single NIRCam run (or use --instruments / '
             '--instrument). --mode hst implies --telescope hst. euclid -> thin '
             'Gaia CRVAL anchor of reduction/raw_euclid into reduction/jhat_euclid '
-            '(needs --ra/--dec; stamp from --stamp-size, default 12 arcmin).'
+            '(needs --ra/--dec; stamp from --stamp-size, default 12 arcmin). '
+            'roman -> Gaia CRVAL anchor of reduction/raw_roman into '
+            'reduction/jhat_roman (ASDF is converted to romanmaskfits FITS; '
+            'needs --ra/--dec; stamp default 6 arcmin).'
         ),
     )
     parser.add_argument(
@@ -409,6 +412,28 @@ def _resolve_mode(args: argparse.Namespace) -> str:
         args.telescope = 'hst'
         return 'visit'
     return args.mode
+
+
+def run_roman_cli(args) -> int:
+    """Dispatch ``--telescope roman`` to the Roman Gaia CRVAL anchor."""
+    from st123.scripts.utils.options import euclid_stamp_from_args
+    from st123.stages.alignment.roman_align import run_roman_alignment
+
+    try:
+        ra, dec, stamp_arcmin = euclid_stamp_from_args(
+            args, mission='roman', default_arcmin=6.0
+        )
+    except ValueError as exc:
+        logger.error('%s', exc)
+        return 2
+    return run_roman_alignment(
+        args.base_dir,
+        ra=ra,
+        dec=dec,
+        stamp_arcmin=stamp_arcmin,
+        ncores=int(getattr(args, 'ncores', 1) or 1),
+        dry_run=bool(getattr(args, 'dry_run', False)),
+    )
 
 
 def run_euclid_cli(args) -> int:
@@ -1899,8 +1924,11 @@ def main(argv=None) -> int:
             logger.error('%s', exc)
             return 2
 
-        if str(getattr(args, 'telescope', None) or '').lower() == 'euclid':
+        tel = str(getattr(args, 'telescope', None) or '').lower()
+        if tel == 'euclid':
             return run_euclid_cli(args)
+        if tel == 'roman':
+            return run_roman_cli(args)
 
         # --telescope hst|jwst == default --instruments for that mission.
         # Explicit --instruments wins; omitted telescope keeps legacy

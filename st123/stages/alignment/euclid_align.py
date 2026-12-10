@@ -1,10 +1,11 @@
 """
 Thin Euclid (VIS + NISP) absolute alignment against Gaia DR3.
 
-There is no JHAT driver for Euclid. Calibrated frames already carry a good
-per-detector TPV WCS, so this stage only measures one rigid sky offset per
-multi-extension FITS (MEF) from Gaia stars and applies it to ``CRVAL1/2`` on
-every WCS-carrying extension. Inputs are never modified: each MEF is copied to
+JHAT has no Euclid instrument driver (``st_wcs_align`` expects HST/JWST
+datamodels). This stage is the Euclid extension of that absolute-WCS step:
+one rigid Gaia sky offset per multi-extension FITS (MEF), applied to
+``CRVAL1/2`` on every WCS-carrying extension. Calibrated frames already
+carry a per-detector TPV WCS, so the fit is translation-only. Inputs are never modified: each MEF is copied to
 ``reduction/jhat_euclid/<basename>`` first, and one ``AlignmentGraph`` edge
 (``method='euclid_gaia'``) is recorded per frame. When the Gaia match fails the
 pipeline WCS is kept and a soft (unlocked) edge is recorded instead.

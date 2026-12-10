@@ -278,11 +278,33 @@ class _LineLoggerIO(io.TextIOBase):
 
     encoding = 'utf-8'
 
-    def __init__(self, logger: logging.Logger, level: int):
+    def __init__(
+        self,
+        logger: logging.Logger,
+        level: int,
+        *,
+        max_lines: int | None = None,
+    ):
         super().__init__()
         self._logger = logger
         self._level = level
         self._buf = ''
+        self._max_lines = None if max_lines is None else int(max_lines)
+        self._n_lines = 0
+        self._truncated = False
+
+    def _emit_line(self, line: str) -> None:
+        if self._max_lines is not None and self._n_lines >= self._max_lines:
+            if not self._truncated:
+                self._truncated = True
+                self._logger.log(
+                    self._level,
+                    '%s',
+                    f'(truncated after {self._max_lines} captured lines)',
+                )
+            return
+        self._n_lines += 1
+        self._logger.log(self._level, '%s', line)
 
     def writable(self) -> bool:
         return True
@@ -297,7 +319,7 @@ class _LineLoggerIO(io.TextIOBase):
             line, self._buf = self._buf.split('\n', 1)
             line = line.rstrip('\r')
             if line:
-                self._logger.log(self._level, '%s', line)
+                self._emit_line(line)
         return len(s)
 
     def flush(self) -> None:
@@ -305,7 +327,7 @@ class _LineLoggerIO(io.TextIOBase):
             line = self._buf.rstrip('\r\n')
             self._buf = ''
             if line:
-                self._logger.log(self._level, '%s', line)
+                self._emit_line(line)
 
 
 @contextmanager
@@ -315,6 +337,7 @@ def capture_output(
     stdout_level: int = logging.DEBUG,
     stderr_level: int = logging.DEBUG,
     discard: bool = False,
+    max_lines: int | None = None,
 ) -> Iterator[None]:
     """
     Redirect ``stdout`` / ``stderr`` into the logging system (or discard).
@@ -331,6 +354,9 @@ def capture_output(
         Log level for stderr lines.
     discard : bool, optional
         If True, send streams to ``os.devnull`` (import-time quieting only).
+    max_lines : int or None, optional
+        Stop recording after this many lines. Large JHAT batches otherwise
+        write tens of thousands of debug lines into the stage log.
 
     Yields
     ------
@@ -354,8 +380,8 @@ def capture_output(
     else:
         log = logging.getLogger(EXTERNAL_LOGGER_NAME)
 
-    out = _LineLoggerIO(log, stdout_level)
-    err = _LineLoggerIO(log, stderr_level)
+    out = _LineLoggerIO(log, stdout_level, max_lines=max_lines)
+    err = _LineLoggerIO(log, stderr_level, max_lines=max_lines)
     with redirect_stdout(out), redirect_stderr(err):
         try:
             yield

@@ -41,6 +41,7 @@ _HST_INSTRUMENTS = frozenset({'acs', 'wfc3', 'wfpc2'})
 _HST_MIXED = 'hst'
 _HST_CLI_INSTRUMENTS = frozenset({*_HST_INSTRUMENTS, _HST_MIXED})
 _EUCLID_CLI_INSTRUMENTS = frozenset({'euclid', 'vis', 'nisp'})
+_ROMAN_CLI_INSTRUMENTS = frozenset({'roman', 'wfi'})
 _CLI_INSTRUMENTS = (
     'nircam', 'miri', 'acs', 'wfc3', 'wfpc2', 'hst', 'euclid', 'vis', 'nisp',
 )
@@ -67,8 +68,8 @@ def create_parser():
         help=(
             'Instrument / mission for DOLPHOT prep (case-insensitive). '
             'Aliases: hst (mixed ACS+WFC3+WFPC2), jwst (-> nircam), or '
-            'explicit nircam|miri|acs|wfc3|wfpc2|euclid (vis/nisp -> euclid '
-            'prep of VIS + NISP). Selects mask binary, '
+            'explicit nircam|miri|acs|wfc3|wfpc2|euclid|roman '
+            '(vis/nisp -> euclid prep of VIS + NISP; wfi -> roman). Selects mask binary, '
             'calcsky defaults, and frame filtering. Alias: --instrument.'
         ),
     )
@@ -392,19 +393,17 @@ def _run_hst(args) -> int:
     return 0
 
 
-def _run_euclid(args) -> int:
-    from st123.stages.photometry.dolphot import prepare_euclid_frames
+def _run_roman(args) -> int:
+    from st123.stages.photometry.roman_dolphot import prepare_roman_frames
 
     if args.base_dir is None:
-        logger.error('Euclid dolphot-prep requires --base-dir')
+        logger.error('Roman dolphot-prep requires --base-dir')
         return 1
     project = Path(resolve_project_root(args.base_dir))
     outdir = (
-        Path(args.outdir) if args.outdir else project / 'dolphot' / 'euclid_0_0'
+        Path(args.outdir) if args.outdir else project / 'dolphot' / 'roman_0_0'
     )
-    if args.verbose:
-        logger.info('Dataset: %s', dataset_label(args.base_dir))
-    rc = prepare_euclid_frames(
+    rc = prepare_roman_frames(
         args.base_dir,
         outdir,
         ncores=args.ncores,
@@ -426,9 +425,64 @@ def _run_euclid(args) -> int:
     return rc
 
 
+def _run_euclid(args) -> int:
+    from st123.stages.photometry.euclid_dolphot import (
+        discover_euclid_ref_dirs,
+        prepare_euclid_mosaic_boxes,
+    )
+
+    if args.base_dir is None:
+        logger.error('Euclid dolphot-prep requires --base-dir')
+        return 1
+    project = Path(resolve_project_root(args.base_dir))
+    if args.verbose:
+        logger.info('Dataset: %s', dataset_label(args.base_dir))
+    rc = prepare_euclid_mosaic_boxes(
+        args.base_dir,
+        phot_outdir_root=project / 'dolphot',
+        outdir_prefix='euclid',
+        outdir=Path(args.outdir) if args.outdir else None,
+        group=getattr(args, 'group', None),
+        box=getattr(args, 'box', None),
+        ncores=args.ncores,
+        dry_run=bool(getattr(args, 'dry_run', False)),
+        ra=args.ra,
+        dec=args.dec,
+        dolphot_bin=args.dolphot_bin,
+        skip_mask=args.skip_mask,
+        skip_sky=args.skip_sky,
+    )
+    if rc == 0 and not getattr(args, 'dry_run', False):
+        if args.outdir:
+            staged = [Path(args.outdir)]
+        else:
+            staged = []
+            want_box = getattr(args, 'box', None)
+            for ref_path in discover_euclid_ref_dirs(args.base_dir):
+                box_id = ref_path.name.split('_', 1)[1]
+                if want_box is not None and str(want_box).strip() != str(box_id):
+                    continue
+                staged.append(project / 'dolphot' / f'euclid_0_{box_id}')
+        for outdir in staged:
+            if not outdir.is_dir():
+                continue
+            param = 'dolphot.param'
+            if not (outdir / param).is_file():
+                # Oversized chip lists write dolphot_part00.param; still log.
+                part0 = outdir / 'dolphot_part00.param'
+                param = part0.name if part0.is_file() else param
+            _log_run_commands(
+                outdir,
+                phot_out=f'{outdir.name}.phot',
+                param_file=param,
+                dolphot_bin=args.dolphot_bin,
+                ncores=args.ncores,
+            )
+    return rc
+
+
 def _run_from_mosaic(args) -> int:
     from st123.stages.photometry.dolphot import (
-        MosaicPhotJob,
         discover_mosaic_phot_jobs,
         prepare_hst_frames,
         prepare_mosaic_phot_job,
@@ -492,26 +546,11 @@ def _run_from_mosaic(args) -> int:
         )
         return 1
 
-    # Optional single-outdir override (one box expected).
-    if args.outdir is not None:
-        if len(jobs) > 1:
-            logger.error(
-                '--outdir in mosaic mode requires a single mosaic box '
-                '(found %d)',
-                len(jobs),
-            )
-            return 1
-        job0 = jobs[0]
-        jobs = [
-            MosaicPhotJob(
-                group=job0.group,
-                box=job0.box,
-                refimage=job0.refimage,
-                frames=job0.frames,
-                phot_outdir=Path(args.outdir),
-                frame_list=job0.frame_list,
-            )
-        ]
+    from st123.stages.photometry.dolphot import assign_phot_outdir_override
+
+    jobs, outdir_note = assign_phot_outdir_override(jobs, args.outdir)
+    if outdir_note:
+        logger.warning('%s', outdir_note)
 
     for job in jobs:
         if args.verbose:
@@ -666,6 +705,8 @@ def main(argv=None) -> int:
         try:
             if args.instrument in _EUCLID_CLI_INSTRUMENTS:
                 return _run_euclid(args)
+            if args.instrument in _ROMAN_CLI_INSTRUMENTS:
+                return _run_roman(args)
             if use_mosaic_discovery(args):
                 return _run_from_mosaic(args)
             return _run_explicit(args)

@@ -291,8 +291,9 @@ def test_parse_telescopes_multi_and_comma():
         'jwst',
         'hst',
     ]
+    assert download_script.parse_telescopes(['roman']) == ['roman']
     with pytest.raises(ValueError, match='Unsupported telescope'):
-        download_script.parse_telescopes(['roman'])
+        download_script.parse_telescopes(['spitzer'])
 
 
 def test_infer_and_resolve_telescopes_from_instruments():

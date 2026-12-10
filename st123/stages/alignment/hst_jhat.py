@@ -32,6 +32,7 @@ from st123.stages.alignment.frame_qa import (
     FRAME_CATASTROPHIC_TOL_ARCSEC,
     FRAME_INTERNAL_TOL_ARCSEC,
     FRAME_L3_IMAGE_OFFSET_TOL_ARCSEC,
+    FRAME_VISIT_SHIFT_AGREE_ARCSEC,
     FRAME_L3_NO_MATCH_MAX,
     FRAME_IMAGE_XCORR_MIN_INNER,
     FRAME_IMAGE_XCORR_PEAK_DISAGREE_MIN_INNER,
@@ -5814,6 +5815,11 @@ def harmonize_hst_visits_across_filters(
     for p in paths:
         by_visit[_hst_visit_key(p)].append(p)
 
+    log.info(
+        'Visit cross-filter: %d visit(s), %d frame(s)',
+        len(by_visit),
+        len(paths),
+    )
     report: dict[str, Any] = {
         'ok': True,
         'method': 'visit_cross_filter',
@@ -6440,6 +6446,9 @@ def _harmonize_filter_group_worker(job: dict[str, Any]) -> dict[str, Any]:
             status = 'skipped'
         else:
             status = 'failed'
+        import gc
+
+        gc.collect()
         return {
             'instrument': inst,
             'filter': filt,
@@ -7687,6 +7696,17 @@ def align_hst_image(
     image_path = Path(image).expanduser().resolve()
     out = Path(outdir).expanduser().resolve()
     out.mkdir(parents=True, exist_ok=True)
+    # Blank ACS TDD* cards crash JHAT's asdf write. Zero them on a copy
+    # so the MAST original stays untouched.
+    from st123.datamodels.undefined_cards import stage_fits_without_undefined
+
+    staged_input = stage_fits_without_undefined(image_path, out / '_jhat_input')
+    if staged_input != image_path:
+        log.info(
+            'Staged %s without undefined FITS cards for JHAT',
+            image_path.name,
+        )
+        image_path = staged_input
 
     if _allow_sci_redirect and not gaia and photfilename:
         try:
@@ -7784,7 +7804,7 @@ def align_hst_image(
     log.info('JHAT run_all starting for %s (%s)', image_path.name, mode)
     run_exc: Exception | None = None
     try:
-        with capture_output():
+        with capture_output(max_lines=80):
             wcs_align.run_all(str(image_path), **run_kwargs)
     except Exception as exc:
         run_exc = exc
@@ -7912,8 +7932,10 @@ def find_jhat_phot(
 
 
 def _parallel_worker_budget(n_jobs: int, workers: int) -> int:
-    """Clamp parallel worker count to ``[1, n_jobs]``."""
-    return max(1, min(int(n_jobs), max(1, int(workers))))
+    """Clamp parallel workers to the job count and to free RAM."""
+    from st123.utils.resources import cap_workers
+
+    return cap_workers(workers, n_jobs)
 
 
 def _hst_jhat_frame_worker(job: dict[str, Any]) -> dict[str, Any]:
@@ -9825,6 +9847,187 @@ def polish_catastrophic_hst_via_abs_xcorr(
     return report
 
 
+def _xcorr_chip_residual(stats: Mapping[str, Any]) -> tuple[float, int]:
+    """Worst |shift| among SCI extensions that actually overlap the hub.
+
+    ``measure_hst_sky_offset_image_xcorr`` reports the smallest shift. After
+    a trial CRVAL update that chip sits at ~0 by construction, so a one-chip
+    sidelobe (eso494-026 F606W, 48" on extension 2) looks confirmed. A real
+    translation moves every chip. Return that worst residual.
+    """
+    cands = [c for c in (stats.get('candidates') or []) if c.get('ok')]
+    if not cands and stats.get('ok'):
+        cands = [stats]
+    strong = [
+        c for c in cands
+        if int(c.get('n_inner') or c.get('peak_count') or 0)
+        >= int(FRAME_IMAGE_XCORR_MIN_INNER)
+    ]
+    use = strong or cands
+    if not use:
+        return 1e9, 0
+    worst = max(use, key=lambda c: float(c.get('abs_arcsec') or 0.0))
+    return (
+        float(worst.get('abs_arcsec') or 0.0),
+        int(worst.get('n_inner') or worst.get('peak_count') or 0),
+    )
+
+
+def _applied_xcorr_shift_arcsec(cand: Mapping[str, Any]) -> tuple[float, float]:
+    """Sky shift (arcsec) that applying *cand* writes onto pipeline CRVAL.
+
+    The candidate stores img-ref. Recovery applies the opposite sign, which
+    is the raw -> jhat translation ``_jhat_minus_raw_sky_shift`` measures.
+    """
+    return (
+        -float(cand.get('dra_arcsec') or 0.0),
+        -float(cand.get('ddec_arcsec') or 0.0),
+    )
+
+
+def _sky_shift_disagrees(
+    dra_a: float,
+    ddec_a: float,
+    dra_b: float,
+    ddec_b: float,
+    tol_arcsec: float,
+) -> bool:
+    delta = (
+        (float(dra_a) - float(dra_b)) ** 2
+        + (float(ddec_a) - float(ddec_b)) ** 2
+    ) ** 0.5
+    return delta > float(tol_arcsec)
+
+
+def _healthy_sibling_rejects_shift(
+    cand: Mapping[str, Any],
+    healthy: Sequence[Path],
+    anchor: Path,
+    *,
+    tol_arcsec: float = FRAME_VISIT_SHIFT_AGREE_ARCSEC,
+) -> bool:
+    """True when a same-visit aligned frame was not moved by this shift.
+
+    HST dithers inside a visit are sub-arcsecond. A 47" cross-correlation
+    that leaves a healthy sibling at its ~2" JHAT shift is a false lock.
+    """
+    if not healthy:
+        return False
+    visit = _hst_visit_key(anchor)
+    applied = _applied_xcorr_shift_arcsec(cand)
+    for donor in healthy:
+        if _hst_visit_key(donor) != visit:
+            continue
+        raw = _raw_sibling_for_jhat(donor)
+        if raw is None:
+            continue
+        try:
+            dra_deg, ddec_deg = _jhat_minus_raw_sky_shift(donor, raw)
+        except Exception:
+            continue
+        if _sky_shift_disagrees(
+            applied[0],
+            applied[1],
+            float(dra_deg) * 3600.0,
+            float(ddec_deg) * 3600.0,
+            tol_arcsec,
+        ):
+            return True
+    return False
+
+
+def _large_shift_gaia_confirms(
+    cand_abs: float,
+    gaia_pipe_as: float | None,
+    gaia_post: Mapping[str, Any],
+) -> bool:
+    """A tens-of-arcsec image shift must move the Gaia residual with it.
+
+    Nearest-neighbour ``gaia_match`` stays near 1" on both the pipeline WCS
+    and a 48" sidelobe (eso494-026). A real recovery drops a coherent
+    ``gaia_2dhist`` peak by about the shift that was applied.
+    """
+    if not gaia_post.get('ok') or gaia_post.get('abs_arcsec') is None:
+        return False
+    g_as = float(gaia_post['abs_arcsec'])
+    if float(cand_abs) <= 5.0:
+        cap = (
+            max(float(gaia_pipe_as) + 1.0, 2.0)
+            if gaia_pipe_as is not None
+            else 2.0
+        )
+        return g_as <= cap
+    if g_as > 2.0:
+        return False
+    if '2dhist' not in str(gaia_post.get('method') or '').lower():
+        return False
+    if gaia_pipe_as is None:
+        return True
+    return (float(gaia_pipe_as) - g_as) >= 0.5 * float(cand_abs)
+
+
+def frames_off_visit_sibling(
+    results: Sequence[Mapping[str, Any]],
+    *,
+    tol_arcsec: float = FRAME_VISIT_SHIFT_AGREE_ARCSEC,
+) -> tuple[list[Path], list[Path]]:
+    """Frames whose CRVAL jump disagrees with a same-visit JHAT solution.
+
+    Catalog scatter under 500 mas cleared u6eai103m after the 47" move, so
+    the catastrophic gate never handed it to sibling salvage. Compare the
+    raw -> jhat shift directly.
+    """
+    donors: list[Path] = []
+    others: list[Path] = []
+    for row in results:
+        if row.get('status') != 'ok':
+            continue
+        path = Path(str(row.get('outpath') or '')).expanduser()
+        if not path.is_file() or _jhat_is_uv_sparse(path):
+            continue
+        path = path.resolve()
+        quality = row.get('quality') if isinstance(row.get('quality'), Mapping) else {}
+        mode = str(
+            row.get('align_mode')
+            or (quality or {}).get('align_mode')
+            or ''
+        )
+        if mode == 'JHAT':
+            donors.append(path)
+        else:
+            others.append(path)
+    outliers: list[Path] = []
+    for path in others:
+        visit = _hst_visit_key(path)
+        raw = _raw_sibling_for_jhat(path)
+        if raw is None:
+            continue
+        try:
+            dra_deg, ddec_deg = _jhat_minus_raw_sky_shift(path, raw)
+        except Exception:
+            continue
+        for donor in donors:
+            if _hst_visit_key(donor) != visit:
+                continue
+            donor_raw = _raw_sibling_for_jhat(donor)
+            if donor_raw is None:
+                continue
+            try:
+                s_dra, s_ddec = _jhat_minus_raw_sky_shift(donor, donor_raw)
+            except Exception:
+                continue
+            if _sky_shift_disagrees(
+                float(dra_deg) * 3600.0,
+                float(ddec_deg) * 3600.0,
+                float(s_dra) * 3600.0,
+                float(s_ddec) * 3600.0,
+                tol_arcsec,
+            ):
+                outliers.append(path)
+                break
+    return outliers, donors
+
+
 def recover_catastrophic_hst_jhat(
     frames: Sequence[str | Path],
     *,
@@ -9832,6 +10035,7 @@ def recover_catastrophic_hst_jhat(
     refcat: str | Path | None = None,
     max_offset_arcsec: float = FRAME_CATASTROPHIC_RECOVER_MAX_ARCSEC,
     min_peak: int = FRAME_ABS_RETIE_MIN_PEAK,
+    healthy: Sequence[str | Path] | None = None,
 ) -> dict[str, Any]:
     """
     Recover a visit whose JHAT solution is a sparse false lock far from Gaia.
@@ -9870,6 +10074,11 @@ def recover_catastrophic_hst_jhat(
     off: dict[str, Any] = {'ok': False}
     already_applied = False
     xcorr_cands: list[dict[str, Any]] = []
+    healthy_paths = [
+        Path(p).expanduser().resolve()
+        for p in (healthy or [])
+        if Path(p).is_file()
+    ]
     if abs_path is not None and abs_path.is_file():
         # Pipeline-WCS Gaia residual: used to reject UV-galaxy-on-optical-star
         # false locks (sn2020mmz F275W locked onto the SW ACS star -- image
@@ -9920,12 +10129,17 @@ def recover_catastrophic_hst_jhat(
                 ]
                 if not xcorr_cands and xc.get('ok'):
                     xcorr_cands = [xc]
-            # Prefer larger image shifts first: UV/optical catastrophic
-            # offsets are tens of arcsec; tiny candidates are chance locks.
+            # Large offsets are real for some visits, but a one-chip
+            # sidelobe is larger than the true shift. Try strong peaks
+            # first and require the other chips, Gaia, and any healthy
+            # sibling to land on the same translation.
             xcorr_cands = sorted(
                 xcorr_cands,
-                key=lambda c: (-float(c.get('abs_arcsec') or 0.0),
-                               -int(c.get('n_inner') or c.get('peak_count') or 0)),
+                key=lambda c: (
+                    -float(c.get('corr') or 0.0),
+                    -int(c.get('n_inner') or c.get('peak_count') or 0),
+                    -float(c.get('abs_arcsec') or 0.0),
+                ),
             )
             # Match smooth_peak leftover tol (1"); 0.25" was rejecting real
             # ~50" UV recoveries whose post-shift xcorr sat at a few tenths.
@@ -9933,23 +10147,30 @@ def recover_catastrophic_hst_jhat(
             best_left: dict[str, Any] | None = None
             best_left_as = 1e9
 
-            def _gaia_ok_after_image() -> tuple[bool, float]:
-                g = measure_hst_sky_offset_vs_gaia(
+            def _confirm_xcorr_lock(
+                cand: Mapping[str, Any],
+            ) -> tuple[bool, float, str]:
+                gaia_post = measure_hst_sky_offset_vs_gaia(
                     anchor,
                     max_offset_arcsec=float(max_offset_arcsec),
                     min_matches=max(int(min_peak), 8),
                 )
                 g_as = (
-                    float(g['abs_arcsec'])
-                    if g.get('ok') and g.get('abs_arcsec') is not None
+                    float(gaia_post['abs_arcsec'])
+                    if gaia_post.get('ok') and gaia_post.get('abs_arcsec') is not None
                     else 1e9
                 )
-                cap = (
-                    max(float(gaia_pipe_as) + 1.0, 2.0)
-                    if gaia_pipe_as is not None
-                    else 2.0
-                )
-                return g_as <= cap, g_as
+                if not _large_shift_gaia_confirms(
+                    float(cand.get('abs_arcsec') or 0.0),
+                    gaia_pipe_as,
+                    gaia_post,
+                ):
+                    return False, g_as, 'gaia'
+                if _healthy_sibling_rejects_shift(
+                    cand, healthy_paths, anchor
+                ):
+                    return False, g_as, 'sibling'
+                return True, g_as, 'ok'
 
             for cand in xcorr_cands:
                 restore_pipeline_relative_wcs_with_common_shift(
@@ -9960,17 +10181,14 @@ def recover_catastrophic_hst_jhat(
                     dra_deg=-float(cand['dra_deg']),
                     ddec_deg=-float(cand['ddec_deg']),
                 )
+                # Do not pin sci_ext: the chip that produced the peak is
+                # at ~0 after the trial even when the other chips are not.
                 left = measure_hst_sky_offset_image_xcorr(
                     anchor,
                     abs_path,
                     max_offset_arcsec=float(max_offset_arcsec),
-                    sci_ext=cand.get('sci_ext'),
                 )
-                leftover = 1e9
-                n_inner_left = 0
-                if left.get('ok') and left.get('abs_arcsec') is not None:
-                    leftover = float(left['abs_arcsec'])
-                    n_inner_left = int(left.get('n_inner') or 0)
+                leftover, n_inner_left = _xcorr_chip_residual(left)
                 if leftover < best_left_as:
                     best_left_as = leftover
                     best_left = {
@@ -9982,13 +10200,16 @@ def recover_catastrophic_hst_jhat(
                 if leftover <= xcorr_left_tol and n_inner_left >= int(
                     FRAME_IMAGE_XCORR_MIN_INNER
                 ):
-                    gaia_ok, gaia_as = _gaia_ok_after_image()
-                    if not gaia_ok:
+                    locked, gaia_as, why = _confirm_xcorr_lock(cand)
+                    if not locked:
                         log.info(
-                            'Catastrophic image_xcorr rejected (leftover='
-                            '%.3f" but Gaia %.3f"); trying next candidate',
+                            'Catastrophic image_xcorr rejected (|Delta|=%.3f" '
+                            'leftover=%.3f" Gaia %.3f" reason=%s); '
+                            'trying next candidate',
+                            float(cand.get('abs_arcsec') or 0.0),
                             leftover,
                             gaia_as,
+                            why,
                         )
                         continue
                     off = cand
@@ -10024,8 +10245,19 @@ def recover_catastrophic_hst_jhat(
                     dra_deg=-float(cand['dra_deg']),
                     ddec_deg=-float(cand['ddec_deg']),
                 )
-                gaia_ok, gaia_as = _gaia_ok_after_image()
-                if gaia_ok:
+                gaia_ok, gaia_as, why = _confirm_xcorr_lock(cand)
+                if not gaia_ok:
+                    log.info(
+                        'Catastrophic soft image_xcorr rejected '
+                        '(|Delta|=%.3f" reason=%s Gaia %.3f")',
+                        float(cand.get('abs_arcsec') or 0.0),
+                        why,
+                        gaia_as,
+                    )
+                    restore_pipeline_relative_wcs_with_common_shift(
+                        live, dra_deg=0.0, ddec_deg=0.0
+                    )
+                elif gaia_ok:
                     off = cand
                     already_applied = True
                     report['method'] = 'image_xcorr'
@@ -10043,14 +10275,6 @@ def recover_catastrophic_hst_jhat(
                         float(best_left['leftover']),
                         float(cand.get('abs_arcsec') or 0.0),
                         gaia_as,
-                    )
-                else:
-                    log.info(
-                        'Catastrophic soft image_xcorr rejected (Gaia %.3f")',
-                        gaia_as,
-                    )
-                    restore_pipeline_relative_wcs_with_common_shift(
-                        live, dra_deg=0.0, ddec_deg=0.0
                     )
             if not off.get('ok') and xcorr_cands:
                 log.info(
@@ -10553,9 +10777,16 @@ def finalize_hst_jhat_dir_quality(
             len(cat_by_visit),
             sum(len(v) for v in cat_by_visit.values()),
         )
+        cat_resolved = {
+            p.resolve() for group in cat_by_visit.values() for p in group
+        }
+        healthy_now = [p for p in ok_paths if p.resolve() not in cat_resolved]
         for visit, paths in cat_by_visit.items():
             recov = recover_catastrophic_hst_jhat(
-                paths, abs_ref=hub, refcat=ref_phot
+                paths,
+                abs_ref=hub,
+                refcat=ref_phot,
+                healthy=healthy_now,
             )
             log.info(
                 'Catastrophic recovery visit=%s applied=%s method=%s '
@@ -10745,6 +10976,54 @@ def finalize_hst_jhat_dir_quality(
             for r in frame_rows
         )
 
+    # A frame can clear the 500 mas catalog gate and still sit tens of
+    # arcsec from a same-visit JHAT solution (eso494-026 u6eai103m).
+    outliers, shift_donors = frames_off_visit_sibling(results)
+    if outliers and shift_donors:
+        pulled = recover_catastrophic_hst_via_visit_siblings(
+            outliers, shift_donors
+        )
+        log.info(
+            'Visit-shift check: rewrote %d frame(s) that disagreed with '
+            'a same-visit JHAT solution by more than %.1f"',
+            int(pulled.get('n_recovered') or 0),
+            float(FRAME_VISIT_SHIFT_AGREE_ARCSEC),
+        )
+        pulled_names = {
+            Path(x['path']).name for x in (pulled.get('recovered') or [])
+        }
+        for r in results:
+            p = Path(r.get('outpath') or '').expanduser()
+            if not p.is_file() or p.name not in pulled_names:
+                continue
+            p = p.resolve()
+            stamped = stamp_hst_jhat_quality(
+                p,
+                refcat=ref_phot,
+                abs_ref=hub,
+                align_mode='HST_REL',
+                internal_max_arcsec=internal_by_path.get(p),
+            )
+            stamped['catastrophic'] = False
+            stamped['ok'] = True
+            stamped['abs_method'] = 'visit_sibling'
+            r['quality'] = stamped
+            r['recover'] = pulled
+            r['align_mode'] = 'HST_REL'
+            r['status'] = 'ok'
+            row = row_by_name.get(p.name)
+            if row is not None:
+                row['n_calibrators'] = stamped.get('n_calibrators')
+                row['dispersion_mas'] = stamped.get('dispersion_mas')
+                row['align_mode'] = 'HST_REL'
+                row['status'] = 'ok'
+        peer_n = median_healthy_n_calibrators(
+            r.get('n_calibrators')
+            if isinstance(r.get('n_calibrators'), int)
+            else None
+            for r in frame_rows
+        )
+
     for r in results:
         if r.get('status') != 'ok':
             continue
@@ -10775,6 +11054,36 @@ def finalize_hst_jhat_dir_quality(
         row = row_by_name.get(outpath.name)
         if row is not None:
             row['status'] = 'failed'
+
+    # Recovery can split a pair that agreed before the shift. Recompute
+    # so the summary is the post-recovery separation, not the pre-shift one.
+    fresh_groups: dict[tuple[str, str], list[Path]] = defaultdict(list)
+    for r in results:
+        if r.get('status') != 'ok':
+            continue
+        p = Path(r.get('outpath') or '').expanduser()
+        if not p.is_file():
+            continue
+        p = p.resolve()
+        try:
+            inst = get_instrument(p).split('_')[0].lower()
+            filt = str(get_filter(p)).lower()
+        except Exception:
+            inst, filt = 'hst', 'unknown'
+        fresh_groups[(inst, filt)].append(p)
+    for paths in fresh_groups.values():
+        if len(paths) < 2:
+            max_as = 0.0
+        else:
+            try:
+                fresh = validate_hst_group_internal_alignment(paths)
+                max_as = float(fresh.get('max_abs_arcsec') or 0.0)
+            except Exception:
+                continue
+        for p in paths:
+            row = row_by_name.get(p.name)
+            if row is not None:
+                row['internal_max_delta_mas'] = max_as * 1000.0
 
     abs_vals = [
         float(r['dispersion_mas'])

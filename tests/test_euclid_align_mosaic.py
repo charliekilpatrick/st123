@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 from astropy.io import fits
 
@@ -97,6 +99,75 @@ def test_run_alignment_and_mosaic_dry_run(tmp_path):
     assert run_euclid_alignment(tmp_path, ra=RA, dec=DEC, dry_run=True) == 0
     assert not (tmp_path / 'reduction' / 'jhat_euclid').exists()
     assert run_euclid_mosaic(tmp_path, ra=RA, dec=DEC, dry_run=True) == 0
+
+
+def test_chunk_euclid_frames_respects_nmax():
+    from st123.stages.mosaic.euclid_coadd import chunk_euclid_frames
+
+    paths = [Path(f'f{i}.fits') for i in range(5)]
+    chunks = chunk_euclid_frames(paths, nmax=2)
+    assert [len(c) for c in chunks] == [2, 2, 1]
+    assert chunk_euclid_frames(paths, nmax=20) == [paths]
+
+
+def test_run_euclid_mosaic_splits_into_ref_n(tmp_path, monkeypatch):
+    from st123.stages.mosaic import euclid_coadd as ec
+
+    jhat = tmp_path / 'reduction' / 'jhat_euclid'
+    jhat.mkdir(parents=True)
+    frames = []
+    for i in range(5):
+        p = jhat / f'EUC_VIS_SWL-DET-{i:04d}.fits'
+        _write_mef(p, filt='VIS', inst='VIS')
+        frames.append(p)
+
+    written: list[tuple[int, list[str]]] = []
+
+    def fake_coadd(filt, paths, stamp, out_path, *, ncores):
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        fits.PrimaryHDU(np.ones((8, 8), dtype=np.float32)).writeto(
+            out_path, overwrite=True
+        )
+        written.append((int(out_path.parent.name.split('_')[1]), [p.name for p in paths]))
+        return {
+            'frames': [
+                {
+                    'path': str(p.resolve()),
+                    'name': p.name,
+                    'filter': 'vis',
+                    'instrument': 'vis',
+                    'n_sci_ext': 1,
+                }
+                for p in paths
+            ],
+            'n_ext': len(paths),
+            'wht': str(out_path.with_name('wht_' + out_path.name)),
+        }
+
+    monkeypatch.setattr(ec, '_coadd_filter', fake_coadd)
+    monkeypatch.setattr(ec, '_run_euclidprocmosaic', lambda *_a, **_k: None)
+    assert (
+        run_euclid_mosaic(tmp_path, ra=RA, dec=DEC, nmax=2, ncores=1) == 0
+    )
+    ref_root = tmp_path / 'reduction' / 'reference' / 'group_0'
+    assert sorted(p.name for p in ref_root.iterdir()) == [
+        'ref_0',
+        'ref_1',
+        'ref_2',
+    ]
+    assert [n for n, _ in written] == [0, 1, 2]
+    assert [names for _, names in written] == [
+        [frames[0].name, frames[1].name],
+        [frames[2].name, frames[3].name],
+        [frames[4].name],
+    ]
+    from st123.stages.mosaic.box_ledger import read_box_ledger
+
+    ledger = read_box_ledger(ref_root / 'ref_0')
+    assert ledger is not None
+    assert ledger['nmax'] == 2
+    assert ledger['n_refs'] == 3
+    assert len(ledger['dolphot']['frames']) == 2
 
 
 def test_run_alignment_no_frames(tmp_path):

@@ -48,6 +48,15 @@ class RomanWFIDataModel(RomanDataModel):
     }
     SPECTROSCOPIC_ELEMENTS: tuple[str, ...] = ('G150', 'P127', 'GRISM', 'PRISM')
     PIXEL_SCALE_ARCSEC: float = 0.11
+    # dolphotRoman.pdf FitSky=2: RAper=2, RChi=1.5, RSky2=3 10.
+    DOLPHOT_IMAGE_PARAMS: dict[str, str] = {
+        'raper': '2',
+        'rchi': '1.5',
+        'rsky': '15 35',
+        'rsky2': '3 10',
+        'rpsf': '15',
+        'apsky': '20 35',
+    }
     DETECTOR_COUNT: int = 18
     DETECTOR_SHAPE: tuple[int, int] = (4096, 4096)
     FIELD_OF_VIEW_DEG2: float = 0.281

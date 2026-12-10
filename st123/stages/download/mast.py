@@ -124,6 +124,11 @@ def _is_transient_mast_error(exc: BaseException) -> bool:
         '502',
         '504',
         '429',
+        # MAST /api/v0/invoke returns HTTP 404 for short portal blips.
+        # A missing product list is an empty table, not this 404. On
+        # sn2017eaw the portal 404'd 68 valid obsids in ~15s (sibling
+        # obsid 25053773 had just returned 156 products).
+        '404 client error',
         'remote end closed',
         'broken pipe',
     )

@@ -52,6 +52,10 @@ FRAME_CATASTROPHIC_RECOVER_MAX_ARCSEC = 90.0
 # wrong WCS, not a 50 mas catalog residual (F555W vs F814W nucleus color
 # is ~0.16"; F606W vs F555W was 25").
 FRAME_L3_IMAGE_OFFSET_TOL_ARCSEC = 1.0
+# Same-visit HST dithers are well under 1". A CRVAL jump larger than this
+# relative to an already-aligned sibling is not a pointing difference
+# (eso494-026 WFPC2/F606W u6eai103m was moved 47" by one-chip xcorr).
+FRAME_VISIT_SHIFT_AGREE_ARCSEC = 2.0
 # L3 coadds of the same box that share <= this many sources are treated as
 # a failed WCS, not "unmeasurable".
 FRAME_L3_NO_MATCH_MAX = 1

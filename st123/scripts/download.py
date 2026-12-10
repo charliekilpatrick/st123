@@ -26,7 +26,7 @@ from st123.utils.settings import DOWNLOAD_DIR_NAME
 
 logger = logging.getLogger(__name__)
 
-_VALID_TELESCOPES = frozenset({'hst', 'jwst', 'euclid'})
+_VALID_TELESCOPES = frozenset({'hst', 'jwst', 'euclid', 'roman'})
 _JWST_INSTRUMENT_NAMES = frozenset(
     {'nircam', 'miri', 'niriss', 'nirspec', 'fgs'}
 )
@@ -34,6 +34,7 @@ _HST_INSTRUMENT_NAMES = frozenset(
     {'acs', 'wfc3', 'wfpc2', 'wfc', 'nicmos', 'stis', 'cos', 'foc', 'hsp'}
 )
 _EUCLID_INSTRUMENT_NAMES = frozenset({'vis', 'nisp', 'euclid'})
+_ROMAN_INSTRUMENT_NAMES = frozenset({'wfi', 'roman', 'rst'})
 
 
 def parse_telescopes(raw: Sequence[str] | str | None) -> list[str]:
@@ -57,7 +58,7 @@ def parse_telescopes(raw: Sequence[str] | str | None) -> list[str]:
             if name not in _VALID_TELESCOPES:
                 raise ValueError(
                     f'Unsupported telescope {part!r}; '
-                    'choose from hst, jwst, euclid'
+                    'choose from hst, jwst, euclid, roman'
                 )
             if name not in out:
                 out.append(name)
@@ -81,12 +82,14 @@ def infer_telescopes_from_instruments(
             out.append('hst')
         elif key in _EUCLID_INSTRUMENT_NAMES and 'euclid' not in out:
             out.append('euclid')
+        elif key in _ROMAN_INSTRUMENT_NAMES and 'roman' not in out:
+            out.append('roman')
     if not out:
         raise ValueError(
             'Cannot infer --telescope from instruments '
             f'{list(instruments)}; use known HST (ACS, WFC3, ...), '
-            'JWST (NIRCAM, MIRI, ...), or Euclid (VIS, NISP) names, '
-            'or pass --telescope explicitly'
+            'JWST (NIRCAM, MIRI, ...), Euclid (VIS, NISP), or Roman (WFI) '
+            'names, or pass --telescope explicitly'
         )
     return out
 
@@ -121,12 +124,13 @@ def partition_instruments_by_telescope(
     """
     tels = [str(t).lower() for t in telescopes]
     if instruments is None:
-        from st123.datamodels import EuclidDataModel
+        from st123.datamodels import EuclidDataModel, RomanDataModel
 
         mapping = {
             'hst': list(HSTDataModel.INSTRUMENTS),
             'jwst': list(JWSTDataModel.INSTRUMENTS),
             'euclid': list(EuclidDataModel.INSTRUMENTS),
+            'roman': list(RomanDataModel.INSTRUMENTS),
         }
         return {tel: list(mapping.get(tel, [])) for tel in tels}
 
@@ -148,6 +152,9 @@ def partition_instruments_by_telescope(
                         by_tel['euclid'].append(name)
             else:
                 by_tel['euclid'].append(str(inst).upper())
+        elif key in _ROMAN_INSTRUMENT_NAMES and 'roman' in by_tel:
+            if 'WFI' not in by_tel['roman']:
+                by_tel['roman'].append('WFI')
         else:
             unknown.append(str(inst))
 
@@ -164,7 +171,7 @@ def partition_instruments_by_telescope(
                 'Cannot assign instrument(s) '
                 f'{unknown} with multiple --telescope values; '
                 'use known HST (ACS, WFC3, WFPC2, ...), JWST '
-                '(NIRCAM, MIRI, ...), or Euclid (VIS, NISP) names'
+                '(NIRCAM, MIRI, ...), Euclid (VIS, NISP), or Roman (WFI) names'
             )
     return by_tel
 
@@ -172,14 +179,14 @@ def partition_instruments_by_telescope(
 def create_parser():
     parser = build_parser(
         description=(
-            'Download imaging from MAST (HST/JWST) or the ESA Euclid archive. '
+            'Download imaging from MAST (HST/JWST/Roman) or the ESA Euclid archive. '
             'Pass --token (or set MAST_API_TOKEN) for proprietary MAST data. '
             'Canonical layout is '
             '<base-dir>/download/<telescope>/<instrument>/<filter>/<obsid>/'
             '<filename> (e.g. .../download/HST/ACS/F814W/<obsid>/'
             'jey335ehq_flc.fits or .../download/Euclid/NISP/NIR_Y/<obsid>/...). '
             'After a successful download, symlinks products into '
-            '<base-dir>/reduction/raw (or reduction/raw_euclid for Euclid). '
+            '<base-dir>/reduction/raw (raw_euclid / raw_roman for those missions). '
             'The object name is the basename of --base-dir.'
         ),
     )
@@ -206,10 +213,10 @@ def create_parser():
         default=None,
         metavar='TEL',
         help=(
-            'Optional mission filter: hst, jwst, and/or euclid. Omit when '
+            'Optional mission filter: hst, jwst, euclid, and/or roman. Omit when '
             '--instruments already imply the mission(s) '
             '(hst / ACS/WFC3/WFPC2 -> HST; jwst / NIRCAM/MIRI -> JWST; '
-            'euclid / VIS/NISP -> Euclid). '
+            'euclid / VIS/NISP -> Euclid; roman / WFI -> Roman). '
             'With neither --telescope nor --instruments, defaults to jwst.'
         ),
     )
@@ -273,6 +280,7 @@ def _download_one_telescope(
     query_mast_hst,
     query_mast_jwst,
     query_esa_euclid,
+    query_mast_roman,
     u,
 ):
     """
@@ -291,6 +299,17 @@ def _download_one_telescope(
         coord.to_string('decimal'),
         radius,
     )
+    if telescope == 'roman':
+        return query_mast_roman(
+            coord,
+            outdir=outdir,
+            radius=radius,
+            token=args.token,
+            instruments=list(instruments),
+            layout=args.layout,
+            dry_run=args.dry_run,
+            allowed_filters=allowed_filters,
+        )
     if telescope == 'euclid':
         return query_esa_euclid(
             coord,
@@ -340,6 +359,7 @@ def main(argv=None) -> int:
             resolve_outdir,
         )
         from st123.stages.download.euclid import query_esa_euclid
+        from st123.stages.download.roman import query_mast_roman
         from st123.stages.download.mast import (
             configure_mast_timeout,
             normalize_filter_name,
@@ -409,6 +429,7 @@ def main(argv=None) -> int:
                     query_mast_hst=query_mast_hst,
                     query_mast_jwst=query_mast_jwst,
                     query_esa_euclid=query_esa_euclid,
+                    query_mast_roman=query_mast_roman,
                     u=u,
                 )
                 counts[telescope] = result
@@ -468,9 +489,10 @@ def main(argv=None) -> int:
                     continue
                 if _count_n(counts.get(telescope, 0)) == 0:
                     continue
-                raw_name = (
-                    'raw_euclid' if telescope == 'euclid' else 'raw'
-                )
+                raw_name = {
+                    'euclid': 'raw_euclid',
+                    'roman': 'raw_roman',
+                }.get(telescope, 'raw')
                 for link_inst in tel_instruments:
                     logger.info(
                         'Linking downloaded FITS into reduction/%s '

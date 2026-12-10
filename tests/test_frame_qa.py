@@ -1259,6 +1259,315 @@ def test_recover_catastrophic_skips_smooth_for_narrowband(tmp_path: Path):
     assert report['applied'] is True
 
 
+def _gaia_shift(abs_as: float, method: str = 'gaia_2dhist') -> dict:
+    return {
+        'ok': True,
+        'method': method,
+        'abs_arcsec': abs_as,
+        'dra_arcsec': abs_as,
+        'ddec_arcsec': 0.0,
+        'dra_deg': abs_as / 3600.0,
+        'ddec_deg': 0.0,
+        'n_match': 40,
+        'peak_count': 40,
+        'peak_mode': 'outer',
+    }
+
+
+def _xcorr_cand(abs_as: float, *, n_inner: int = 4000, sci_ext: int = 2) -> dict:
+    return {
+        'ok': True,
+        'method': 'image_xcorr',
+        'abs_arcsec': abs_as,
+        'dra_arcsec': -abs_as,
+        'ddec_arcsec': 0.0,
+        'dra_deg': -abs_as / 3600.0,
+        'ddec_deg': 0.0,
+        'n_inner': n_inner,
+        'peak_count': n_inner,
+        'corr': float(n_inner),
+        'sci_ext': sci_ext,
+        'dx': -1000,
+        'dy': 0,
+    }
+
+
+def test_xcorr_chip_residual_uses_the_worst_chip():
+    """The smallest chip shift is not confirmation.
+
+    The 48 arcsec peak on one WFPC2 chip left the other chips tens of
+    arcsec off.
+    """
+    from st123.stages.alignment.hst_jhat import _xcorr_chip_residual
+
+    leftover, n_inner = _xcorr_chip_residual({
+        'ok': True,
+        'abs_arcsec': 0.0,
+        'n_inner': 4000,
+        'candidates': [
+            {'ok': True, 'abs_arcsec': 0.05, 'n_inner': 4000},
+            {'ok': True, 'abs_arcsec': 46.8, 'n_inner': 4000},
+        ],
+    })
+    assert leftover == pytest.approx(46.8)
+    assert n_inner == 4000
+
+
+def test_recover_rejects_one_chip_sidelobe_for_common_shift(tmp_path: Path):
+    """A 48\" one-chip peak is not applied when another chip still wants ~40\"."""
+    from st123.stages.alignment.hst_jhat import recover_catastrophic_hst_jhat
+
+    jhat = _tiny_jhat(tmp_path / 'u6eai103m_jhat.fits')
+    hub = _tiny_jhat(tmp_path / 'coadd_wfpc2_f814w_drz.fits')
+    calls = {'xc': 0, 'gaia': 0}
+
+    def _xc(*_a, **_k):
+        calls['xc'] += 1
+        if calls['xc'] == 1:
+            big = _xcorr_cand(48.0, sci_ext=2)
+            small = _xcorr_cand(2.0, sci_ext=3)
+            return {'ok': True, 'candidates': [big, small], **small}
+        if calls['xc'] == 2:
+            return {
+                'ok': True,
+                'abs_arcsec': 0.1,
+                'n_inner': 4000,
+                'candidates': [
+                    {'ok': True, 'abs_arcsec': 0.1, 'n_inner': 4000},
+                    {'ok': True, 'abs_arcsec': 40.0, 'n_inner': 4000},
+                ],
+            }
+        return {
+            'ok': True,
+            'abs_arcsec': 0.2,
+            'n_inner': 4000,
+            'candidates': [
+                {'ok': True, 'abs_arcsec': 0.2, 'n_inner': 4000},
+                {'ok': True, 'abs_arcsec': 0.3, 'n_inner': 4000},
+            ],
+        }
+
+    def _gaia(*_a, **_k):
+        calls['gaia'] += 1
+        if calls['gaia'] == 1:
+            return _gaia_shift(2.0)
+        return _gaia_shift(0.3)
+
+    with (
+        patch(
+            'st123.stages.alignment.hst_jhat._frame_exptime', return_value=160.0
+        ),
+        patch(
+            'st123.stages.alignment.hst_jhat.restore_pipeline_relative_wcs_with_common_shift',
+            return_value=[{'applied': True}],
+        ),
+        patch(
+            'st123.stages.alignment.hst_jhat.measure_hst_sky_offset_image_xcorr',
+            side_effect=_xc,
+        ),
+        patch(
+            'st123.stages.alignment.hst_jhat.measure_hst_sky_offset_vs_gaia',
+            side_effect=_gaia,
+        ),
+        patch(
+            'st123.stages.alignment.hst_jhat.measure_hst_sky_offset_2dhist',
+            return_value={'ok': False},
+        ),
+        patch(
+            'st123.stages.alignment.hst_jhat.refine_hst_narrowband_to_refcat',
+            return_value={'ok': True},
+        ),
+        patch('st123.utils.helpers.get_filter', return_value='F606W'),
+    ):
+        report = recover_catastrophic_hst_jhat(
+            [jhat], abs_ref=hub, refcat=None
+        )
+    assert report['applied'] is True
+    assert report['method'] == 'image_xcorr'
+    assert report['abs_arcsec'] == pytest.approx(2.0)
+
+
+def test_recover_rejects_48_arcsec_without_gaia_or_sibling(tmp_path: Path):
+    """NN Gaia at 0.95\" plus a healthy ~2\" sibling must not keep a 48\" xcorr."""
+    from st123.stages.alignment.hst_jhat import recover_catastrophic_hst_jhat
+
+    jhat = _tiny_jhat(tmp_path / 'u6eai103m_jhat.fits')
+    sibling = _tiny_jhat(tmp_path / 'u6eai105m_jhat.fits')
+    hub = _tiny_jhat(tmp_path / 'coadd_wfpc2_f814w_drz.fits')
+    for path, root in ((jhat, 'u6eai103m'), (sibling, 'u6eai105m')):
+        with fits.open(path, mode='update') as hdul:
+            hdul[0].header['ROOTNAME'] = root
+            hdul.flush()
+    calls = {'xc': 0, 'gaia': 0}
+    cand = _xcorr_cand(48.0)
+
+    def _xc(*_a, **_k):
+        calls['xc'] += 1
+        if calls['xc'] == 1:
+            return {'ok': True, 'candidates': [dict(cand)], **cand}
+        return {
+            'ok': True,
+            'abs_arcsec': 0.0,
+            'n_inner': 5000,
+            'candidates': [{'ok': True, 'abs_arcsec': 0.0, 'n_inner': 5000}],
+        }
+
+    def _gaia(*_a, **_k):
+        calls['gaia'] += 1
+        if calls['gaia'] == 1:
+            return _gaia_shift(2.0)
+        if calls['gaia'] < 4:
+            return _gaia_shift(0.95, method='gaia_match')
+        return _gaia_shift(1.9)
+
+    with (
+        patch(
+            'st123.stages.alignment.hst_jhat._frame_exptime', return_value=160.0
+        ),
+        patch(
+            'st123.stages.alignment.hst_jhat.restore_pipeline_relative_wcs_with_common_shift',
+            return_value=[{'applied': True}],
+        ),
+        patch(
+            'st123.stages.alignment.hst_jhat.measure_hst_sky_offset_image_xcorr',
+            side_effect=_xc,
+        ),
+        patch(
+            'st123.stages.alignment.hst_jhat.measure_hst_sky_offset_vs_gaia',
+            side_effect=_gaia,
+        ),
+        patch(
+            'st123.stages.alignment.hst_jhat.measure_hst_sky_offset_2dhist',
+            return_value={'ok': False},
+        ),
+        patch(
+            'st123.stages.alignment.hst_jhat.refine_hst_narrowband_to_refcat',
+            return_value={'ok': True},
+        ),
+        patch(
+            'st123.stages.alignment.hst_jhat._raw_sibling_for_jhat',
+            return_value=sibling,
+        ),
+        patch(
+            'st123.stages.alignment.hst_jhat._jhat_minus_raw_sky_shift',
+            return_value=(2.0 / 3600.0, 0.0),
+        ),
+        patch('st123.utils.helpers.get_filter', return_value='F606W'),
+    ):
+        report = recover_catastrophic_hst_jhat(
+            [jhat], abs_ref=hub, refcat=None, healthy=[sibling]
+        )
+    assert report['method'] != 'image_xcorr'
+    assert report['applied'] is True
+    assert report['abs_arcsec'] == pytest.approx(1.9)
+
+
+def test_large_xcorr_kept_when_chips_and_gaia_agree(tmp_path: Path):
+    """A real tens-of-arcsec translation still applies when every check agrees."""
+    from st123.stages.alignment.hst_jhat import recover_catastrophic_hst_jhat
+
+    jhat = _tiny_jhat(tmp_path / 'u3iu0701t_jhat.fits')
+    hub = _tiny_jhat(tmp_path / 'coadd_acs_f814w_drc.fits')
+    calls = {'xc': 0, 'gaia': 0}
+    cand = _xcorr_cand(25.0, sci_ext=1)
+
+    def _xc(*_a, **_k):
+        calls['xc'] += 1
+        if calls['xc'] == 1:
+            return {'ok': True, 'candidates': [dict(cand)], **cand}
+        return {
+            'ok': True,
+            'abs_arcsec': 0.2,
+            'n_inner': 8000,
+            'candidates': [
+                {'ok': True, 'abs_arcsec': 0.2, 'n_inner': 8000},
+                {'ok': True, 'abs_arcsec': 0.3, 'n_inner': 8000},
+            ],
+        }
+
+    def _gaia(*_a, **_k):
+        calls['gaia'] += 1
+        if calls['gaia'] == 1:
+            return _gaia_shift(25.0)
+        return _gaia_shift(0.4)
+
+    with (
+        patch(
+            'st123.stages.alignment.hst_jhat._frame_exptime', return_value=500.0
+        ),
+        patch(
+            'st123.stages.alignment.hst_jhat.restore_pipeline_relative_wcs_with_common_shift',
+            return_value=[{'applied': True}],
+        ),
+        patch(
+            'st123.stages.alignment.hst_jhat.measure_hst_sky_offset_image_xcorr',
+            side_effect=_xc,
+        ),
+        patch(
+            'st123.stages.alignment.hst_jhat.measure_hst_sky_offset_vs_gaia',
+            side_effect=_gaia,
+        ),
+        patch(
+            'st123.stages.alignment.hst_jhat.measure_hst_sky_offset_2dhist',
+            return_value={'ok': False},
+        ),
+        patch(
+            'st123.stages.alignment.hst_jhat.refine_hst_narrowband_to_refcat',
+            return_value={'ok': True},
+        ),
+        patch('st123.utils.helpers.get_filter', return_value='F606W'),
+    ):
+        report = recover_catastrophic_hst_jhat(
+            [jhat], abs_ref=hub, refcat=None
+        )
+    assert report['applied'] is True
+    assert report['method'] == 'image_xcorr'
+    assert report['abs_arcsec'] == pytest.approx(25.0)
+
+
+def test_frames_off_visit_sibling_flags_47_arcsec_split(tmp_path: Path):
+    from st123.stages.alignment.hst_jhat import frames_off_visit_sibling
+
+    bad = _tiny_jhat(tmp_path / 'u6eai103m_jhat.fits')
+    good = _tiny_jhat(tmp_path / 'u6eai105m_jhat.fits')
+    for path, root in ((bad, 'u6eai103m'), (good, 'u6eai105m')):
+        with fits.open(path, mode='update') as hdul:
+            hdul[0].header['ROOTNAME'] = root
+            hdul.flush()
+    shifts = {
+        bad.name: (46.8 / 3600.0, 0.0),
+        good.name: (2.0 / 3600.0, 0.0),
+    }
+
+    def _raw(path):
+        return Path(path)
+
+    def _shift(jhat_path, _raw_path):
+        return shifts[Path(jhat_path).name]
+
+    results = [
+        {'status': 'ok', 'outpath': str(bad), 'align_mode': 'VISIT_ABS'},
+        {'status': 'ok', 'outpath': str(good), 'align_mode': 'JHAT'},
+    ]
+    with (
+        patch(
+            'st123.stages.alignment.hst_jhat._raw_sibling_for_jhat',
+            side_effect=_raw,
+        ),
+        patch(
+            'st123.stages.alignment.hst_jhat._jhat_minus_raw_sky_shift',
+            side_effect=_shift,
+        ),
+        patch(
+            'st123.stages.alignment.hst_jhat._jhat_is_uv_sparse',
+            return_value=False,
+        ),
+    ):
+        outliers, donors = frames_off_visit_sibling(results)
+    assert [p.name for p in outliers] == ['u6eai103m_jhat.fits']
+    assert [p.name for p in donors] == ['u6eai105m_jhat.fits']
+
+
 def test_finalize_recovers_catastrophic_before_reject(tmp_path: Path):
     from st123.stages.alignment.hst_jhat import finalize_hst_jhat_dir_quality
 

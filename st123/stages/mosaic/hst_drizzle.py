@@ -1529,6 +1529,20 @@ def _stage_drizzle_input(
         sanitize_science_fits(dst, materialize_headers=True)
     except Exception as exc:
         logger.debug('Sanitize staged drizzle input %s: %s', dst.name, exc)
+    try:
+        from st123.datamodels.undefined_cards import replace_undefined_cards
+
+        blank = replace_undefined_cards(dst)
+        if blank:
+            logger.info(
+                'Zeroed %d undefined FITS card(s) on %s',
+                len(blank),
+                dst.name,
+            )
+    except Exception as exc:
+        logger.warning(
+            'Could not clear undefined FITS cards on %s: %s', dst.name, exc
+        )
 
     # Place a cwd-local hardlink/copy for AstroDrizzle. Persist keeps the
     # distinct *.driz_in.fits name under drizzle_inputs/; scratch must use the
@@ -1558,6 +1572,9 @@ def _link_or_copy(src: Path, dst: Path) -> None:
     """Hardlink *src* to *dst* when possible; otherwise copy."""
     dst = Path(dst)
     src = Path(src)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if not src.is_file():
+        raise FileNotFoundError(f'drizzle input missing before link: {src}')
     if dst.exists() or dst.is_symlink():
         try:
             dst.unlink()
@@ -2823,7 +2840,7 @@ def drizzle_filter_group(
         static = policy['static']
 
     box_outdir = out.parent
-    scratch_dir = box_outdir / f'.drizzle_scratch_{output_stem.name}'
+    scratch_dir = drizzle_scratch_dir(box_outdir, output_stem.name)
     if scratch_dir.exists():
         shutil.rmtree(scratch_dir, ignore_errors=True)
     staged = [
@@ -4283,12 +4300,71 @@ def _unify_or_keep_coadds(
         }
 
 
+def drizzle_scratch_dir(
+    box_outdir: Path,
+    output_stem: str,
+    *,
+    pid: int | None = None,
+) -> Path:
+    """Per-process AstroDrizzle cwd so two mosaics cannot delete each other."""
+    token = os.getpid() if pid is None else int(pid)
+    return Path(box_outdir) / f'.drizzle_scratch_{token}_{output_stem}'
+
+
+def mosaic_run_lock(base_dir: Path):
+    """
+    Exclusive lock for one mosaic tree.
+
+    A second ``mosaic`` on the same reduction used to rmtree the first run's
+    scratch and drizzle inputs (missing ``*_flc.fits`` / ``*_crmask.fits``).
+    """
+    import fcntl
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _locked():
+        root = Path(base_dir)
+        root.mkdir(parents=True, exist_ok=True)
+        lock_path = root / '.mosaic.lock'
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RuntimeError(
+                    f'Another mosaic is already running under {root} '
+                    f'(lock {lock_path}). Wait for it to finish before '
+                    f'starting a second one.'
+                ) from exc
+            os.ftruncate(fd, 0)
+            os.write(fd, f'{os.getpid()}\n'.encode('ascii'))
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(fd)
+
+    return _locked()
+
+
 def _parallel_drizzle_budget(n_jobs: int, num_cores: int) -> tuple[int, int]:
-    """Return ``(n_workers, cores_per_worker)`` for parallel AstroDrizzle jobs."""
+    """Return ``(n_workers, cores_per_worker)`` for parallel AstroDrizzle jobs.
+
+    Filter groups run in parallel, but each AstroDrizzle stays at one core.
+    drizzlepac writes ``*_med.fits`` and ``*_crmask.fits`` in the cwd without
+    overwrite or unique names, so cores_per > 1 races inside one group.
+    """
+    from st123.utils.resources import cap_workers
+
     n_jobs = max(1, int(n_jobs))
     num_cores = max(1, int(num_cores))
-    n_workers = min(n_jobs, num_cores)
-    cores_per = max(1, num_cores // n_workers)
+    n_workers = cap_workers(min(n_jobs, num_cores), n_jobs, bytes_per_worker=4 * 1024 ** 3)
+    if n_workers > 1:
+        cores_per = 1
+    else:
+        cores_per = num_cores
     return n_workers, cores_per
 
 

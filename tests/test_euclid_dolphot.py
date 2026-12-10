@@ -141,14 +141,69 @@ def test_euclid_params_and_wiring(tmp_path):
 def test_dolphot_prep_cli_euclid_dispatch(tmp_path, monkeypatch):
     seen = {}
 
-    def fake_prepare(base_dir, outdir, **kwargs):
-        seen.update(base_dir=base_dir, outdir=Path(outdir), **kwargs)
+    def fake_prepare_boxes(base_dir, **kwargs):
+        seen.update(base_dir=base_dir, **kwargs)
         return 0
 
-    monkeypatch.setattr(dolphot_mod, 'prepare_euclid_frames', fake_prepare)
+    monkeypatch.setattr(ed, 'prepare_euclid_mosaic_boxes', fake_prepare_boxes)
     rc = dolphot_cli.main(
         ['--base-dir', str(tmp_path), '--instruments', 'euclid', '--dry-run']
     )
     assert rc == 0
-    assert seen['outdir'] == tmp_path / 'dolphot' / 'euclid_0_0'
+    assert seen['phot_outdir_root'] == tmp_path / 'dolphot'
+    assert seen['outdir_prefix'] == 'euclid'
     assert seen['dry_run'] is True
+
+
+def test_prepare_euclid_mosaic_boxes_stages_each_ref(tmp_path, monkeypatch):
+    project = tmp_path / 'field'
+    refs = []
+    for box in (0, 1):
+        ref = project / 'reduction' / 'reference' / 'group_0' / f'ref_{box}'
+        ref.mkdir(parents=True)
+        _write_coadd(ref / 'coadd_vis_vis.fits')
+        refs.append(ref)
+
+    calls: list[tuple[Path, Path]] = []
+
+    def fake_prepare(base_dir, outdir, **kwargs):
+        calls.append((Path(kwargs['ref_dir']), Path(outdir)))
+        return 0
+
+    monkeypatch.setattr(ed, 'prepare_euclid_frames', fake_prepare)
+    rc = ed.prepare_euclid_mosaic_boxes(project, dry_run=True)
+    assert rc == 0
+    assert [r for r, _ in calls] == refs
+    assert [o.name for _, o in calls] == ['euclid_0_0', 'euclid_0_1']
+
+
+def test_frames_from_ledger_prefers_box_manifest(tmp_path):
+    project = _project(tmp_path)
+    ref = project / 'reduction' / 'reference' / 'group_0' / 'ref_0'
+    vis = project / 'reduction' / 'jhat_euclid' / 'EUC_VIS_frame1.fits'
+    from st123.stages.mosaic.box_ledger import update_dolphot_manifest
+
+    update_dolphot_manifest(
+        ref,
+        refimage=ref / 'coadd_vis_vis.fits',
+        frames=[vis],
+        group=0,
+        box=0,
+        mission='euclid',
+        merge=False,
+    )
+    # Extra jhat MEF must not be pulled in when the ledger lists only VIS.
+    _write_mef(
+        project / 'reduction' / 'jhat_euclid' / 'EUC_VIS_extra.fits',
+        inst='VIS',
+        filt=None,
+    )
+    from st123.stages.mosaic.box_ledger import read_box_ledger
+    from st123.stages.alignment.euclid_align import build_stamp_wcs
+
+    ledger = read_box_ledger(ref)
+    stamp = build_stamp_wcs(RA, DEC, stamp_arcmin=12, pixel_scale_arcsec=0.101)
+    rows = ed._frames_from_ledger(
+        ledger, project / 'reduction' / 'jhat_euclid', stamp
+    )
+    assert [p.name for p, _k, _f in rows] == ['EUC_VIS_frame1.fits']

@@ -111,6 +111,9 @@ def sync_euclid_alignment_graph(
     stats: Mapping[str, Mapping[str, Any]] | None = None,
     sigma_mas: float = 0.0,
     soft_sigma_mas: float = 1000.0,
+    method: str = 'euclid_gaia',
+    telescope: str = 'euclid',
+    instrument: str | None = None,
 ) -> AlignmentGraph:
     """
     Upsert Euclid aligned MEFs (``jhat_euclid``) into the field AlignmentGraph.
@@ -132,7 +135,10 @@ def sync_euclid_alignment_graph(
         ok = bool(st.get('ok', True))
         filt = st.get('filter')
         name_u = path.name.upper()
-        inst = 'VIS' if ('_VIS' in name_u or str(filt).upper() == 'VIS') else 'NISP'
+        if instrument:
+            inst = instrument
+        else:
+            inst = 'VIS' if ('_VIS' in name_u or str(filt).upper() == 'VIS') else 'NISP'
         nid = node_id_for_path(path, kind='l2')
         graph.ensure_node(
             AlignNode(
@@ -141,7 +147,7 @@ def sync_euclid_alignment_graph(
                 path=str(path.resolve()),
                 instrument=inst,
                 filter=str(filt) if filt else None,
-                meta={'telescope': 'euclid'},
+                meta={'telescope': telescope},
             )
         )
         n_nodes += 1
@@ -151,7 +157,7 @@ def sync_euclid_alignment_graph(
                 edge_id=f'abs:{nid}:{GAIA_NODE_ID}',
                 source=nid,
                 target=GAIA_NODE_ID,
-                method='euclid_gaia',
+                method=method,
                 sigma_mas=float(st.get('sigma_mas', sigma_mas) or sigma_mas)
                 if ok
                 else float(soft_sigma_mas),
