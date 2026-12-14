@@ -1648,7 +1648,9 @@ class InstrumentDataModel:
             photplam = float(use_hdu.header['PHOTPLAM'])
             photflam = float(use_hdu.header['PHOTFLAM'])
         if 'ab' in zptype:
-            return -2.5 * np.log10(photflam) - 5 * np.log10(photplam) - 2.408
+            from st123.utils.helpers import ab_zeropoint_from_photflam
+
+            return ab_zeropoint_from_photflam(photflam, photplam)
         if 'st' in zptype:
             return -2.5 * np.log10(photflam) - 21.1
         return None

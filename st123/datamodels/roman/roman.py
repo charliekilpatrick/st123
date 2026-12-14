@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any
 
@@ -29,9 +30,13 @@ class RomanDataModel(InstrumentDataModel):
     FILTER_HEADER_KEYS: tuple[str, ...] = ('FILTER',)
     SCIENCE_FORMAT: str = 'asdf'
     science_suffixes: tuple[str, ...] = ('_cal.asdf', '_i2d.asdf', '.asdf')
+    # Native-scale reproject coadd (shared L3 template; not HST drizzle).
+    L3_EXTENSION: str = 'i2d'
     # dolphotRoman.pdf Sec. 4 / 6 (June 2025 + July 2026 ASDF notes).
-    # FitSky=2 radii are the crowded-field recommendation; RomanVega=1
-    # writes VEGAMAG (0 would be AB from the ASDF zeropoint).
+    # FitSky=2 radii are the crowded-field recommendation. RomanVega=0 so
+    # DOLPHOT's own combined columns are header AB. Catalog scraping does
+    # not use those columns: it rebuilds AB from measured DN/s and
+    # ZP_AB = -2.5 log10(PHOTMJSR * PIXAREA * 1e6) + 8.90 on each frame.
     DOLPHOT_BASE_PARAMS: dict[str, str] = {
         'UseWCS': '2',
         'Align': '0',
@@ -55,7 +60,7 @@ class RomanDataModel(InstrumentDataModel):
         'FlagMask': '4',
         'CombineChi': '0',
         'InterpPSFlib': '1',
-        'RomanVega': '1',
+        'RomanVega': '0',
     }
     CALCSKY_PARAMS: dict = {
         'rin': 15.0,
@@ -138,3 +143,84 @@ class RomanDataModel(InstrumentDataModel):
 
     def is_imaging(self) -> bool:
         return True
+
+    def zeropoint(
+        self,
+        *,
+        chip: int | str | None = None,
+        zptype: str = 'abmag',
+    ) -> float | None:
+        """
+        AB zeropoint from ``PHOTMJSR`` and ``PIXAREA``.
+
+        ``m_AB = -2.5 log10(DN/s) + ZP_AB`` with
+        ``ZP_AB = -2.5 log10(PHOTMJSR * PIXAREA * 1e6) + 8.90``.
+        ``DOL_C2JY`` is that same product when ``romanmask`` has already
+        written it. ASDF products use ``meta.photometry``
+        ``conversion_megajanskys`` and ``pixel_area``. Each file is one
+        SCA, so ``chip`` is accepted and ignored.
+        """
+        del chip
+        if 'ab' not in str(zptype).lower():
+            return None
+        from st123.utils.helpers import (
+            ab_zeropoint_from_dol_c2jy,
+            ab_zeropoint_from_photmjsr,
+        )
+
+        photmjsr = self._positive_keyword('PHOTMJSR')
+        pixarea = self._positive_keyword('PIXAREA')
+        if photmjsr is None or pixarea is None:
+            photmjsr, pixarea = self._asdf_photometry_scale()
+        if photmjsr is not None and pixarea is not None:
+            try:
+                return ab_zeropoint_from_photmjsr(photmjsr, pixarea)
+            except ValueError:
+                pass
+        dol_c2jy = self._finite_keyword('DOL_C2JY')
+        if dol_c2jy is None:
+            return None
+        try:
+            return ab_zeropoint_from_dol_c2jy(dol_c2jy)
+        except ValueError:
+            return None
+
+    def _positive_keyword(self, key: str) -> float | None:
+        val = self._finite_keyword(key)
+        if val is None or val <= 0.0:
+            return None
+        return val
+
+    def _finite_keyword(self, key: str) -> float | None:
+        raw = self.keyword(key)
+        if raw is None:
+            return None
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(val):
+            return None
+        return val
+
+    def _asdf_photometry_scale(self) -> tuple[float | None, float | None]:
+        """``(PHOTMJSR, PIXAREA)`` from an official Roman ASDF product."""
+        if not self.is_asdf():
+            return None, None
+        model = None
+        try:
+            model = self.asdf_model()
+            phot = getattr(getattr(model, 'meta', None), 'photometry', None)
+            if phot is None:
+                return None, None
+            photmjsr = getattr(phot, 'conversion_megajanskys', None)
+            pixarea = getattr(phot, 'pixel_area', None)
+            photmjsr = getattr(photmjsr, 'value', photmjsr)
+            pixarea = getattr(pixarea, 'value', pixarea)
+            return float(photmjsr), float(pixarea)
+        except Exception:
+            return None, None
+        finally:
+            close = getattr(model, 'close', None)
+            if callable(close):
+                close()

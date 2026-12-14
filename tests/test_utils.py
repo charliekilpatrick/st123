@@ -252,6 +252,72 @@ def test_get_zpt_abmag(tmp_path: Path):
     assert np.isfinite(zpt)
 
 
+def test_ab_zeropoint_from_photflam_stsci_formula():
+    photflam = 1.0e-19
+    photplam = 5000.0
+    expect = -2.5 * np.log10(photflam) - 5.0 * np.log10(photplam) - 2.408
+    assert helpers.ab_zeropoint_from_photflam(photflam, photplam) == pytest.approx(
+        expect
+    )
+
+
+def _write_roman_cal(
+    path: Path,
+    *,
+    photmjsr: float | None = 0.6502407789230347,
+    pixarea: float | None = 2.80222757975331e-13,
+    dol_c2jy: float | None = None,
+) -> Path:
+    primary = fits.PrimaryHDU(data=np.ones((4, 4), dtype=np.float32))
+    primary.header['TELESCOP'] = 'ROMAN'
+    primary.header['INSTRUME'] = 'WFI'
+    primary.header['FILTER'] = 'F158'
+    primary.header['EXPTIME'] = 10.0
+    if photmjsr is not None:
+        primary.header['PHOTMJSR'] = photmjsr
+    if pixarea is not None:
+        primary.header['PIXAREA'] = pixarea
+    if dol_c2jy is not None:
+        primary.header['DOL_C2JY'] = dol_c2jy
+    primary.writeto(path, overwrite=True)
+    return path
+
+
+def test_ab_zeropoint_from_photmjsr_matches_dol_c2jy():
+    # Flight F158 header from a romanmask frame. DOL_C2JY is the stored
+    # -2.5 log10(PHOTMJSR * PIXAREA * 1e6).
+    photmjsr = 0.6502407789230347
+    pixarea = 2.80222757975331e-13
+    zp = helpers.ab_zeropoint_from_photmjsr(photmjsr, pixarea)
+    cps_to_jy = photmjsr * pixarea * 1.0e6
+    assert zp == pytest.approx(-2.5 * np.log10(cps_to_jy) + 8.90)
+    assert zp == pytest.approx(16.848556 + 8.90, abs=1.0e-4)
+    assert helpers.ab_zeropoint_from_dol_c2jy(16.848556) == pytest.approx(
+        16.848556 + 8.90
+    )
+
+
+def test_get_zpt_roman_photmjsr(tmp_path: Path):
+    path = _write_roman_cal(tmp_path / 'wfi_f158_cal.fits')
+    zpt = helpers.get_zpt(str(path), zptype='abmag')
+    expect = helpers.ab_zeropoint_from_photmjsr(
+        0.6502407789230347, 2.80222757975331e-13
+    )
+    assert zpt == pytest.approx(expect)
+    assert helpers.get_zpt(str(path), zptype='st') is None
+
+
+def test_get_zpt_roman_dol_c2jy_fallback(tmp_path: Path):
+    path = _write_roman_cal(
+        tmp_path / 'wfi_dol.fits',
+        photmjsr=None,
+        pixarea=None,
+        dol_c2jy=16.848556,
+    )
+    zpt = helpers.get_zpt(str(path), zptype='abmag')
+    assert zpt == pytest.approx(16.848556 + 8.90)
+
+
 # --- helpers: tables / xmatch -------------------------------------------------
 
 

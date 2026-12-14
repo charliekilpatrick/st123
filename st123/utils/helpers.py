@@ -258,13 +258,76 @@ def is_mirimask_compatible(image) -> bool:
     return is_full_frame_miri(image)
 
 
+# m_AB = -2.5 log10(F_nu / Jy) + AB_ZEROPOINT_JY
+AB_ZEROPOINT_JY = 8.90
+
+
+def ab_zeropoint_from_photflam(photflam: float, photplam: float) -> float:
+    """
+    AB magnitude zeropoint from ``PHOTFLAM`` and ``PHOTPLAM``.
+
+    STScI imaging convention:
+    ``ZP_AB = -2.5 log10(PHOTFLAM) - 5 log10(PHOTPLAM) - 2.408``, so
+    ``m_AB = -2.5 log10(count_rate) + ZP_AB`` with ``count_rate`` in the
+    same DN/s or e-/s units as ``PHOTFLAM``.
+    """
+    import numpy as np
+
+    pf = float(photflam)
+    pp = float(photplam)
+    if not np.isfinite(pf) or not np.isfinite(pp) or pf <= 0.0 or pp <= 0.0:
+        raise ValueError('PHOTFLAM and PHOTPLAM must be finite and positive')
+    return float(-2.5 * np.log10(pf) - 5.0 * np.log10(pp) - 2.408)
+
+
+def ab_zeropoint_from_photmjsr(photmjsr: float, pixarea: float) -> float:
+    """
+    AB magnitude zeropoint from Roman ``PHOTMJSR`` and ``PIXAREA``.
+
+    ``PHOTMJSR`` is MJy/sr per DN/s and ``PIXAREA`` is sr/pixel, so
+    ``DN/s * PHOTMJSR * PIXAREA * 1e6`` is Jy. Then
+    ``ZP_AB = -2.5 log10(PHOTMJSR * PIXAREA * 1e6) + 8.90`` and
+    ``m_AB = -2.5 log10(DN/s) + ZP_AB``. This is the Roman counterpart of
+    :func:`ab_zeropoint_from_photflam`. DOLPHOT stores the magnitude form
+    of the same product as ``DOL_C2JY``, and ``ZP_AB = DOL_C2JY + 8.90``.
+    """
+    import numpy as np
+
+    pm = float(photmjsr)
+    pa = float(pixarea)
+    if not np.isfinite(pm) or not np.isfinite(pa) or pm <= 0.0 or pa <= 0.0:
+        raise ValueError('PHOTMJSR and PIXAREA must be finite and positive')
+    cps_to_jy = pm * pa * 1.0e6
+    if not np.isfinite(cps_to_jy) or cps_to_jy <= 0.0:
+        raise ValueError('PHOTMJSR * PIXAREA is not a positive Jy per DN/s')
+    return float(-2.5 * np.log10(cps_to_jy) + AB_ZEROPOINT_JY)
+
+
+def ab_zeropoint_from_dol_c2jy(dol_c2jy: float) -> float:
+    """
+    AB magnitude zeropoint from DOLPHOT ``DOL_C2JY``.
+
+    ``DOL_C2JY = -2.5 log10(PHOTMJSR * PIXAREA * 1e6)``, so
+    ``ZP_AB = DOL_C2JY + 8.90``.
+    """
+    import numpy as np
+
+    val = float(dol_c2jy)
+    if not np.isfinite(val):
+        raise ValueError('DOL_C2JY must be finite')
+    return float(val + AB_ZEROPOINT_JY)
+
+
 def get_zpt(
     image,
     ccdchip: int | str = 1,
     zptype: str = 'abmag',
 ) -> float | None:
     """
-    Compute the photometric zero point from ``PHOTFLAM`` and ``PHOTPLAM``.
+    Photometric zero point from the science-frame header.
+
+    HST and JWST use ``PHOTFLAM`` / ``PHOTPLAM``. Roman uses ``PHOTMJSR`` /
+    ``PIXAREA`` (or ``DOL_C2JY`` when that product is already stored).
 
     Parameters
     ----------
@@ -274,6 +337,7 @@ def get_zpt(
         CCD chip or detector name when multiple science HDUs are present.
     zptype : str, optional
         ``'abmag'`` for AB magnitude or ``'st'`` for ST magnitude.
+        Roman frames only define an AB zeropoint.
 
     Returns
     -------

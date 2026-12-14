@@ -2672,6 +2672,199 @@ def _recover_jhat_product(image: str | Path, outdir: str | Path) -> Path | None:
     return None
 
 
+_WCS_COPY_KEYS = (
+    'WCSAXES', 'CRPIX1', 'CRPIX2', 'CRVAL1', 'CRVAL2',
+    'CTYPE1', 'CTYPE2', 'CUNIT1', 'CUNIT2',
+    'CD1_1', 'CD1_2', 'CD2_1', 'CD2_2',
+    'PC1_1', 'PC1_2', 'PC2_1', 'PC2_2',
+    'CDELT1', 'CDELT2', 'CROTA2',
+    'LONPOLE', 'LATPOLE', 'RADESYS', 'EQUINOX',
+    'WCSNAME', 'ORIENTAT',
+)
+_SIP_KEY_RE = re.compile(r'^(?:A|B|AP|BP)_(?:ORDER|\d+_\d+)$')
+_TWEAKREG_PRIMARY_DROP = frozenset(
+    {
+        'S_TWKREG',
+        'DATAMODL',
+        'CAL_VCS',
+        'ASDF_FH',
+    }
+)
+
+
+def _is_sip_or_wcs_key(key: str) -> bool:
+    """True for FITS WCS / SIP cards that JHAT may rewrite."""
+    k = str(key or '').upper()
+    if k in _WCS_COPY_KEYS:
+        return True
+    return bool(_SIP_KEY_RE.match(k))
+
+
+def _jhat_product_needs_mef_rebake(jhat_path: Path, raw_path: Path) -> bool:
+    """
+    True when the JHAT product lost calibrated MEF structure.
+
+    Tweakreg's asdf write path can strip WFPC2 group keywords (``DETECTOR``,
+    ...) from SCI2+ and attach an ``ASDF`` / ``MultiSlitModel`` payload.
+    """
+    try:
+        with as_datamodel(jhat_path).open(memmap=True) as jhat_hdul:
+            if any(str(getattr(hdu, 'name', '') or '').upper() == 'ASDF' for hdu in jhat_hdul):
+                return True
+            prim = jhat_hdul[0].header
+            if str(prim.get('DATAMODL') or '').strip():
+                return True
+            if str(prim.get('S_TWKREG') or '').strip():
+                return True
+            jhat_idxs = _sci_hdu_indices(jhat_hdul)
+            with as_datamodel(raw_path).open(memmap=True) as raw_hdul:
+                raw_idxs = _sci_hdu_indices(raw_hdul)
+                n = min(len(jhat_idxs), len(raw_idxs))
+                for k in range(n):
+                    raw_det = raw_hdul[raw_idxs[k]].header.get('DETECTOR')
+                    jhat_det = jhat_hdul[jhat_idxs[k]].header.get('DETECTOR')
+                    if raw_det is not None and jhat_det is None:
+                        return True
+                    if (
+                        raw_det is not None
+                        and jhat_det is not None
+                        and str(raw_det) != str(jhat_det)
+                    ):
+                        return True
+                    # Stripped SCI headers are WCS-only (~40 cards vs ~100+).
+                    if len(jhat_hdul[jhat_idxs[k]].header) < 0.5 * max(
+                        len(raw_hdul[raw_idxs[k]].header), 1
+                    ):
+                        return True
+    except Exception as exc:
+        log.warning(
+            'Could not inspect JHAT MEF %s for rebake: %s',
+            Path(jhat_path).name,
+            exc,
+        )
+        return False
+    return False
+
+
+def rebake_hst_jhat_from_calibrated_raw(
+    jhat_path: str | Path,
+    raw_path: str | Path,
+    *,
+    force: bool = False,
+) -> bool:
+    """
+    Rewrite a JHAT product as the calibrated raw MEF with aligned sky only.
+
+    Keeps every original extension / group keyword (``DETECTOR``, IDC/SIP
+    distortion cards, photometry cards, ...) bit-identical to *raw_path*, and
+    updates only ``CRVAL1`` / ``CRVAL2`` from the JHAT/tweakreg sky solution.
+    Drops ASDF / ``MultiSlitModel`` baggage from the destructive tweakreg write.
+
+    Returns
+    -------
+    bool
+        True when the file was rewritten.
+    """
+    import numpy as np
+    from astropy.io import fits as fits_mod
+
+    dest = Path(jhat_path).expanduser().resolve()
+    src = Path(raw_path).expanduser().resolve()
+    if not dest.is_file() or not src.is_file():
+        return False
+    if not force and not _jhat_product_needs_mef_rebake(dest, src):
+        return False
+
+    with fits_mod.open(dest, memmap=True) as aligned_hdul:
+        aligned_idxs = _sci_hdu_indices(aligned_hdul)
+        aligned_crvals: list[tuple[float, float]] = []
+        for idx in aligned_idxs:
+            hdr = aligned_hdul[idx].header
+            aligned_crvals.append(
+                (float(hdr['CRVAL1']), float(hdr['CRVAL2']))
+            )
+        aligned_primary = aligned_hdul[0].header.copy()
+
+    with fits_mod.open(src, memmap=False) as raw_hdul:
+        out_hdul = fits_mod.HDUList([hdu.copy() for hdu in raw_hdul])
+
+    raw_idxs = _sci_hdu_indices(out_hdul)
+    n = min(len(raw_idxs), len(aligned_crvals))
+    # Apply the aligned sky as a pure CRVAL translation so CD / SIP / IDC
+    # cards stay exactly as in the calibrated raw.
+    for k in range(n):
+        hdr = out_hdul[raw_idxs[k]].header
+        ra1, dec1 = aligned_crvals[k]
+        ra0 = float(hdr['CRVAL1'])
+        dec0 = float(hdr['CRVAL2'])
+        # Prefer a single measured shift from SCI1 when chips share a rigid
+        # translation; fall back to per-SCI CRVAL copy.
+        if k == 0:
+            dra0 = ra1 - ra0
+            ddec0 = dec1 - dec0
+        # Use the common shift when it matches this chip to ~1 mas; else
+        # take the chip's own aligned CRVAL (rare non-rigid case).
+        trial_ra = ra0 + dra0
+        trial_dec = dec0 + ddec0
+        if (
+            abs((trial_ra - ra1) * 3600.0 * np.cos(np.radians(dec1))) < 0.001
+            and abs((trial_dec - dec1) * 3600.0) < 0.001
+        ):
+            hdr['CRVAL1'] = trial_ra
+            hdr['CRVAL2'] = trial_dec
+        else:
+            hdr['CRVAL1'] = ra1
+            hdr['CRVAL2'] = dec1
+
+    prim = out_hdul[0].header
+    for key in _TWEAKREG_PRIMARY_DROP:
+        if key in prim:
+            del prim[key]
+    for key in (
+        'ALGNMODE',
+        'ALGNTO',
+        'ST123WPR',
+        'ST123DRA',
+        'ST123DDE',
+        'ST123NUP',
+        'ST123SCI',
+        'ST123ALG',
+        'ST123RAD',
+        'ST123NSR',
+        'ST123DSP',
+    ):
+        if key in aligned_primary and key not in prim:
+            prim[key] = aligned_primary[key]
+    prim['FILENAME'] = dest.name
+    prim['ST123RBK'] = (
+        True,
+        'st123: JHAT rebaked from calibrated raw + CRVAL',
+    )
+
+    keep = [
+        hdu
+        for hdu in out_hdul
+        if str(getattr(hdu, 'name', '') or '').upper() != 'ASDF'
+    ]
+    out_hdul = fits_mod.HDUList(keep)
+    tmp = dest.with_suffix(dest.suffix + '.rebake_tmp')
+    try:
+        out_hdul.writeto(tmp, overwrite=True)
+        tmp.replace(dest)
+    finally:
+        if tmp.is_file() and tmp != dest:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    log.info(
+        'Rebaked JHAT MEF %s from calibrated raw %s (CRVAL only, full extensions)',
+        dest.name,
+        src.name,
+    )
+    return True
+
+
 def _sci_hdu_indices(hdul) -> list[int]:
     """Return indices of 2-D SCI (or first science) HDUs in *hdul*."""
     out: list[int] = []
@@ -4528,17 +4721,6 @@ def _raw_sibling_for_jhat(path: Path) -> Path | None:
             if cand.is_file():
                 return cand.resolve()
     return None
-
-
-_WCS_COPY_KEYS = (
-    'WCSAXES', 'CRPIX1', 'CRPIX2', 'CRVAL1', 'CRVAL2',
-    'CTYPE1', 'CTYPE2', 'CUNIT1', 'CUNIT2',
-    'CD1_1', 'CD1_2', 'CD2_1', 'CD2_2',
-    'PC1_1', 'PC1_2', 'PC2_1', 'PC2_2',
-    'CDELT1', 'CDELT2', 'CROTA2',
-    'LONPOLE', 'LATPOLE', 'RADESYS', 'EQUINOX',
-    'WCSNAME', 'ORIENTAT',
-)
 
 
 def world_to_pixel_quiet(wcs, ra, dec, *, origin: int = 0):
@@ -7818,6 +8000,16 @@ def align_hst_image(
         f'; error={run_exc}' if run_exc is not None else '',
     )
     if recovered is not None:
+        # Tweakreg's asdf write can gut WFPC2 SCI group keywords. Rebake as
+        # calibrated-raw MEF with only WCS overlaid before any further edits.
+        try:
+            rebake_hst_jhat_from_calibrated_raw(recovered, image_path)
+        except Exception as exc:
+            log.warning(
+                'JHAT MEF rebake from calibrated raw failed for %s: %s',
+                recovered.name,
+                exc,
+            )
         if propagate_multi_sci:
             try:
                 propagate_jhat_wcs_to_all_sci(recovered, image_path)

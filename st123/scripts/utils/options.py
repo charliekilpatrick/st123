@@ -845,6 +845,165 @@ def add_mosaic_qa_args(parser: argparse.ArgumentParser) -> argparse.ArgumentPars
     return parser
 
 
+def add_ast_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    """
+    Attach artificial-star-test (AST) options.
+
+    Honored by the ``dolphot-ast`` stage. Fake-star campaigns reuse a finished
+    DOLPHOT staging directory (``UsePhot`` + ``FakeStars`` / ``FakeOut``).
+    """
+    group = parser.add_argument_group('artificial star tests')
+    group.add_argument(
+        '--dir',
+        dest='dirs',
+        nargs='+',
+        default=None,
+        help=(
+            'Explicit DOLPHOT working director(ies) with dolphot.param and a '
+            'finished *.phot catalog (skip auto-discovery).'
+        ),
+    )
+    group.add_argument(
+        '--ast-outdir',
+        dest='ast_outdir',
+        type=str,
+        default=None,
+        help=(
+            'AST staging directory (default: <science_dir>/ast). Must live '
+            'under the dataset tree, not the st123 repo root.'
+        ),
+    )
+    group.add_argument(
+        '--mode',
+        dest='ast_mode',
+        choices=('prepare', 'run', 'analyze', 'full'),
+        default='full',
+        help=(
+            'prepare: stage AST dir + fakelist + param; run: execute dolphot '
+            'FakeStars; analyze: parse .fake and write metrics; full: all '
+            '(default).'
+        ),
+    )
+    group.add_argument(
+        '--ast-nstar',
+        dest='ast_nstar',
+        type=int,
+        default=10_000,
+        help='Number of injected stars per pass (default: 10000).',
+    )
+    group.add_argument(
+        '--ast-mag-min',
+        dest='ast_mag_min',
+        type=float,
+        default=18.0,
+        help='Bright end of injected magnitude range (Vega; default: 18).',
+    )
+    group.add_argument(
+        '--ast-mag-max',
+        dest='ast_mag_max',
+        type=float,
+        default=28.0,
+        help='Faint end of injected magnitude range (Vega; default: 28).',
+    )
+    group.add_argument(
+        '--ast-color-min',
+        dest='ast_color_min',
+        type=float,
+        default=-0.5,
+        help='Minimum filt1-filt2 color for stratified fakelist (default: -0.5).',
+    )
+    group.add_argument(
+        '--ast-color-max',
+        dest='ast_color_max',
+        type=float,
+        default=2.0,
+        help='Maximum filt1-filt2 color for stratified fakelist (default: 2).',
+    )
+    group.add_argument(
+        '--ast-filt1',
+        dest='ast_filt1',
+        type=str,
+        default='F555W',
+        help='Primary filter for fakelist magnitude axis (default: F555W).',
+    )
+    group.add_argument(
+        '--ast-filt2',
+        dest='ast_filt2',
+        type=str,
+        default='F814W',
+        help='Secondary filter for fakelist color axis (default: F814W).',
+    )
+    group.add_argument(
+        '--ast-seed',
+        dest='ast_seed',
+        type=int,
+        default=12345,
+        help='RNG seed for stratified fakelist positions/mags (default: 12345).',
+    )
+    group.add_argument(
+        '--fake-match',
+        dest='fake_match',
+        type=float,
+        default=3.0,
+        help='DOLPHOT FakeMatch radius in pixels (default: 3).',
+    )
+    group.add_argument(
+        '--fake-pad',
+        dest='fake_pad',
+        type=int,
+        default=10,
+        help='Minimum distance from chip edge for injected stars (default: 10).',
+    )
+    group.add_argument(
+        '--subset-nimg',
+        dest='subset_nimg',
+        type=int,
+        default=0,
+        help=(
+            'If >0, only place stars on up to this many representative frames '
+            'per (camera, filter); still runs against the full staged param '
+            'unless you prepare a dedicated subset photometry run first.'
+        ),
+    )
+    group.add_argument(
+        '--use-fakelist-binary',
+        dest='use_fakelist_binary',
+        action='store_true',
+        help=(
+            'Build FakeStars via DOLPHOT fakelist instead of the stratified '
+            'Python writer.'
+        ),
+    )
+    group.add_argument(
+        '--dolphot-bin',
+        type=str,
+        default=None,
+        help='DOLPHOT bin directory (default: directory of dolphot on PATH).',
+    )
+    group.add_argument(
+        '--snr-min',
+        dest='ast_snr_min',
+        type=float,
+        default=4.0,
+        help='GST SNR cut for recovered stars (default: 4).',
+    )
+    group.add_argument(
+        '--crowd-max',
+        dest='ast_crowd_max',
+        type=float,
+        default=2.25,
+        help='GST crowding cut for recovered stars (default: 2.25).',
+    )
+    group.add_argument(
+        '--sharp2-max',
+        dest='ast_sharp2_max',
+        type=float,
+        default=0.1,
+        help='GST sharpness^2 cut for recovered stars (default: 0.1).',
+    )
+    return parser
+
+
 def add_catalog_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     """
     Attach catalog / light-curve options.

@@ -71,12 +71,31 @@ def _image_block_names(image: str, instfilt: str) -> list[str]:
     ]
 
 
-def _write_cal(path: Path, mjd: float) -> Path:
+# PHOTFLAM/PHOTPLAM chosen so ZP_AB = 22.5:
+# m_AB = -2.5 log10(count_rate) + 22.5
+_TEST_PHOTPLAM = 20000.0
+_TEST_ZP_AB = 22.5
+_TEST_PHOTFLAM = float(
+    10 ** ((-_TEST_ZP_AB - 5.0 * np.log10(_TEST_PHOTPLAM) - 2.408) / 2.5)
+)
+_TEST_EXPTIME = 10.0
+
+
+def _rate_for_abmag(mag: float, zp: float = _TEST_ZP_AB) -> float:
+    return float(10.0 ** (-0.4 * (float(mag) - float(zp))))
+
+
+def _write_cal(path: Path, mjd: float, filt: str = 'F200W') -> Path:
     primary = fits.PrimaryHDU()
     primary.header['INSTRUME'] = 'NIRCAM'
     primary.header['TELESCOP'] = 'JWST'
+    primary.header['FILTER'] = filt
+    primary.header['EXPTIME'] = _TEST_EXPTIME
     sci = fits.ImageHDU(np.ones((4, 4), dtype=np.float32), name='SCI')
     sci.header['MJD-AVG'] = mjd
+    sci.header['PHOTFLAM'] = _TEST_PHOTFLAM
+    sci.header['PHOTPLAM'] = _TEST_PHOTPLAM
+    sci.header['FILTER'] = filt
     fits.HDUList([primary, sci]).writeto(path, overwrite=True)
     return path
 
@@ -106,7 +125,8 @@ def _write_visit_catalog(tmp_path: Path) -> Path:
     names = list(obj)
     for image, instfilt, _mag, _err, _flag, mjd in frames:
         names.extend(_image_block_names(image, instfilt))
-        _write_cal(tmp_path / f'{image}.fits', mjd)
+        filt = instfilt.split('_', 1)[1]
+        _write_cal(tmp_path / f'{image}.fits', mjd, filt=filt)
     phot = tmp_path / 'run.phot'
     cols = Path(str(phot) + '.columns')
     cols.write_text(
@@ -117,11 +137,13 @@ def _write_visit_catalog(tmp_path: Path) -> Path:
     ]
     phot_vals: list[str] = []
     for _image, _instfilt, mag, err, flag, _mjd in frames:
+        rate = _rate_for_abmag(mag)
+        counts = rate * _TEST_EXPTIME
         phot_vals.extend(
             [
-                '100',
+                f'{counts:.8f}',
                 '1',
-                '10',
+                f'{rate:.8f}',
                 '1',
                 f'{mag:.4f}',
                 '99.999',
@@ -215,7 +237,7 @@ def test_sub_three_sigma_epochs_become_neighbor_limits(tmp_path: Path):
     names = list(obj)
     for image, instfilt, mjd in frames:
         names.extend(_image_block_names(image, instfilt))
-        _write_cal(tmp_path / f'{image}.fits', mjd)
+        _write_cal(tmp_path / f'{image}.fits', mjd, filt='F335M')
     phot = tmp_path / 'run.phot'
     Path(str(phot) + '.columns').write_text(
         ''.join(f'{i}. {n}\n' for i, n in enumerate(names, start=1))
@@ -226,11 +248,14 @@ def test_sub_three_sigma_epochs_become_neighbor_limits(tmp_path: Path):
             '0', '1', f'{x:.1f}', f'{y:.1f}', '1.0', '50.0', '0.0', '0.0',
             '0.0', '0.1', '1', '1',
         ]
+        rate = _rate_for_abmag(mag)
+        counts = rate * _TEST_EXPTIME
         phot_vals: list[str] = []
         for _ in frames:
             phot_vals.extend(
                 [
-                    '100', '1', '10', '1', f'{mag:.4f}', '99.999', f'{err:.4f}',
+                    f'{counts:.8f}', '1', f'{rate:.8f}', '1', f'{mag:.4f}',
+                    '99.999', f'{err:.4f}',
                     '1', '20', '0', '0', '0.1', '0',
                 ]
             )
@@ -319,6 +344,114 @@ def test_catalog_main_calls_create_common(tmp_path: Path):
     args = mock_create.call_args[0]
     assert np.array_equal(args[0], np.array([1, 2]))
     assert args[3] == str(outfile)
+
+
+def test_roman_catalog_uses_header_zeropoint_not_vegamag(tmp_path: Path):
+    """Measured DN/s and PHOTMJSR/PIXAREA, not the filters.dat magnitude."""
+    from st123.utils.helpers import ab_zeropoint_from_photmjsr
+
+    photmjsr = 1.0
+    pixarea = 1.0e-6
+    zp = ab_zeropoint_from_photmjsr(photmjsr, pixarea)
+    assert zp == pytest.approx(8.90)
+    exptime = 10.0
+    mag_true = 20.0
+    rate = 10.0 ** (-0.4 * (mag_true - zp))
+    counts = rate * exptime
+
+    def _block(image: str) -> list[str]:
+        tag = f'{image} (ROMAN_F158, {exptime:.1f} sec)'
+        return [
+            f'Measured counts, {tag}',
+            f'Measured sky level, {tag}',
+            f'Normalized count rate, {tag}',
+            f'Normalized count rate uncertainty, {tag}',
+            f'Instrumental VEGAMAG magnitude, {tag}',
+            f'Transformed UBVRI magnitude, {tag}',
+            f'Magnitude uncertainty, {tag}',
+            f'Chi, {tag}',
+            f'Signal-to-noise, {tag}',
+            f'Sharpness, {tag}',
+            f'Roundness, {tag}',
+            f'Crowding, {tag}',
+            f'Photometry quality flag, {tag}',
+        ]
+
+    names = [
+        'Extension',
+        'Chip',
+        'Object X position',
+        'Object Y position',
+        'Chi for fit',
+        'Signal-to-noise',
+        'Object sharpness',
+        'Object roundness',
+        'Direction of major axis',
+        'Crowding',
+        'Object type',
+        'Pass Detected',
+    ]
+    names.extend(_block('img_ok'))
+    names.extend(_block('img_scaled'))
+    for image in ('img_ok', 'img_scaled'):
+        path = tmp_path / f'{image}.fits'
+        primary = fits.PrimaryHDU(data=np.ones((4, 4), dtype=np.float32))
+        primary.header['TELESCOP'] = 'ROMAN'
+        primary.header['INSTRUME'] = 'WFI'
+        primary.header['FILTER'] = 'F158'
+        primary.header['EXPTIME'] = exptime
+        primary.header['PHOTMJSR'] = photmjsr
+        primary.header['PIXAREA'] = pixarea
+        primary.writeto(path, overwrite=True)
+
+    phot = tmp_path / 'roman.phot'
+    Path(str(phot) + '.columns').write_text(
+        ''.join(f'{i}. {n}\n' for i, n in enumerate(names, start=1))
+    )
+    # img_scaled has no measured counts. Its normalized rate is the
+    # zeropoint-scaled DOLPHOT column (10^(-0.4 * VEGAMAG)), which must
+    # not be multiplied by the header zeropoint again.
+    obj_vals = [
+        '0', '1', '10.0', '20.0', '1.0', '50.0', '0.0', '0.0', '0.0', '0.1',
+        '1', '1',
+    ]
+    ok_vals = [
+        f'{counts:.8e}',
+        '1',
+        f'{(10.0 ** (-0.4 * 25.0)):.8e}',
+        '1',
+        '25.0000',
+        '99.999',
+        '0.0500',
+        '1',
+        '20',
+        '0',
+        '0',
+        '0.1',
+        '0',
+    ]
+    scaled_vals = [
+        '0',
+        '1',
+        f'{(10.0 ** (-0.4 * 25.0)):.8e}',
+        '1',
+        '25.0000',
+        '99.999',
+        '0.0500',
+        '1',
+        '20',
+        '0',
+        '0',
+        '0.1',
+        '0',
+    ]
+    phot.write_text(' '.join(obj_vals + ok_vals + scaled_vals) + '\n')
+    per = source_image_photometry(phot, 0)
+    assert list(per['filter']) == ['F158', 'F158']
+    assert per['zeropoint'][0] == pytest.approx(zp)
+    assert per['mag'][0] == pytest.approx(mag_true)
+    assert per['mag'][0] != pytest.approx(25.0)
+    assert not np.isfinite(per['mag'][1])
 
 
 def test_catalog_parser():

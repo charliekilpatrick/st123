@@ -34,10 +34,39 @@ _INST_PREFIXES = (
     'NISP_',
 )
 
-# Per-image field: "<field>, <basename> (<INSTR>_<FILT>, <exptime> sec)"
+# Per-image field. JWST-style:
+#   "<field>, <basename> (<INSTR>_<FILT>, <exptime> sec)"
+# HST-style (no instrument/filter token):
+#   "<field>, <basename> (<exptime> sec)"
 _PER_IMAGE_FIELD = re.compile(
-    r'^(?P<field>.+),\s+(?P<image>\S+)\s+\((?P<instfilt>[^,)]+)'
+    r'^(?P<field>.+),\s+(?P<image>\S+)\s+\('
+    r'(?:(?P<instfilt>[A-Za-z][A-Za-z0-9_]+),\s+)?'
+    r'(?P<exptime>\d+(?:\.\d+)?)\s*sec\)$'
 )
+
+
+# Roman DOLPHOT multiplies the normalized count rate by the zeropoint, so
+# that column is not DN/s. HST / JWST normalized rates still are.
+_SCALED_COUNT_RATE_INSTRUMENTS = frozenset({'ROMAN', 'WFI'})
+
+
+def count_rate_to_abmag(
+    count_rate: float,
+    zeropoint: float,
+    count_rate_err: float | None = None,
+) -> tuple[float, float]:
+    """Convert a header-zeropoint count rate (DN/s or e-/s) to AB mag."""
+    rate = float(count_rate)
+    zp = float(zeropoint)
+    if not np.isfinite(rate) or rate <= 0.0 or not np.isfinite(zp):
+        return float('nan'), float('nan')
+    mag = float(-2.5 * np.log10(rate) + zp)
+    if count_rate_err is None:
+        return mag, float('nan')
+    err = float(count_rate_err)
+    if not np.isfinite(err) or err <= 0.0:
+        return mag, float('nan')
+    return mag, float((2.5 / _LN10) * err / rate)
 
 
 def get_filters(columns: str) -> tuple[np.ndarray, list[str]]:
@@ -163,6 +192,8 @@ class PerImageColumn:
     snr_idx: int
     counts_idx: int
     counts_err_idx: int
+    measured_counts_idx: int = -1
+    exptime: float = float('nan')
 
 
 def parse_per_image_phot_columns(columns: str | Path) -> list[PerImageColumn]:
@@ -179,13 +210,20 @@ def parse_per_image_phot_columns(columns: str | Path) -> list[PerImageColumn]:
     cols = parse_dolphot_columns_file(columns)
     by_image: dict[str, dict[str, int]] = {}
     instfilt_by_image: dict[str, str] = {}
+    exptime_by_image: dict[str, float] = {}
     for col in cols:
         m = _PER_IMAGE_FIELD.match(col.description)
         if not m:
             continue
         image = m.group('image')
         field = m.group('field').strip()
-        instfilt_by_image[image] = m.group('instfilt').strip()
+        instfilt = (m.group('instfilt') or '').strip()
+        if instfilt:
+            instfilt_by_image[image] = instfilt
+        try:
+            exptime_by_image[image] = float(m.group('exptime'))
+        except (TypeError, ValueError):
+            pass
         by_image.setdefault(image, {})[field] = col.index_0based
 
     out: list[PerImageColumn] = []
@@ -200,6 +238,7 @@ def parse_per_image_phot_columns(columns: str | Path) -> list[PerImageColumn]:
         snr_idx = fields.get('Signal-to-noise')
         counts_idx = fields.get('Normalized count rate')
         counts_err_idx = fields.get('Normalized count rate uncertainty')
+        measured_counts_idx = fields.get('Measured counts')
         if mag_idx is None or magerr_idx is None:
             continue
         instrument, filt = _split_instrument_filter(
@@ -218,6 +257,12 @@ def parse_per_image_phot_columns(columns: str | Path) -> list[PerImageColumn]:
                 counts_err_idx=(
                     -1 if counts_err_idx is None else int(counts_err_idx)
                 ),
+                measured_counts_idx=(
+                    -1
+                    if measured_counts_idx is None
+                    else int(measured_counts_idx)
+                ),
+                exptime=float(exptime_by_image.get(image, float('nan'))),
             )
         )
     return out
@@ -373,20 +418,205 @@ def _build_mjd_cache(
     return cache
 
 
+def _normalize_filter_name(value: object) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip().upper()
+    if not text or text.startswith('CLEAR'):
+        return None
+    # WFPC2 filter-wheel integers are not filter names.
+    try:
+        float(text)
+        return None
+    except ValueError:
+        pass
+    if '814' in text:
+        return 'F814W'
+    if '555' in text:
+        return 'F555W'
+    if '606' in text:
+        return 'F606W'
+    if text.startswith('F') and len(text) >= 4:
+        return text
+    return text
+
+
+def _fits_meta_for_image(
+    image_base: str,
+    search_dirs: Sequence[Path],
+) -> dict[str, float | str | None]:
+    """AB zeropoint, exptime, instrument, and filter from the science FITS."""
+    from astropy.io import fits
+
+    from st123.datamodels import as_datamodel
+    from st123.utils.helpers import get_zpt
+
+    out: dict[str, float | str | None] = {
+        'zeropoint': None,
+        'exptime': None,
+        'instrument': None,
+        'filter': None,
+    }
+    path = _fits_for_image(image_base, search_dirs)
+    if path is None:
+        return out
+    try:
+        zp = get_zpt(str(path), zptype='abmag')
+    except Exception:
+        zp = None
+    if zp is not None and np.isfinite(float(zp)):
+        out['zeropoint'] = float(zp)
+    try:
+        model = as_datamodel(path)
+    except Exception:
+        model = None
+    if model is not None:
+        inst = getattr(model, 'instrument', None)
+        if inst:
+            out['instrument'] = str(inst).upper()
+        filt = _normalize_filter_name(getattr(model, 'filter', None))
+        if filt:
+            out['filter'] = filt
+        try:
+            exptime = getattr(model, 'exptime', None)
+            if exptime is not None and np.isfinite(float(exptime)):
+                out['exptime'] = float(exptime)
+        except Exception:
+            pass
+    try:
+        with fits.open(path) as hdul:
+            hdr0 = hdul[0].header
+            if out['instrument'] is None and hdr0.get('INSTRUME'):
+                out['instrument'] = str(hdr0['INSTRUME']).upper()
+            if out['exptime'] is None and hdr0.get('EXPTIME') is not None:
+                out['exptime'] = float(hdr0['EXPTIME'])
+            if out['filter'] is None:
+                # Prefer named filter cards (FILTNAM*) over wheel indices.
+                for key in (
+                    'FILTNAM1', 'FILTNAM2', 'FILTER', 'FILTER2', 'FILTER1',
+                ):
+                    filt = _normalize_filter_name(hdr0.get(key))
+                    if filt is not None:
+                        out['filter'] = filt
+                        break
+                if out['filter'] is None and len(hdul) > 1:
+                    for key in (
+                        'FILTNAM1', 'FILTNAM2', 'FILTER', 'FILTER2', 'FILTER1',
+                    ):
+                        filt = _normalize_filter_name(hdul[1].header.get(key))
+                        if filt is not None:
+                            out['filter'] = filt
+                            break
+    except Exception:
+        pass
+    return out
+
+
+def _build_phot_meta_cache(
+    blocks: Sequence[PerImageColumn],
+    phot: Path,
+    param_file: Path | None,
+) -> dict[str, dict[str, float | str | None]]:
+    search = _phot_search_dirs(phot, param_file)
+    cache: dict[str, dict[str, float | str | None]] = {}
+    for block in blocks:
+        if block.image in cache:
+            continue
+        cache[block.image] = _fits_meta_for_image(block.image, search)
+    return cache
+
+
+def _count_rate_for_block(
+    row: np.ndarray,
+    block: PerImageColumn,
+    exptime: float | None,
+    *,
+    allow_normalized_rate: bool = True,
+) -> tuple[float, float]:
+    """
+    Return ``(count_rate, count_rate_err)`` in header-zeropoint units.
+
+    Prefer ``Measured counts / EXPTIME`` when both are available. Fall back to
+    DOLPHOT's normalized count rate when that rate is still DN/s or e-/s
+    (ACS/WFC3/JWST). Roman rates are already zeropoint-scaled, so they are
+    not a DN/s fallback.
+    """
+    measured = _cell(row, block.measured_counts_idx)
+    norm = _cell(row, block.counts_idx)
+    norm_err = _cell(row, block.counts_err_idx)
+    exp = float(exptime) if exptime is not None else float(block.exptime)
+    if (
+        np.isfinite(measured)
+        and measured > 0.0
+        and np.isfinite(exp)
+        and exp > 0.0
+    ):
+        rate = float(measured / exp)
+        # Propagate from magnitude uncertainty when rate err is unusable.
+        return rate, float(norm_err) if (
+            np.isfinite(norm_err) and norm_err > 0.0
+            and np.isfinite(norm) and norm > 0.0
+            and abs(norm - rate) <= 0.2 * max(rate, norm)
+        ) else float('nan')
+    if (
+        allow_normalized_rate
+        and np.isfinite(norm)
+        and norm > 0.0
+    ):
+        return float(norm), float(norm_err) if (
+            np.isfinite(norm_err) and norm_err > 0.0
+        ) else float('nan')
+    return float('nan'), float('nan')
+
+
 def _row_to_measurements(
     row: np.ndarray,
     blocks: Sequence[PerImageColumn],
     mjd_cache: dict[str, float | None],
     source_index: int,
     max_flag: int,
+    phot_meta_cache: dict[str, dict[str, float | str | None]] | None = None,
 ) -> Table:
     records: list[dict] = []
+    meta_cache = phot_meta_cache or {}
     for block in blocks:
-        mag = _cell(row, block.mag_idx)
+        meta = meta_cache.get(block.image) or {}
+        zp = meta.get('zeropoint')
+        instrument = str(meta.get('instrument') or block.instrument or '')
+        filt = str(meta.get('filter') or block.filter or '')
+        exptime = meta.get('exptime')
+        if exptime is None and np.isfinite(block.exptime):
+            exptime = float(block.exptime)
+
         magerr = _cell(row, block.magerr_idx)
         flag = _cell(row, block.flag_idx, default=99.0)
         snr = _cell(row, block.snr_idx)
         flag_i = int(flag) if np.isfinite(flag) else 99
+
+        mag = float('nan')
+        if zp is not None and np.isfinite(float(zp)):
+            allow_norm = (
+                instrument.upper() not in _SCALED_COUNT_RATE_INSTRUMENTS
+            )
+            rate, rate_err = _count_rate_for_block(
+                row,
+                block,
+                float(exptime) if exptime is not None else None,
+                allow_normalized_rate=allow_norm,
+            )
+            mag_ab, magerr_from_rate = count_rate_to_abmag(
+                rate, float(zp), rate_err if np.isfinite(rate_err) else None
+            )
+            mag = mag_ab
+            if (
+                (not np.isfinite(magerr) or magerr <= 0.0)
+                and np.isfinite(magerr_from_rate)
+                and magerr_from_rate > 0.0
+            ):
+                magerr = magerr_from_rate
+        # Without a header zeropoint (PHOTFLAM/PHOTPLAM, or Roman
+        # PHOTMJSR/PIXAREA) we do not invent AB from DOLPHOT VEGAMAG.
+
         good = (
             np.isfinite(mag)
             and np.isfinite(magerr)
@@ -398,11 +628,15 @@ def _row_to_measurements(
         records.append(
             {
                 'image': block.image,
-                'instrument': block.instrument,
-                'filter': block.filter,
+                'instrument': instrument,
+                'filter': filt,
                 'mjd': mjd_cache.get(block.image),
                 'mag': mag,
                 'magerr': magerr,
+                'zeropoint': (
+                    float(zp) if zp is not None and np.isfinite(float(zp))
+                    else float('nan')
+                ),
                 'flag': flag_i,
                 'snr': snr,
                 'good': good,
@@ -422,9 +656,17 @@ def source_image_photometry(
     row: np.ndarray | None = None,
     blocks: Sequence[PerImageColumn] | None = None,
     mjd_cache: dict[str, float | None] | None = None,
+    phot_meta_cache: dict[str, dict[str, float | str | None]] | None = None,
 ) -> Table:
     """
     Per-image DOLPHOT photometry for one catalog row.
+
+    Magnitudes are AB, from measured counts divided by exposure time and
+    the header zeropoint on each science frame. HST and JWST use
+    ``PHOTFLAM`` / ``PHOTPLAM``. Roman uses ``PHOTMJSR`` and ``PIXAREA``
+    (``DOL_C2JY + 8.90`` when that product is already in the header).
+    DOLPHOT instrumental magnitudes are not used, so a filters.dat
+    zeropoint cannot re-enter the catalog.
 
     Parameters
     ----------
@@ -435,18 +677,18 @@ def source_image_photometry(
     columns : path-like, optional
         ``*.columns`` file; defaults to ``<phot_file>.columns``.
     param_file : path-like, optional
-        ``dolphot.param`` used to locate science FITS for MJD.
+        ``dolphot.param`` used to locate science FITS for MJD / zeropoints.
     max_flag : int, optional
         Rows with quality flag above this value are still returned but
         marked ``good=False``.
-    row, blocks, mjd_cache : optional
-        Preloaded catalog row / column map / MJD cache for neighbor loops.
+    row, blocks, mjd_cache, phot_meta_cache : optional
+        Preloaded catalog row / column map / MJD / zeropoint caches.
 
     Returns
     -------
     astropy.table.Table
-        One row per science image with ``mjd``, ``filter``, ``mag``,
-        ``magerr``, ``flag``, ``snr``, and ``good``.
+        One row per science image with ``mjd``, ``filter``, ``mag`` (AB),
+        ``magerr``, ``zeropoint``, ``flag``, ``snr``, and ``good``.
     """
     phot = Path(phot_file)
     col_path = Path(columns) if columns is not None else Path(str(phot) + '.columns')
@@ -463,8 +705,15 @@ def source_image_photometry(
     )
     if mjd_cache is None:
         mjd_cache = _build_mjd_cache(blocks, phot, param)
+    if phot_meta_cache is None:
+        phot_meta_cache = _build_phot_meta_cache(blocks, phot, param)
     return _row_to_measurements(
-        row, blocks, mjd_cache, int(source_index), int(max_flag)
+        row,
+        blocks,
+        mjd_cache,
+        int(source_index),
+        int(max_flag),
+        phot_meta_cache=phot_meta_cache,
     )
 
 
@@ -727,6 +976,7 @@ def local_visit_limit_abmag(
     *,
     max_flag: int = 7,
     nsigma: float = 3.0,
+    phot_meta_cache: dict[str, dict[str, float | str | None]] | None = None,
 ) -> tuple[float, int]:
     """
     3-sigma AB limit from combined flux errors of nearby sources.
@@ -738,7 +988,12 @@ def local_visit_limit_abmag(
     ferrs: list[float] = []
     for idx, row in neighbor_rows.items():
         meas = _row_to_measurements(
-            row, blocks, mjd_cache, int(idx), int(max_flag)
+            row,
+            blocks,
+            mjd_cache,
+            int(idx),
+            int(max_flag),
+            phot_meta_cache=phot_meta_cache,
         )
         ferr = _visit_flux_err(meas, image_names)
         if np.isfinite(ferr) and ferr > 0.0:
@@ -765,6 +1020,7 @@ def apply_neighbor_limits(
     min_neighbors: int = 5,
     blocks: Sequence[PerImageColumn] | None = None,
     mjd_cache: dict[str, float | None] | None = None,
+    phot_meta_cache: dict[str, dict[str, float | str | None]] | None = None,
 ) -> Table:
     """
     Replace sub-*nsigma* epochs with a local 3-sigma AB limit.
@@ -807,6 +1063,8 @@ def apply_neighbor_limits(
     )
     if mjd_cache is None:
         mjd_cache = _build_mjd_cache(blocks, phot, param)
+    if phot_meta_cache is None:
+        phot_meta_cache = _build_phot_meta_cache(blocks, phot, param)
 
     x, y, objtype = _load_catalog_xy_type(phot)
     neigh = _neighbor_indices(
@@ -831,6 +1089,7 @@ def apply_neighbor_limits(
             images,
             max_flag=int(max_flag),
             nsigma=float(nsigma),
+            phot_meta_cache=phot_meta_cache,
         )
         if not np.isfinite(lim):
             lim = three_sigma_limit_abmag(
@@ -871,6 +1130,7 @@ def source_lightcurve(
         phot, None if param_file is None else Path(param_file)
     )
     mjd_cache = _build_mjd_cache(blocks, phot, param)
+    phot_meta_cache = _build_phot_meta_cache(blocks, phot, param)
     per_image = source_image_photometry(
         phot,
         source_index,
@@ -879,6 +1139,7 @@ def source_lightcurve(
         max_flag=max_flag,
         blocks=blocks,
         mjd_cache=mjd_cache,
+        phot_meta_cache=phot_meta_cache,
     )
     lc = combine_visit_photometry(per_image, max_gap_days=max_gap_days)
     return apply_neighbor_limits(
@@ -892,6 +1153,7 @@ def source_lightcurve(
         limit_radius_pix=limit_radius_pix,
         blocks=blocks,
         mjd_cache=mjd_cache,
+        phot_meta_cache=phot_meta_cache,
     )
 
 

@@ -13,17 +13,22 @@ from st123.datamodels import (
     ACSDataModel,
     ACSHRCDataModel,
     ACSWFCDataModel,
+    EuclidNIRDataModel,
+    EuclidVISDataModel,
     HSTDataModel,
     InstrumentDataModel,
     JWSTDataModel,
     MIRIDataModel,
     NIRCamDataModel,
+    RomanWFIDataModel,
     WFC3IRDataModel,
     WFC3UVISDataModel,
     WFPC2DataModel,
     classify_image_kind,
     open_datamodel,
 )
+from st123.datamodels.euclid.euclid import EuclidDataModel
+from st123.datamodels.roman.roman import RomanDataModel
 
 
 def _write(path: Path, **hdr) -> Path:
@@ -410,10 +415,18 @@ def test_l3_coadd_basename_is_datamodel_driven():
     assert WFC3UVISDataModel.L3_EXTENSION == 'drc'
     assert WFC3IRDataModel.L3_EXTENSION == 'drz'
     assert WFPC2DataModel.L3_EXTENSION == 'drz'
+    assert EuclidDataModel.L3_EXTENSION == 'i2d'
+    assert EuclidVISDataModel.L3_EXTENSION == 'i2d'
+    assert EuclidNIRDataModel.L3_EXTENSION == 'i2d'
+    assert RomanDataModel.L3_EXTENSION == 'i2d'
+    assert RomanWFIDataModel.L3_EXTENSION == 'i2d'
 
     assert NIRCamDataModel.l3_instrument_token() == 'nircam'
     assert MIRIDataModel.l3_instrument_token() == 'miri'
     assert ACSDataModel.l3_instrument_token() == 'acs'
+    assert EuclidVISDataModel.l3_instrument_token() == 'vis'
+    assert EuclidNIRDataModel.l3_instrument_token() == 'nisp'
+    assert RomanWFIDataModel.l3_instrument_token() == 'wfi'
 
     assert NIRCamDataModel.l3_coadd_basename(0, 'sn', 'F150W2') == (
         'coadd_0_sn_nircam_f150w2_i2d.fits'
@@ -430,9 +443,25 @@ def test_l3_coadd_basename_is_datamodel_driven():
     assert WFPC2DataModel.l3_coadd_basename(
         1, 'full', 'F814W', visit='u6ea09'
     ) == 'coadd_1_full_wfpc2_f814w_u6ea09_drz.fits'
+    assert EuclidVISDataModel.l3_coadd_basename(0, 0, 'VIS') == (
+        'coadd_0_0_vis_vis_i2d.fits'
+    )
+    assert EuclidNIRDataModel.l3_coadd_basename(0, 1, 'YE') == (
+        'coadd_0_1_nisp_ye_i2d.fits'
+    )
+    assert EuclidDataModel.l3_coadd_basename_for_filter(0, 2, 'NIR_J') == (
+        'coadd_0_2_nisp_je_i2d.fits'
+    )
+    assert RomanWFIDataModel.l3_coadd_basename(0, 0, 'F146') == (
+        'coadd_0_0_wfi_f146_i2d.fits'
+    )
 
     assert NIRCamDataModel.l3_coadd_glob() == 'coadd_*_*_nircam_*_i2d.fits'
     assert MIRIDataModel.l3_coadd_glob() == 'coadd_*_*_miri_*_i2d.fits'
+    assert EuclidVISDataModel.l3_coadd_glob(filter_name='VIS') == (
+        'coadd_*_*_vis_vis_i2d.fits'
+    )
+    assert RomanWFIDataModel.l3_coadd_glob() == 'coadd_*_*_wfi_*_i2d.fits'
     parsed = InstrumentDataModel.parse_l3_coadd_name(
         'coadd_0_sn_nircam_f150w2_i2d.fits'
     )
@@ -456,6 +485,8 @@ def test_l3_coadd_basename_is_datamodel_driven():
         WFC3UVISDataModel
     )
     assert InstrumentDataModel.class_for_l3('WFPC2') is WFPC2DataModel
+    assert InstrumentDataModel.class_for_l3('VIS') is EuclidVISDataModel
+    assert InstrumentDataModel.class_for_l3('WFI') is RomanWFIDataModel
     with pytest.raises(ValueError):
         JWSTDataModel.l3_instrument_token()
     with pytest.raises(ValueError):

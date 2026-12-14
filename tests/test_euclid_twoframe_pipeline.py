@@ -26,6 +26,7 @@ from pathlib import Path
 import pytest
 from astropy.io import fits
 
+from st123.datamodels.euclid.vis import EuclidVISDataModel
 from st123.stages.alignment.euclid_align import EUCLID_PIXEL_SCALE_ARCSEC
 
 # Euclid Deep Field North cone used by survey_validate.sh.
@@ -34,6 +35,8 @@ DEC = 66.017
 # --stamp-size is arcsec. 120 arcsec = 2 arcmin.
 STAMP_ARCSEC = 120
 STAMP_ARCMIN = STAMP_ARCSEC / 60.0
+VIS_L3_COADD = EuclidVISDataModel.l3_coadd_basename(0, 0, 'VIS')
+VIS_L3_STEM = VIS_L3_COADD[: -len('.fits')]
 # Complete VIS DET MEFs are ~7.32 GB. Shorter files are truncated downloads.
 MIN_COMPLETE_BYTES = 7_000_000_000
 DOWNLOAD_ROOT = Path(
@@ -327,8 +330,8 @@ def test_align_anchors_both_frames(aligned: Path):
 @pytest.mark.slow
 def test_mosaic_writes_vis_coadd(mosaicked: Path):
     ref = mosaicked / 'reduction' / 'reference' / 'group_0' / 'ref_0'
-    coadd = ref / 'coadd_vis_vis.fits'
-    wht = ref / 'wht_coadd_vis_vis.fits'
+    coadd = ref / VIS_L3_COADD
+    wht = ref / f'wht_{VIS_L3_COADD}'
     assert coadd.is_file() and wht.is_file()
     naxis = _stamp_naxis()
     with fits.open(coadd) as hdul:
@@ -350,7 +353,7 @@ def test_mosaic_writes_vis_coadd(mosaicked: Path):
 def test_dolphot_prep_keeps_stamp_chips(prepped: Path):
     out = prepped / 'dolphot' / 'euclid_0_0'
     param = (out / 'dolphot.param').read_text().splitlines()
-    assert 'img0_file = coadd_vis_vis' in param
+    assert f'img0_file = {VIS_L3_STEM}' in param
     assert 'UseWCS = 2' in param
     nimg = [line for line in param if line.startswith('Nimg')]
     assert nimg and int(nimg[0].split('=')[1]) >= 2

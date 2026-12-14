@@ -7,6 +7,7 @@ Submodules
 - :mod:`st123.stages.photometry.catalog` - DOLPHOT column mapping and combined catalogs
 - :mod:`st123.stages.photometry.dolphot` - mask / calcsky / paramfile prep
 - :mod:`st123.stages.photometry.dolphot_split` - split / merge large DOLPHOT runs
+- :mod:`st123.stages.photometry.dolphot_ast` - artificial star tests (completeness / error floors)
 - :mod:`st123.stages.photometry.megacatalog` - free NIRCam + warmstart mega catalogs
 - :mod:`st123.stages.photometry.warmstart` - NIRCam->MIRI warm-start run setup
 
@@ -36,6 +37,7 @@ _APERTURE_EXPORTS = frozenset(
 _CATALOG_EXPORTS = frozenset(
     {
         'apply_neighbor_limits',
+        'count_rate_to_abmag',
         'create_common_catalog',
         'combine_visit_photometry',
         'get_filters',
@@ -83,6 +85,33 @@ _SPLIT_EXPORTS = frozenset(
         'write_split_paramfiles',
     }
 )
+_AST_EXPORTS = frozenset(
+    {
+        'AstAnalysisResult',
+        'AstParamConfig',
+        'ErrorFloorFit',
+        'GstCuts',
+        'analyze_recovery_arrays',
+        'apply_ast_calibration_to_measurements',
+        'apply_error_floor_to_sigma',
+        'apply_gst_cuts',
+        'calibrate_magerr',
+        'collect_ast_calibration_maps',
+        'completeness_curve',
+        'completeness_limit',
+        'diagnose_camera_tags',
+        'fit_error_floor',
+        'inventory_run_frames',
+        'limiting_mag_from_completeness',
+        'per_image_detection_and_limit',
+        'prepare_ast_workdir',
+        'run_ast_dolphot',
+        'snr_threshold_limit_abmag',
+        'write_ast_paramfile',
+        'write_ast_products',
+        'write_stratified_fakelist',
+    }
+)
 _MEGACATALOG_EXPORTS = frozenset(
     {
         'build_megacatalog',
@@ -104,6 +133,7 @@ __all__ = sorted(
     | _CATALOG_EXPORTS
     | _DOLPHOT_EXPORTS
     | _SPLIT_EXPORTS
+    | _AST_EXPORTS
     | _MEGACATALOG_EXPORTS
     | _WARMSTART_EXPORTS
 )
@@ -124,6 +154,10 @@ def __getattr__(name: str) -> Any:
         return getattr(_mod, name)
     if name in _SPLIT_EXPORTS:
         from st123.stages.photometry import dolphot_split as _mod
+
+        return getattr(_mod, name)
+    if name in _AST_EXPORTS:
+        from st123.stages.photometry import dolphot_ast as _mod
 
         return getattr(_mod, name)
     if name in _MEGACATALOG_EXPORTS:

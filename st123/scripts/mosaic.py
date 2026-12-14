@@ -55,7 +55,9 @@ def create_parser():
             'euclid -> native-scale VIS/NIR_Y/NIR_J/NIR_H coadds from '
             'reduction/jhat_euclid (needs --ra/--dec; --stamp-size, default '
             '12 arcmin). roman -> 0.11 arcsec/pix WFI coadds from '
-            'reduction/jhat_roman (needs --ra/--dec; stamp default 6 arcmin).'
+            'reduction/jhat_roman (needs --ra/--dec). Each ref_N is at most '
+            '6 arcmin; a larger --stamp-size is tiled, and a tile with more '
+            'frames than the DOLPHOT cap is split again.'
         ),
     )
     add_base_dir(
@@ -75,7 +77,8 @@ def create_parser():
         help=(
             'Maximum number of overlapping science images per mosaic box '
             '(default: 150 for JWST/HST; Euclid remaps the parser default '
-            'to 20 MEFs per ref_N so DOLPHOT chip lists stay under MAXNIMG). '
+            'to 20 MEFs per ref_N so DOLPHOT chip lists stay under MAXNIMG; '
+            'Roman remaps that default to the DOLPHOT image cap, 400). '
             'With --footprint-weights auto, footprints from missions not in '
             'the science set also count toward this limit.'
         ),
@@ -1285,6 +1288,7 @@ def _run_roman_mosaic(args) -> int:
     """Dispatch ``--telescope roman`` to the Roman reproject mosaic."""
     from st123.scripts.utils.options import euclid_stamp_from_args
     from st123.stages.mosaic.roman_coadd import run_roman_mosaic
+    from st123.stages.photometry.dolphot_split import DOLPHOT_MAX_NIMG
 
     try:
         ra, dec, stamp_arcmin = euclid_stamp_from_args(
@@ -1293,6 +1297,12 @@ def _run_roman_mosaic(args) -> int:
     except ValueError as exc:
         logger.error('%s', exc)
         return 2
+    # Shared mosaic parser defaults --nmax to 150 (JWST/HST). Roman images
+    # are one SCA each, so the DOLPHOT cap is the right default unless the
+    # user passed something else.
+    _jwst_default_nmax = 150
+    nmax_arg = int(getattr(args, 'nmax', _jwst_default_nmax) or _jwst_default_nmax)
+    nmax = DOLPHOT_MAX_NIMG if nmax_arg == _jwst_default_nmax else nmax_arg
     return run_roman_mosaic(
         args.base_dir if args.base_dir is not None else '.',
         ra=ra,
@@ -1300,6 +1310,7 @@ def _run_roman_mosaic(args) -> int:
         stamp_arcmin=stamp_arcmin,
         ncores=int(getattr(args, 'ncores', 1) or 1),
         dry_run=bool(getattr(args, 'dry_run', False)),
+        nmax=nmax,
     )
 
 

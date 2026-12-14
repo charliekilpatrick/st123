@@ -13,9 +13,11 @@ Frames are partitioned into ``ref_0``, ``ref_1``, ... so each box holds at most
 downstream DOLPHOT chip lists under the compiled ``MAXNIMG`` soft cap after
 ``splitgroups``.
 
-Coadds are single-HDU images (uncovered pixels are 0) so that DOLPHOT's
-``euclidprocmosaic`` can post-process the VIS coadd in place. Weight maps are
-written as ``wht_<coadd name>``.
+Coadds use the shared datamodel L3 template
+``coadd_{group}_{ref}_{instrument}_{filter}_{i2d}.fits`` (via
+:meth:`EuclidDataModel.l3_coadd_basename_for_filter`). They are single-HDU
+images (uncovered pixels are 0) so DOLPHOT's ``euclidprocmosaic`` can
+post-process the VIS coadd in place. Weight maps are ``wht_<coadd name>``.
 """
 
 from __future__ import annotations
@@ -33,6 +35,7 @@ import numpy as np
 from astropy.io import fits
 from astropy.wcs import WCS
 
+from st123.datamodels.euclid.euclid import EuclidDataModel
 from st123.stages.alignment.euclid_align import (
     EUCLID_FILTERS,
     EUCLID_PIXEL_SCALE_ARCSEC,
@@ -52,18 +55,12 @@ from st123.stages.alignment.euclid_align import (
 logger = logging.getLogger(__name__)
 
 __all__ = [
-    'COADD_NAMES',
     'EUCLID_MAX_FRAMES_PER_REF',
     'chunk_euclid_frames',
+    'euclid_l3_coadd_basename',
     'run_euclid_mosaic',
 ]
 
-COADD_NAMES: dict[str, str] = {
-    'VIS': 'coadd_vis_vis.fits',
-    'NIR_Y': 'coadd_nisp_ye.fits',
-    'NIR_J': 'coadd_nisp_je.fits',
-    'NIR_H': 'coadd_nisp_he.fits',
-}
 _INSTRUMENT = {'VIS': 'vis', 'NIR_Y': 'nisp', 'NIR_J': 'nisp', 'NIR_H': 'nisp'}
 _FILTER_LABEL = {'VIS': 'vis', 'NIR_Y': 'ye', 'NIR_J': 'je', 'NIR_H': 'he'}
 # euclidprocmosaic <SCALE> <BG> <RN>: coadds are in electrons (gain 1).
@@ -71,6 +68,19 @@ VIS_READ_NOISE_E = 4.5
 # Soft per-ref MEF cap. VIS frames commonly yield ~15-20 stamp chips each;
 # keeping <=20 MEFs/ref stays under DOLPHOT_MAX_NIMG (400) after splitgroups.
 EUCLID_MAX_FRAMES_PER_REF = 20
+
+
+def euclid_l3_coadd_basename(
+    group: int | str,
+    box: int | str,
+    filt: str,
+) -> str:
+    """
+    L3 coadd basename from the Euclid datamodel (shared template).
+
+    Example: ``coadd_0_0_vis_vis_i2d.fits``, ``coadd_0_1_nisp_ye_i2d.fits``.
+    """
+    return EuclidDataModel.l3_coadd_basename_for_filter(group, box, filt)
 
 
 def chunk_euclid_frames(
@@ -552,7 +562,7 @@ def _mosaic_one_ref(
         stamp = build_stamp_wcs(
             ra_deg, dec_deg, stamp_arcmin=stamp_arcmin, pixel_scale_arcsec=scale
         )
-        out_path = outdir / COADD_NAMES[filt]
+        out_path = outdir / euclid_l3_coadd_basename(0, box, filt)
         logger.info(
             'Euclid mosaic %s -> %s/%s (%.3f arcsec/pix)',
             filt,
@@ -599,8 +609,8 @@ def _mosaic_one_ref(
     ledger['n_refs'] = int(n_refs)
     write_box_ledger(outdir, ledger)
 
-    vis = outdir / COADD_NAMES['VIS']
-    if 'VIS' in stamps and vis.is_file():
+    vis = EuclidDataModel.find_vis_l3_coadd(outdir)
+    if vis is not None and vis.is_file():
         _run_euclidprocmosaic(vis)
         ledger = load_or_create_box_ledger(outdir)
         ledger['euclidprocmosaic'] = {'vis_coadd': vis.name, 'attempted': True}
@@ -707,7 +717,7 @@ def run_euclid_mosaic(
                         '[dry-run]   %s x%d -> %s',
                         filt,
                         len(chunk_groups[filt]),
-                        outdir / COADD_NAMES[filt],
+                        outdir / euclid_l3_coadd_basename(0, box, filt),
                     )
         return 0
 

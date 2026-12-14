@@ -394,18 +394,22 @@ def _run_hst(args) -> int:
 
 
 def _run_roman(args) -> int:
-    from st123.stages.photometry.roman_dolphot import prepare_roman_frames
+    from st123.stages.photometry.roman_dolphot import (
+        discover_roman_ref_dirs,
+        prepare_roman_mosaic_boxes,
+    )
 
     if args.base_dir is None:
         logger.error('Roman dolphot-prep requires --base-dir')
         return 1
     project = Path(resolve_project_root(args.base_dir))
-    outdir = (
-        Path(args.outdir) if args.outdir else project / 'dolphot' / 'roman_0_0'
-    )
-    rc = prepare_roman_frames(
+    rc = prepare_roman_mosaic_boxes(
         args.base_dir,
-        outdir,
+        phot_outdir_root=project / 'dolphot',
+        outdir_prefix='roman',
+        outdir=Path(args.outdir) if args.outdir else None,
+        group=getattr(args, 'group', None),
+        box=getattr(args, 'box', None),
         ncores=args.ncores,
         dry_run=bool(getattr(args, 'dry_run', False)),
         ra=args.ra,
@@ -415,13 +419,33 @@ def _run_roman(args) -> int:
         skip_sky=args.skip_sky,
     )
     if rc == 0 and not getattr(args, 'dry_run', False):
-        _log_run_commands(
-            outdir,
-            phot_out=f'{outdir.name}.phot',
-            param_file='dolphot.param',
-            dolphot_bin=args.dolphot_bin,
-            ncores=args.ncores,
-        )
+        if args.outdir:
+            staged = [Path(args.outdir)]
+        else:
+            staged = []
+            want_box = getattr(args, 'box', None)
+            refs = discover_roman_ref_dirs(args.base_dir)
+            if not refs:
+                staged.append(project / 'dolphot' / 'roman_0_0')
+            for ref_path in refs:
+                box_id = ref_path.name.split('_', 1)[-1]
+                if want_box is not None and str(want_box).strip() != str(box_id):
+                    continue
+                staged.append(project / 'dolphot' / f'roman_0_{box_id}')
+        for outdir in staged:
+            if not outdir.is_dir():
+                continue
+            param = 'dolphot.param'
+            if not (outdir / param).is_file():
+                part0 = outdir / 'dolphot_part00.param'
+                param = part0.name if part0.is_file() else param
+            _log_run_commands(
+                outdir,
+                phot_out=f'{outdir.name}.phot',
+                param_file=param,
+                dolphot_bin=args.dolphot_bin,
+                ncores=args.ncores,
+            )
     return rc
 
 

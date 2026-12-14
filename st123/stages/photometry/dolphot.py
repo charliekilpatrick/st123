@@ -2198,18 +2198,19 @@ def prepare_hst_frames(
     xytfile: Optional[PathLike] = None,
 ) -> Path:
     """
-    Stage HST frames for DOLPHOT: splitgroups -> mask -> calcsky -> paramfile.
+    Stage HST frames for DOLPHOT: mask MEFs -> splitgroups -> calcsky -> param.
 
     Pipeline order is preserved per frame family:
 
-    1. WFPC2 MEF ``wfpc2mask`` (needs ``c1m``) before split
-    2. ``splitgroups`` on each MEF -> ``*.chipN.fits``
-    3. ACS/WFC3 ``*mask`` on chip products (WFPC2 chips inherit BADPIX)
-    4. ``calcsky`` on each chip / frame
-    5. Coadd reference mask + calcsky (img0) - **skipped** for JWST/NIRCam
+    1. MEF ``*mask`` **before** split (``wfpc2mask`` needs ``c1m``; ``acsmask`` /
+       ``wfc3mask`` require multi-extension FLC/FLT layout -- single-chip
+       products are rejected and never get ``DOL_ACS`` / ``DOL_WFC3``)
+    2. ``splitgroups`` on each MEF -> ``*.chipN.fits`` (chips inherit DOL_* tags)
+    3. ``calcsky`` on each chip / frame (chip re-mask skipped; tags already set)
+    4. Coadd reference mask + calcsky (img0) - **skipped** for JWST/NIRCam
        references (warmstart); reuse an existing ``.sky.fits`` sidecar
 
-    Steps 1-4 fan out across independent files with a thread pool of size
+    Steps 1-3 fan out across independent files with a thread pool of size
     ``ncores``; stages still run strictly in the order above.
 
     Parameters
@@ -2366,30 +2367,46 @@ def prepare_hst_frames(
             kind = _classify_hst_science(mp) if mixed else inst
         mef_mask_inst[mp.resolve()] = _hst_mask_instrument(kind)
 
-    # WFPC2: mask native MEFs with c1m *before* splitgroups (C wfpc2mask needs DQ).
+    # Mask native MEFs *before* splitgroups. ACS/WFC3 C tools require the
+    # multi-extension FLC/FLT layout; masking after splitgroups leaves chips
+    # without DOL_ACS / DOL_WFC3 so DOLPHOT treats them as generic NONE.
+    # WFPC2 still needs the c1m DQ companion beside the MEF.
     if not skip_mask:
-        wfpc2_mefs = [
-            p
-            for p in science_mefs
-            if mef_mask_inst.get(Path(p).resolve()) == 'wfpc2'
-            and '.chip' not in Path(p).name.lower()
-        ]
-        if wfpc2_mefs:
-            kept_wfpc2 = apply_hst_mask(
-                wfpc2_mefs,
-                'wfpc2',
+        for mask_name in ('wfpc2', 'acs', 'wfc3'):
+            mefs = [
+                p
+                for p in science_mefs
+                if mef_mask_inst.get(Path(p).resolve()) == mask_name
+                and '.chip' not in Path(p).name.lower()
+            ]
+            if not mefs:
+                continue
+            kept = apply_hst_mask(
+                mefs,
+                mask_name,
                 dolphot_bin=dolphot_bin,
                 ncores=workers,
             )
-            if isinstance(kept_wfpc2, (list, tuple)):
-                kept_set = {Path(p).resolve() for p in kept_wfpc2}
+            # apply_hst_mask returns a list of accepted paths; ignore other
+            # sentinel returns so unit-test doubles that return None do not
+            # empty the MEF list.
+            if isinstance(kept, (list, tuple)):
+                kept_set = {Path(p).resolve() for p in kept}
                 science_mefs = [
                     p
                     for p in science_mefs
-                    if mef_mask_inst.get(Path(p).resolve()) != 'wfpc2'
+                    if mef_mask_inst.get(Path(p).resolve()) != mask_name
                     or Path(p).resolve() in kept_set
+                    or '.chip' in Path(p).name.lower()
                 ]
-                if not science_mefs:
+                if (
+                    mask_name == 'wfpc2'
+                    and not kept_set
+                    and not any(
+                        mef_mask_inst.get(Path(p).resolve()) == 'wfpc2'
+                        for p in science_mefs
+                    )
+                ):
                     raise RuntimeError(
                         'prepare_hst_frames: all WFPC2 frames failed wfpc2mask'
                     )
@@ -2445,8 +2462,9 @@ def prepare_hst_frames(
             group,
             instrument=mask_inst,
             dolphot_bin=dolphot_bin,
-            # MEFs already masked for WFPC2; chips inherit BADPIX from splitgroups.
-            skip_mask=skip_mask or mask_inst == 'wfpc2',
+            # MEFs already masked; chips inherit DOL_* / BADPIX from splitgroups.
+            # Re-running acsmask/wfc3mask on single-chip products fails.
+            skip_mask=skip_mask or mask_inst in ('wfpc2', 'acs', 'wfc3'),
             skip_sky=skip_sky,
             ncores=workers,
         )

@@ -236,6 +236,45 @@ dolphot-prep --base-dir "$BASE" --instruments hst --ncores "$NCORES" -v
 run-dolphot  --base-dir "$BASE" --instruments hst --ncores "$NCORES" -v
 # Optional: (re)build compressed <run>.h5 catalogs if missing
 dolphot-hdf5 --base-dir "$BASE" -v
+
+# Artificial star tests (completeness + empirical error floors)
+# Prefer a representative subset for Nimg~200 runs; do not inject millions
+# of stars into every frame. Requires finished *.phot + UsePhot sidecars.
+dolphot-ast --dir "$BASE/dolphot/hst_0_0" --mode prepare \
+  --ast-nstar 10000 --subset-nimg 4 --filters F555W,F814W -v
+dolphot-ast --dir "$BASE/dolphot/hst_0_0" --mode run --ncores "$NCORES" -v
+dolphot-ast --dir "$BASE/dolphot/hst_0_0" --mode analyze --plot -v
+# Products: $BASE/dolphot/hst_0_0/ast/products/*_{summary,completeness,error_floor}*
+```
+
+ASTs reuse the science ``dolphot.param`` (``FitSky=2``, ``Force1``, ``UseWCS=2``,
+ACS/WFC3 ``useCTE=0`` for flc, WFPC2 on) via ``FakeStars`` / ``FakeOut`` /
+``UsePhot`` / ``RandomFake``. FakeStars XY are **img0 pixel coordinates**;
+``--subset-nimg`` / ``place_on`` restrict sampling to the WCS overlap of
+selected chips. Analyze prefers combined ``CAM_FILT`` columns so partial
+chip coverage still yields recoveries. Completeness limits are quoted in AB
+using ``PHOTFLAM``/``PHOTPLAM`` zeropoints; error floors follow
+``sigma_true^2 = (a * sigma_dol)^2 + sigma_0^2``. **ACS/WFC3 chips must
+carry ``DOL_ACS`` / ``DOL_WFC3`` tags** (``acsmask``/``wfc3mask`` on MEFs
+before ``splitgroups``); otherwise DOLPHOT treats those frames as generic
+and camera-module ASTs are not meaningful -- ``dolphot-ast`` writes
+``camera_tags.json`` with warnings.
+
+Apply floors and per-frame limits to catalog rows (flag 9 = off-chip, no
+limit; on-chip non-detections use ``min(SNR-threshold, AST 50% AB)``):
+
+```python
+from st123.stages.photometry.catalog import source_image_photometry
+from st123.stages.photometry.dolphot_ast import (
+    apply_ast_calibration_to_measurements,
+    collect_ast_calibration_maps,
+)
+floors, limits = collect_ast_calibration_maps('.../ast/products')
+tab = source_image_photometry('run.phot', source_index)
+cal = apply_ast_calibration_to_measurements(
+    tab, floors=floors, limits_ab=limits, snr_min=4.0
+)
+# cal['magerr_cal'], cal['mag_limit'], cal['detected'], cal['off_chip']
 ```
 
 **QA checklist** (before trusting photometry):

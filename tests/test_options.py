@@ -378,6 +378,34 @@ def test_download_mast_timeout_flag():
     assert args.mast_timeout == 1800.0
 
 
+def test_dolphot_ast_flags():
+    from st123.scripts import dolphot_ast as ast_script
+
+    parser = ast_script.create_parser()
+    args = parser.parse_args(
+        [
+            '--dir',
+            '/data/proj/dolphot/hst_0_0',
+            '--mode',
+            'prepare',
+            '--ast-nstar',
+            '5000',
+            '--subset-nimg',
+            '4',
+            '--fake-match',
+            '2.5',
+            '--filters',
+            'F555W,F814W',
+        ]
+    )
+    assert args.dirs == ['/data/proj/dolphot/hst_0_0']
+    assert args.ast_mode == 'prepare'
+    assert args.ast_nstar == 5000
+    assert args.subset_nimg == 4
+    assert args.fake_match == 2.5
+    assert args.filters == 'F555W,F814W'
+
+
 def test_link_raw_base_dir_instrument():
     parser = link_raw.create_parser()
     args = parser.parse_args(['--base-dir', '/data/proj', '--instrument', 'NIRCAM'])

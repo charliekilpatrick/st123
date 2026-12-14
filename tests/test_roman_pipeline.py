@@ -96,7 +96,7 @@ def test_parse_telescopes_accepts_roman():
 
 
 def test_roman_dolphot_params_are_vega_and_use_wcs(tmp_path: Path):
-    assert RomanDataModel.DOLPHOT_BASE_PARAMS['RomanVega'] == '1'
+    assert RomanDataModel.DOLPHOT_BASE_PARAMS['RomanVega'] == '0'
     assert RomanDataModel.DOLPHOT_BASE_PARAMS['UseWCS'] == '2'
     assert RomanWFIDataModel.DOLPHOT_IMAGE_PARAMS['raper'] == '2'
     dest = tmp_path
@@ -110,7 +110,7 @@ def test_roman_dolphot_params_are_vega_and_use_wcs(tmp_path: Path):
     text = param.read_text()
     assert 'img0_file = ref_wfi06_f158' in text
     assert 'img1_raper = 2' in text
-    assert 'RomanVega = 1' in text
+    assert 'RomanVega = 0' in text
     assert 'Nimg = 1' in text
 
 
@@ -172,3 +172,59 @@ def test_catalog_check_accepts_stellar_vega_mags(tmp_path: Path):
     np.savetxt(phot, np.vstack([bad] * 12))
     report = check_dolphot_point_sources(phot, min_stars=8)
     assert report['ok'] is False
+
+
+def test_layout_roman_tiles_caps_field_at_six_arcmin():
+    from st123.stages.mosaic.roman_coadd import (
+        ROMAN_MAX_STAMP_ARCMIN,
+        layout_roman_tiles,
+    )
+
+    small = layout_roman_tiles(2.0)
+    assert small == [(0.0, 0.0, 2.0)]
+
+    tiles = layout_roman_tiles(56.0)
+    assert tiles
+    assert all(side <= ROMAN_MAX_STAMP_ARCMIN + 1e-9 for _dra, _ddec, side in tiles)
+    half = 28.0
+    for x in np.linspace(-half + 0.05, half - 0.05, 12):
+        for y in np.linspace(-half + 0.05, half - 0.05, 12):
+            assert any(
+                abs(x - dra) <= side / 2.0 + 1e-6 and abs(y - ddec) <= side / 2.0 + 1e-6
+                for dra, ddec, side in tiles
+            )
+
+
+def test_subdivide_roman_members_chunks_when_spatial_split_stops():
+    from st123.stages.mosaic.roman_coadd import subdivide_roman_members
+
+    members = [f'f{i:03d}' for i in range(25)]
+
+    def covers(_member, _dra, _ddec, _side):
+        return True
+
+    pieces = subdivide_roman_members(
+        0.0,
+        0.0,
+        6.0,
+        members,
+        covers,
+        max_frames=10,
+        min_arcmin=6.0,
+    )
+    assert [len(chunk) for _dra, _ddec, _side, chunk in pieces] == [10, 10, 5]
+    assert all(side == 6.0 for _dra, _ddec, side, _chunk in pieces)
+
+    split = subdivide_roman_members(
+        0.0,
+        0.0,
+        6.0,
+        members,
+        covers,
+        max_frames=10,
+        min_arcmin=1.5,
+    )
+    assert split
+    assert all(side <= 1.5 + 1e-9 for _dra, _ddec, side, _chunk in split)
+    assert all(len(chunk) <= 10 for _dra, _ddec, _side, chunk in split)
+    assert sum(len(chunk) for _dra, _ddec, _side, chunk in split) == 16 * 25

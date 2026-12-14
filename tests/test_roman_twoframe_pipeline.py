@@ -359,8 +359,9 @@ def test_align_anchors_both_frames(aligned: Path):
 @pytest.mark.slow
 def test_mosaic_writes_wfi_coadd(mosaicked: Path):
     ref = mosaicked / 'reduction' / 'reference' / 'group_0' / 'ref_0'
-    coadd = ref / 'coadd_0_0_wfi_f146.fits'
-    wht = ref / 'wht_coadd_0_0_wfi_f146.fits'
+    coadd_name = RomanWFIDataModel.l3_coadd_basename(0, 0, 'F146')
+    coadd = ref / coadd_name
+    wht = ref / f'wht_{coadd_name}'
     assert coadd.is_file() and wht.is_file()
     naxis = _stamp_naxis()
     with fits.open(coadd) as hdul:
@@ -383,7 +384,7 @@ def test_dolphot_prep_writes_param(prepped: Path):
     out = prepped / 'dolphot' / 'roman_0_0'
     param = (out / 'dolphot.param').read_text().splitlines()
     assert 'UseWCS = 2' in param
-    assert 'RomanVega = 1' in param
+    assert 'RomanVega = 0' in param
     nimg = [line for line in param if line.startswith('Nimg')]
     assert nimg and int(nimg[0].split('=')[1]) >= 1
     img0 = [line for line in param if line.startswith('img0_file')]

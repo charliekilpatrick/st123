@@ -58,7 +58,6 @@ __all__ = [
 ]
 
 DEFAULT_DOLPHOT_BIN = Path('/data/software/dolphot/bin')
-VIS_COADD_NAME = 'coadd_vis_vis.fits'
 _CHIP_RE = re.compile(r'\.chip(\d+)\.fits$')
 _REF_DIR_RE = re.compile(r'^ref_(\d+)$')
 _MASK_TOOL = {'vis': 'vismask', 'nisp': 'nispmask'}
@@ -69,6 +68,8 @@ def discover_euclid_ref_dirs(base_dir) -> list[Path]:
     Mosaic boxes under ``reduction/reference/group_0/ref_*`` with a VIS coadd.
 
     Sorted by numeric ``ref_N`` id. Empty when the reference tree is missing.
+    VIS coadds are discovered via the datamodel L3 glob
+    (``coadd_*_*_vis_vis_i2d.fits``), not a telescope-local basename.
     """
     reduction = euclid_reduction_dir(base_dir)
     root = reduction / 'reference' / 'group_0'
@@ -81,7 +82,7 @@ def discover_euclid_ref_dirs(base_dir) -> list[Path]:
         m = _REF_DIR_RE.match(path.name)
         if m is None:
             continue
-        if not (path / VIS_COADD_NAME).is_file():
+        if EuclidDataModel.find_vis_l3_coadd(path) is None:
             continue
         found.append((int(m.group(1)), path))
     found.sort(key=lambda row: row[0])
@@ -411,12 +412,12 @@ def prepare_euclid_frames(
             if discovered
             else reduction / 'reference' / 'group_0' / 'ref_0'
         )
-    coadd = box_dir / VIS_COADD_NAME
-    if not coadd.is_file():
+    coadd = EuclidDataModel.find_vis_l3_coadd(box_dir)
+    if coadd is None or not coadd.is_file():
         logger.error(
-            'No VIS coadd %s; run mosaic --telescope euclid first '
+            'No VIS L3 coadd under %s; run mosaic --telescope euclid first '
             '(refusing a JHAT MEF as img0)',
-            coadd,
+            box_dir,
         )
         return 1
     ledger = read_box_ledger(box_dir)

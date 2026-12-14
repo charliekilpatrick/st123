@@ -20,6 +20,7 @@ from st123.stages.alignment.hst_jhat import (
     frame_holds_gaia_wcs,
     measure_hst_refcat_offset_2dhist,
     propagate_jhat_wcs_to_all_sci,
+    rebake_hst_jhat_from_calibrated_raw,
     solve_joint_sky_translations,
     wfpc2_filter_key_and_name,
 )
@@ -120,6 +121,57 @@ def _wcs_header(*, crval1: float, crval2: float, crpix1: float = 50.0, crpix2: f
     h['CUNIT1'] = 'deg'
     h['CUNIT2'] = 'deg'
     return h
+
+
+def test_rebake_hst_jhat_restores_detector_from_raw(tmp_path: Path):
+    """Tweakreg-stripped SCI headers must be rebaked onto the calibrated MEF."""
+    data = np.ones((80, 80), dtype=np.float32)
+    raw = tmp_path / 'u6eai104m_c0m.fits'
+    jhat = tmp_path / 'u6eai104m_jhat.fits'
+    primary = fits.PrimaryHDU()
+    primary.header['INSTRUME'] = 'WFPC2'
+    primary.header['TELESCOP'] = 'HST'
+    raw_hdus = [primary]
+    for det, dra in [(1, 0.0), (2, 0.01), (3, 0.0), (4, -0.01)]:
+        h = _wcs_header(crval1=121.53 + dra, crval2=-27.52)
+        h['DETECTOR'] = det
+        h['EXTVER'] = det
+        h['BACKGRND'] = 12.0 + det
+        raw_hdus.append(fits.ImageHDU(data.copy(), header=h, name='SCI'))
+    fits.HDUList(raw_hdus).writeto(raw)
+
+    # Simulate tweakreg rewrite: SCI1 DETECTOR wrong, SCI2+ WCS-only, ASDF present.
+    bad_primary = fits.PrimaryHDU(header=primary.header.copy())
+    bad_primary.header['S_TWKREG'] = 'COMPLETE'
+    bad_primary.header['DATAMODL'] = 'MultiSlitModel'
+    bad_hdus = [bad_primary]
+    for det, dra in [(1, 0.0), (2, 0.01), (3, 0.0), (4, -0.01)]:
+        h = _wcs_header(
+            crval1=121.53 + dra,
+            crval2=-27.52 + (1.5 / 3600.0),
+        )
+        h['EXTVER'] = det
+        if det == 1:
+            h['DETECTOR'] = 4
+            h['BACKGRND'] = 99.0
+        bad_hdus.append(fits.ImageHDU(data.copy(), header=h, name='SCI'))
+    asdf = fits.BinTableHDU(name='ASDF')
+    bad_hdus.append(asdf)
+    fits.HDUList(bad_hdus).writeto(jhat)
+
+    assert rebake_hst_jhat_from_calibrated_raw(jhat, raw) is True
+    with fits.open(jhat) as hdul, fits.open(raw) as raw_hdul:
+        assert not any(str(getattr(h, 'name', '')).upper() == 'ASDF' for h in hdul)
+        assert hdul[0].header.get('ST123RBK') is True
+        assert 'S_TWKREG' not in hdul[0].header
+        assert 'DATAMODL' not in hdul[0].header
+        for i, det in enumerate((1, 2, 3, 4), start=1):
+            assert hdul[i].header['DETECTOR'] == det
+            assert hdul[i].header['BACKGRND'] == 12.0 + det
+            # Distortion / CD stay bit-identical to the calibrated raw.
+            assert hdul[i].header['CD1_1'] == raw_hdul[i].header['CD1_1']
+            assert hdul[i].header['CD2_2'] == raw_hdul[i].header['CD2_2']
+            assert abs(hdul[i].header['CRVAL2'] - (-27.52 + 1.5 / 3600.0)) < 1e-10
 
 
 def test_propagate_jhat_wcs_to_all_sci(tmp_path: Path):

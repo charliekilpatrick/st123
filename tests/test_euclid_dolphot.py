@@ -8,12 +8,15 @@ import numpy as np
 from astropy.io import fits
 
 from st123.datamodels import EuclidDataModel
+from st123.datamodels.euclid.vis import EuclidVISDataModel
 from st123.scripts import dolphot as dolphot_cli
 from st123.scripts import run_dolphot as rd
 from st123.stages.photometry import dolphot as dolphot_mod
 from st123.stages.photometry import euclid_dolphot as ed
 
 RA, DEC = 359.4575, -32.591111
+VIS_L3_COADD = EuclidVISDataModel.l3_coadd_basename(0, 0, 'VIS')
+VIS_L3_STEM = VIS_L3_COADD[: -len('.fits')]
 
 
 def _wcs_cards(h, crval, scale_arcsec, n):
@@ -50,7 +53,7 @@ def _project(tmp_path: Path) -> Path:
     project = tmp_path / 'ngc7793'
     ref = project / 'reduction' / 'reference' / 'group_0' / 'ref_0'
     ref.mkdir(parents=True)
-    _write_coadd(ref / 'coadd_vis_vis.fits')
+    _write_coadd(ref / VIS_L3_COADD)
     jhat = project / 'reduction' / 'jhat_euclid'
     jhat.mkdir()
     _write_mef(jhat / 'EUC_VIS_frame1.fits', inst='VIS', filt=None)
@@ -108,7 +111,7 @@ def test_prepare_euclid_frames_stages_copies_and_writes_param(tmp_path, monkeypa
 
     lines = (out / 'dolphot.param').read_text().splitlines()
     assert 'Nimg = 2' in lines
-    assert 'img0_file = coadd_vis_vis' in lines
+    assert f'img0_file = {VIS_L3_STEM}' in lines
     assert 'img1_file = EUC_NIR_frame2.chip1' in lines
     assert 'img2_file = EUC_VIS_frame1.chip1' in lines
     assert 'UseWCS = 2' in lines and 'NISPvega = 0' in lines
@@ -121,7 +124,7 @@ def test_prepare_euclid_frames_dry_run_and_missing_coadd(tmp_path):
     out = project / 'dolphot' / 'euclid_0_0'
     assert ed.prepare_euclid_frames(project, out, dry_run=True, ra=RA, dec=DEC) == 0
     assert not out.exists()
-    (project / 'reduction' / 'reference' / 'group_0' / 'ref_0' / 'coadd_vis_vis.fits').unlink()
+    (project / 'reduction' / 'reference' / 'group_0' / 'ref_0' / VIS_L3_COADD).unlink()
     assert ed.prepare_euclid_frames(project, out) == 1
 
 
@@ -161,7 +164,7 @@ def test_prepare_euclid_mosaic_boxes_stages_each_ref(tmp_path, monkeypatch):
     for box in (0, 1):
         ref = project / 'reduction' / 'reference' / 'group_0' / f'ref_{box}'
         ref.mkdir(parents=True)
-        _write_coadd(ref / 'coadd_vis_vis.fits')
+        _write_coadd(ref / EuclidVISDataModel.l3_coadd_basename(0, box, 'VIS'))
         refs.append(ref)
 
     calls: list[tuple[Path, Path]] = []
@@ -185,7 +188,7 @@ def test_frames_from_ledger_prefers_box_manifest(tmp_path):
 
     update_dolphot_manifest(
         ref,
-        refimage=ref / 'coadd_vis_vis.fits',
+        refimage=ref / VIS_L3_COADD,
         frames=[vis],
         group=0,
         box=0,
