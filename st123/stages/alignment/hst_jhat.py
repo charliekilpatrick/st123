@@ -2625,6 +2625,61 @@ def _jhat_hst_output_path(image: str | Path, outdir: str | Path) -> Path:
     return Path(outdir) / short
 
 
+def hst_jhat_product_is_readable(path: str | Path) -> bool:
+    """
+    True when *path* is a usable JHAT MEF (SCI present, FITS verifies).
+
+    Truncated / partially-written products still expose INSTRUME/FILTER on
+    the primary header, so filter grouping must not trust that alone.
+    """
+    from astropy.io import fits
+
+    p = Path(path)
+    if not p.is_file() or p.stat().st_size < 1000:
+        return False
+    try:
+        with fits.open(p, memmap=False) as hdul:
+            hdul.verify('exception')
+            if not _sci_hdu_indices(hdul):
+                return False
+            # Touch SCI data so truncated files fail closed.
+            for i in _sci_hdu_indices(hdul):
+                data = hdul[i].data
+                if data is None or getattr(data, 'ndim', 0) < 2:
+                    return False
+                _ = data.shape
+    except Exception:
+        return False
+    return True
+
+
+def quarantine_unreadable_hst_jhat(path: str | Path) -> Path | None:
+    """
+    Rename an unreadable ``*_jhat.fits`` to ``*.fits.corrupt``.
+
+    Returns the quarantine path, or None when the file is readable / missing.
+    """
+    p = Path(path).expanduser().resolve()
+    if not p.is_file() or hst_jhat_product_is_readable(p):
+        return None
+    dest = p.with_name(p.name + '.corrupt')
+    n = 1
+    while dest.exists():
+        dest = p.with_name(f'{p.name}.corrupt.{n}')
+        n += 1
+    try:
+        p.rename(dest)
+    except OSError as exc:
+        log.warning('Could not quarantine unreadable JHAT %s: %s', p.name, exc)
+        return None
+    log.warning(
+        'Quarantined unreadable JHAT product %s -> %s',
+        p.name,
+        dest.name,
+    )
+    return dest
+
+
 def _recover_jhat_product(image: str | Path, outdir: str | Path) -> Path | None:
     """
     Locate / normalize JHAT products when tweakreg writes ``*_tweakregstep.fits``.
@@ -6463,11 +6518,13 @@ def harmonize_hst_group_wcs(
                     abs_off.get('peak_count', 0),
                 )
                 _revert_jhat_wcs('2d-hist abs failed')
-                report['method'] = 'jhat_kept'
+                # Soft-keep prior JHAT WCS (same class as pipeline-restore
+                # abort). Do not MidRun-fail the align stage for one filter.
+                report['method'] = 'jhat_kept_unharmonized'
                 report['post'] = validate_hst_group_internal_alignment(
                     paths, **qa_kw
                 )
-                report['ok'] = bool(report['post']['ok'])
+                report['ok'] = False
                 return report
         else:
             report['method'] = 'pipeline_relative_only'
@@ -6622,9 +6679,11 @@ def _harmonize_filter_group_worker(job: dict[str, Any]) -> dict[str, Any]:
         if harm.get('ok'):
             status = 'ok'
         elif method in (
+            'jhat_kept',
             'jhat_kept_unharmonized',
             'visit_split_harmonize',
         ):
+            # Keep prior JHAT WCS; mosaic can still use the frames.
             status = 'skipped'
         else:
             status = 'failed'
@@ -6687,6 +6746,16 @@ def harmonize_hst_jhat_dir(
     )
     groups: dict[tuple[str, str], list[Path]] = defaultdict(list)
     for p in frames:
+        # Truncated JHAT MEFs still expose INSTRUME/FILTER on the primary
+        # header; verify the MEF before grouping or harmonize MidRuns.
+        if not hst_jhat_product_is_readable(p):
+            quarantined = quarantine_unreadable_hst_jhat(p)
+            log.warning(
+                'Skipping unreadable JHAT frame %s%s',
+                p.name,
+                f' (quarantined as {quarantined.name})' if quarantined else '',
+            )
+            continue
         try:
             inst = get_instrument(p).split('_')[0].lower()
             filt = get_filter(p).lower()
@@ -9296,6 +9365,28 @@ def align_hst_raw_dir(
                 max(1, int(workers)),
                 time.perf_counter() - t_warm,
             )
+
+    # Drop truncated / corrupt JHAT MEFs before harmonize. Primary-header
+    # INSTRUME/FILTER still read on these files, so they would otherwise
+    # join a filter group and MidRun-fail the stage (sn2020zbv #20).
+    for r in results:
+        outp = r.get('outpath')
+        if r.get('status') != 'ok' or not outp:
+            continue
+        op = Path(outp)
+        if hst_jhat_product_is_readable(op):
+            continue
+        quarantined = quarantine_unreadable_hst_jhat(op)
+        r['status'] = 'failed'
+        r['error'] = (
+            'unreadable JHAT MEF'
+            + (f' (quarantined as {quarantined.name})' if quarantined else '')
+        )
+        r['outpath'] = None
+        log.warning(
+            'Marking JHAT product unreadable after align: %s',
+            op.name,
+        )
 
     # Relative harmonize within each filter group so coadds are not ghosted
     # by inconsistent per-exposure JHAT solutions.

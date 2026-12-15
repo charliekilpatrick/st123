@@ -12,14 +12,18 @@ from astropy.wcs import WCS
 
 from st123.stages.alignment.hst_jhat import (
     _align_hst_on_refcat_chip,
+    _harmonize_filter_group_worker,
     _joint_pair_weight,
     _post_jhat_refcat_refine,
     _refcat_in_bounds_counts,
     _refcat_sci_order,
     ensure_wfpc2_jhat_patch,
     frame_holds_gaia_wcs,
+    harmonize_hst_jhat_dir,
+    hst_jhat_product_is_readable,
     measure_hst_refcat_offset_2dhist,
     propagate_jhat_wcs_to_all_sci,
+    quarantine_unreadable_hst_jhat,
     rebake_hst_jhat_from_calibrated_raw,
     solve_joint_sky_translations,
     wfpc2_filter_key_and_name,
@@ -488,3 +492,108 @@ def test_frame_holds_gaia_wcs(tmp_path: Path):
         hdul[0].header['ALGNMODE'] = 'JHAT'
     assert frame_holds_gaia_wcs(gaia) is True
     assert frame_holds_gaia_wcs(other) is False
+
+
+def _write_simple_jhat(path: Path, *, filt: str = 'F110W') -> None:
+    pri = fits.PrimaryHDU(
+        header=fits.Header(
+            {
+                'TELESCOP': 'HST',
+                'INSTRUME': 'WFC3',
+                'FILTER': filt,
+                'EXPTIME': 100.0,
+            }
+        )
+    )
+    sci = fits.ImageHDU(
+        np.ones((32, 32), dtype=np.float32),
+        header=_wcs_header(crval1=10.0, crval2=0.0, crpix1=16.0, crpix2=16.0),
+        name='SCI',
+    )
+    fits.HDUList([pri, sci]).writeto(path, overwrite=True)
+
+
+def test_hst_jhat_product_rejects_truncated_mef(tmp_path: Path):
+    good = tmp_path / 'good_jhat.fits'
+    _write_simple_jhat(good)
+    assert hst_jhat_product_is_readable(good) is True
+
+    bad = tmp_path / 'bad_jhat.fits'
+    _write_simple_jhat(bad)
+    # Truncate after write -- primary header still readable, MEF is not.
+    with open(bad, 'r+b') as fh:
+        fh.truncate(max(2000, bad.stat().st_size // 4))
+    assert hst_jhat_product_is_readable(bad) is False
+
+    quarantined = quarantine_unreadable_hst_jhat(bad)
+    assert quarantined is not None
+    assert quarantined.name.endswith('.corrupt')
+    assert not bad.exists()
+    assert quarantined.is_file()
+
+
+def test_harmonize_dir_skips_unreadable_jhat(tmp_path: Path):
+    good = tmp_path / 'a_jhat.fits'
+    bad = tmp_path / 'b_jhat.fits'
+    _write_simple_jhat(good)
+    _write_simple_jhat(bad)
+    with open(bad, 'r+b') as fh:
+        fh.truncate(max(2000, bad.stat().st_size // 4))
+
+    with patch(
+        'st123.stages.alignment.hst_jhat._harmonize_filter_group_worker',
+        side_effect=lambda job: {
+            'instrument': job['instrument'],
+            'filter': job['filter'],
+            'status': 'ok',
+            'harmonize': {'ok': True, 'method': 'test'},
+            'images': list(job['images']),
+        },
+    ) as worker:
+        rows = harmonize_hst_jhat_dir(tmp_path, workers=1)
+
+    assert not bad.exists()
+    assert list(tmp_path.glob('*.corrupt'))
+    filt_rows = [r for r in rows if r.get('filter') != 'visit_cross_filter']
+    assert len(filt_rows) == 1
+    assert filt_rows[0]['status'] == 'ok'
+    called_images = worker.call_args[0][0]['images']
+    assert len(called_images) == 1
+    assert Path(called_images[0]).name == 'a_jhat.fits'
+
+
+def test_jhat_kept_harmonize_is_soft_skip(tmp_path: Path):
+    """2d-hist / keep-JHAT paths must not MidRun-fail align (#20)."""
+    a = tmp_path / 'a_jhat.fits'
+    b = tmp_path / 'b_jhat.fits'
+    _write_simple_jhat(a)
+    _write_simple_jhat(b)
+    job = {
+        'instrument': 'wfc3',
+        'filter': 'f110w',
+        'images': [str(a), str(b)],
+        'abs_ref': None,
+        'max_internal_arcsec': 0.05,
+    }
+    with patch(
+        'st123.stages.alignment.hst_jhat.harmonize_hst_group_wcs',
+        return_value={
+            'ok': False,
+            'method': 'jhat_kept',
+            'n_frames': 2,
+        },
+    ):
+        row = _harmonize_filter_group_worker(job)
+    assert row['status'] == 'skipped'
+    assert row['harmonize']['method'] == 'jhat_kept'
+
+    with patch(
+        'st123.stages.alignment.hst_jhat.harmonize_hst_group_wcs',
+        return_value={
+            'ok': False,
+            'method': 'jhat_kept_unharmonized',
+            'n_frames': 2,
+        },
+    ):
+        row2 = _harmonize_filter_group_worker(job)
+    assert row2['status'] == 'skipped'

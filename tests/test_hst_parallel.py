@@ -58,7 +58,13 @@ def test_align_hst_raw_dir_parallel_workers(tmp_path: Path):
         del kwargs
         aligned.append(Path(frame).name)
         out = Path(outdir) / f'{Path(frame).stem}_jhat.fits'
-        out.write_bytes(b'x')
+        # Valid minimal MEF -- post-align scrub rejects truncated stubs (#20).
+        pri = fits.PrimaryHDU()
+        pri.header['INSTRUME'] = 'ACS'
+        pri.header['TELESCOP'] = 'HST'
+        pri.header['FILTER'] = 'F814W'
+        sci = fits.ImageHDU(np.ones((8, 8), dtype=np.float32), name='SCI')
+        fits.HDUList([pri, sci]).writeto(out, overwrite=True)
         return out
 
     # Serial path (workers=1) must still work with patches.

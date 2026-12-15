@@ -37,7 +37,8 @@ def test_align_hst_raw_dir_instruments_skips_wfpc2(tmp_path: Path):
     def _fake_align(frame, outdir, **kwargs):
         aligned.append(Path(frame).name)
         out = Path(outdir) / f'{Path(frame).stem}_jhat.fits'
-        out.write_bytes(b'x')
+        # Valid minimal MEF -- post-align scrub rejects truncated stubs (#20).
+        _write_hst_raw(out, 'ACS')
         return out
 
     with (
